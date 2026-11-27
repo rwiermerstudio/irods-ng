@@ -14,6 +14,7 @@ export RODS_ADMIN_USER=rods
 export RODS_ADMIN_PASSWORD=rods
 export RODS_PAM_DEV_PASSWORD=test
 export RODS_ALLOW_NATIVE_DEV=1
+export RODS_INTERNAL_SECRET="${RODS_INTERNAL_SECRET:-$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')}"
 
 # 1. Start rods-mover (1 resource instance)
 RODS_MOVER_BIND=127.0.0.1:18450 \

@@ -2951,8 +2951,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "clap",
- "futures",
  "hex",
  "reqwest 0.12.28",
  "rods-core",
@@ -2973,7 +2971,6 @@ dependencies = [
  "rand 0.8.8",
  "serde",
  "serde_json",
- "thiserror 1.0.69",
  "uuid",
 ]
 
@@ -3041,6 +3038,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tokio",
+ "tokio-util",
  "tower-http",
  "tracing",
  "tracing-subscriber",

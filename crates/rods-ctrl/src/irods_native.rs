@@ -194,6 +194,7 @@ impl<'a> NativeReader<'a> {
 
 /// Parsed fields of DataObjInp_PI (works for both XML and NATIVE_PROT).
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub struct DataObjInp {
     pub obj_path: String,
     pub create_mode: i32,
@@ -229,6 +230,7 @@ pub fn parse_data_obj_inp_native(r: &mut NativeReader<'_>) -> DataObjInp {
 
 /// Parsed fields of OpenedDataObjInp_PI.
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 pub struct OpenedDataObjInp {
     pub l1desc_inx: i32,
     pub len: i32,

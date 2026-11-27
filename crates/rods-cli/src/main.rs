@@ -153,7 +153,13 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
         token: login.token,
         expires_at: login.expires_at,
     };
-    fs::write(session_file_path(), serde_json::to_string_pretty(&sess)?)?;
+    let sess_path = session_file_path();
+    fs::write(&sess_path, serde_json::to_string_pretty(&sess)?)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&sess_path, fs::Permissions::from_mode(0o600));
+    }
     println!("Authenticated as {}#{} at {}", sess.username, sess.zone_name, sess.endpoint);
     Ok(())
 }

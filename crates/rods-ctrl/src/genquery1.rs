@@ -43,6 +43,7 @@ pub enum Table {
 }
 
 #[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
 pub struct ColMeta {
     pub id: i32,
     pub name: &'static str,
@@ -355,8 +356,6 @@ fn parse_cond_expr(
     // Handle compound `&&` or `||` if present inside a single condition string
     let lhs = if upper_case && !col.is_numeric {
         format!("UPPER({})", col.sql_expr)
-    } else if col.is_numeric {
-        col.sql_expr.to_string()
     } else {
         col.sql_expr.to_string()
     };

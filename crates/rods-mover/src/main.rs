@@ -378,19 +378,24 @@ async fn get_object(
 
     match state
         .storage
-        .read_object(&ticket.physical_path, range_hdr)
+        .stream_object(&ticket.physical_path, range_hdr)
         .await
     {
-        Ok((status, data, content_range)) => {
+        Ok(obj) => {
             let mut resp_headers = HeaderMap::new();
             resp_headers.insert(
                 header::CONTENT_TYPE,
-                "application/octet-stream".parse().unwrap(),
+                header::HeaderValue::from_static("application/octet-stream"),
             );
-            if let Some(cr) = content_range {
-                resp_headers.insert(header::CONTENT_RANGE, cr.parse().unwrap());
+            if let Ok(cl) = header::HeaderValue::from_str(&obj.content_length.to_string()) {
+                resp_headers.insert(header::CONTENT_LENGTH, cl);
             }
-            Ok((status, resp_headers, data).into_response())
+            if let Some(cr) = obj.content_range {
+                if let Ok(val) = header::HeaderValue::from_str(&cr) {
+                    resp_headers.insert(header::CONTENT_RANGE, val);
+                }
+            }
+            Ok((obj.status, resp_headers, obj.body).into_response())
         }
         Err(e) => {
             let msg = format!("{e:#}");

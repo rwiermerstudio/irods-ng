@@ -172,20 +172,52 @@ pub async fn serve_irods_protocol(
     state: AppState,
     tls_acceptor: Option<TlsAcceptor>,
 ) -> Result<()> {
+    if std::env::var("RODS_ALLOW_NATIVE_DEV").as_deref() == Ok("1") {
+        warn!("SECURITY WARNING: RODS_ALLOW_NATIVE_DEV=1 is enabled; native iRODS auth bypasses password verification!");
+    }
+    if std::env::var("RODS_PAM_DEV_PASSWORD")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        warn!("SECURITY WARNING: RODS_PAM_DEV_PASSWORD is set; all users accept the dev password!");
+    }
+
+    let max_conns: usize = std::env::var("RODS_IRODS_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let idle_timeout = std::time::Duration::from_secs(
+        std::env::var("RODS_IRODS_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300),
+    );
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
     let listener = TcpListener::bind(bind).await?;
     info!(
         bind = %bind,
         tls = tls_acceptor.is_some(),
+        max_conns,
+        idle_timeout_secs = idle_timeout.as_secs(),
         "starting native iRODS wire protocol listener"
     );
     let acceptor = Arc::new(tls_acceptor);
     loop {
         let (tcp, peer) = listener.accept().await?;
+        let permit = match sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(peer = %peer, max_conns, "rejecting iRODS connection: max_conns reached");
+                drop(tcp);
+                continue;
+            }
+        };
         let _ = tcp.set_nodelay(true);
         let st = state.clone();
         let acc = acceptor.clone();
         tokio::spawn(async move {
-            if let Err(e) = handle_connection(tcp, st, acc).await {
+            let _permit = permit;
+            if let Err(e) = handle_connection(tcp, st, acc, idle_timeout).await {
                 debug!(peer = %peer, error = %e, "iRODS connection closed");
             }
         });
@@ -196,12 +228,16 @@ async fn handle_connection(
     tcp: tokio::net::TcpStream,
     state: AppState,
     tls_acceptor: Arc<Option<TlsAcceptor>>,
+    idle_timeout: std::time::Duration,
 ) -> Result<()> {
     let mut stream = IrodsStream::Plain(tcp);
     let mut conn = ConnState::new(&state.zone_name);
 
-    // 1. Expect RODS_CONNECT StartupPack_PI
-    let Some(msg) = read_msg(&mut stream).await? else {
+    // 1. Expect RODS_CONNECT StartupPack_PI (with idle timeout)
+    let Some(msg) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
+        .await
+        .map_err(|_| anyhow!("iRODS handshake timed out"))??
+    else {
         return Ok(());
     };
     if msg.msg_type != "RODS_CONNECT" {
@@ -282,8 +318,11 @@ async fn handle_connection(
         }
     }
 
-    // 4. Main request loop
-    while let Some(req) = read_msg(&mut stream).await? {
+    // 4. Main request loop (with per-message idle timeout)
+    while let Some(req) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
+        .await
+        .map_err(|_| anyhow!("iRODS connection idle timeout"))??
+    {
         if req.msg_type == "RODS_DISCONNECT" {
             use tokio::io::AsyncWriteExt;
             let _ = stream.shutdown().await;
@@ -463,6 +502,34 @@ async fn write_api_err(
     }
 }
 
+/// Constant-time password check against Argon2 hash, optional dev password, or rods admin password.
+fn verify_user_password(user: &str, password: &str, pw_hash: Option<&str>) -> bool {
+    if let Some(hash) = pw_hash {
+        if crate::verify_password(password, hash) {
+            return true;
+        }
+    }
+    if let Ok(dev_pw) = std::env::var("RODS_PAM_DEV_PASSWORD") {
+        if !dev_pw.is_empty() && rods_core::ct_eq(password.as_bytes(), dev_pw.as_bytes()) {
+            return true;
+        }
+    }
+    if user == "rods" {
+        if let Ok(admin_pw) = std::env::var("RODS_ADMIN_PASSWORD") {
+            if !admin_pw.is_empty() && rods_core::ct_eq(password.as_bytes(), admin_pw.as_bytes()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Fail-closed check for native auth: requires prior PAM authentication unless
+/// RODS_ALLOW_NATIVE_DEV=1 is explicitly opted into for local development.
+fn allow_native_auth(conn: &ConnState) -> bool {
+    conn.pam_authenticated || std::env::var("RODS_ALLOW_NATIVE_DEV").as_deref() == Ok("1")
+}
+
 async fn handle_pam_auth(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -515,28 +582,7 @@ async fn handle_pam_auth(
         return Ok(());
     };
 
-    let mut verified = false;
-    if let Some(ref hash) = pw_hash {
-        if crate::verify_password(&password, hash) {
-            verified = true;
-        }
-    }
-    if !verified {
-        if let Ok(dev_pw) = std::env::var("RODS_PAM_DEV_PASSWORD") {
-            if !dev_pw.is_empty() && password == dev_pw {
-                verified = true;
-            }
-        }
-    }
-    if !verified && user == "rods" {
-        if let Ok(admin_pw) = std::env::var("RODS_ADMIN_PASSWORD") {
-            if password == admin_pw {
-                verified = true;
-            }
-        }
-    }
-
-    if !verified {
+    if !verify_user_password(&user, &password, pw_hash.as_deref()) {
         write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "authentication failed").await?;
         return Ok(());
     }
@@ -605,9 +651,7 @@ async fn handle_auth_plugin_json(
     };
 
     let resp_json = if next_op == "auth_agent_auth_response" || req_json.get("digest").is_some() {
-        let allow_native = conn.pam_authenticated
-            || std::env::var("RODS_ALLOW_NATIVE_DEV").unwrap_or_else(|_| "1".into()) == "1";
-        if !allow_native {
+        if !allow_native_auth(conn) {
             write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
             return Ok(());
         }
@@ -642,27 +686,7 @@ async fn handle_auth_plugin_json(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        let mut verified = false;
-        if let Some(ref hash) = pw_hash {
-            if crate::verify_password(&password, hash) {
-                verified = true;
-            }
-        }
-        if !verified {
-            if let Ok(dev_pw) = std::env::var("RODS_PAM_DEV_PASSWORD") {
-                if !dev_pw.is_empty() && password == dev_pw {
-                    verified = true;
-                }
-            }
-        }
-        if !verified && user == "rods" {
-            if let Ok(admin_pw) = std::env::var("RODS_ADMIN_PASSWORD") {
-                if password == admin_pw {
-                    verified = true;
-                }
-            }
-        }
-        if !verified {
+        if !verify_user_password(&user, &password, pw_hash.as_deref()) {
             write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "authentication failed").await?;
             return Ok(());
         }
@@ -721,9 +745,7 @@ async fn handle_auth_response(
         return Ok(());
     };
 
-    let allow_native = conn.pam_authenticated
-        || std::env::var("RODS_ALLOW_NATIVE_DEV").unwrap_or_else(|_| "1".into()) == "1";
-    if !allow_native {
+    if !allow_native_auth(conn) {
         write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
         return Ok(());
     }

@@ -93,7 +93,11 @@ class Callback:
         self._next_fd = 10
 
     def _headers(self) -> Dict[str, str]:
-        return {"Authorization": f"Bearer {self._token}"}
+        hdrs = {"Authorization": f"Bearer {self._token}"}
+        secret = os.environ.get("RODS_INTERNAL_SECRET", "")
+        if secret:
+            hdrs["X-Rods-Internal-Secret"] = secret
+        return hdrs
 
     def _exec_genquery1(
         self,

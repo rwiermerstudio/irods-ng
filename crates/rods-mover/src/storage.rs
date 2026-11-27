@@ -61,6 +61,13 @@ pub struct BackendInfo {
     pub supported_backends: &'static [&'static str],
 }
 
+pub struct ObjectStream {
+    pub status: StatusCode,
+    pub content_length: u64,
+    pub content_range: Option<String>,
+    pub body: axum::body::Body,
+}
+
 #[derive(Clone)]
 pub enum StorageBackend {
     /// Direct POSIX filesystem (ext4/XFS/ZFS/NFS/Lustre/GPFS/CephFS/BeeGFS)
@@ -75,7 +82,7 @@ pub enum StorageBackend {
         root_display: String,
         op: Operator,
         staging_dir: Arc<PathBuf>,
-        glacier: Option<S3GlacierClient>,
+        glacier: Option<Box<S3GlacierClient>>,
     },
 }
 
@@ -190,7 +197,7 @@ pub fn build_storage_backend(
         .unwrap_or_else(|| format!("{kind}://"));
 
     let glacier = if kind == "s3" {
-        S3GlacierClient::from_opts(&opts)
+        S3GlacierClient::from_opts(&opts).map(Box::new)
     } else {
         None
     };
@@ -292,6 +299,7 @@ impl StorageBackend {
                     }
                     let file = OpenOptions::new()
                         .create(true)
+                        .truncate(false)
                         .write(true)
                         .open(&full_path)
                         .with_context(|| format!("open {}", full_path.display()))?;
@@ -311,6 +319,7 @@ impl StorageBackend {
                     fs::create_dir_all(&*staging_dir_owned).context("create staging dir")?;
                     let file = OpenOptions::new()
                         .create(true)
+                        .truncate(false)
                         .write(true)
                         .open(&stage_file)
                         .with_context(|| format!("open staged {}", stage_file.display()))?;
@@ -362,7 +371,7 @@ impl StorageBackend {
                 let stage_file = Self::stage_path(staging_dir, replica_id);
                 if !stage_file.exists() {
                     // Zero-byte object upload
-                    let empty_sha = hex::encode(Sha256::digest(&[]));
+                    let empty_sha = hex::encode(Sha256::digest([]));
                     op.write(&key, Bytes::new())
                         .await
                         .with_context(|| format!("write empty object '{key}'"))?;
@@ -401,6 +410,130 @@ impl StorageBackend {
         }
     }
 
+    /// Stream an object (or byte range) with O(1) constant memory (~256 KiB buffer)
+    /// regardless of file size. For OpenDAL/S3, reads the first chunk eagerly so
+    /// S3 Glacier `InvalidObjectState` errors are caught before sending HTTP 200/206.
+    pub async fn stream_object(
+        &self,
+        physical_path: &str,
+        range_hdr: Option<&str>,
+    ) -> Result<ObjectStream> {
+        const CHUNK: u64 = 256 * 1024;
+        match self {
+            StorageBackend::Posix { vault_root } => {
+                use tokio::io::{AsyncReadExt, AsyncSeekExt};
+                let full_path = resolve_safe_path(vault_root, physical_path)?;
+                let mut file = tokio::fs::File::open(&full_path)
+                    .await
+                    .with_context(|| format!("open {} for read", full_path.display()))?;
+                let file_len = file.metadata().await?.len();
+                if file_len == 0 {
+                    return Ok(ObjectStream {
+                        status: StatusCode::OK,
+                        content_length: 0,
+                        content_range: None,
+                        body: axum::body::Body::empty(),
+                    });
+                }
+                let (status, start, len, content_range) = if let Some(rh) = range_hdr {
+                    let (s, e) = parse_range_header(rh, file_len)?;
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        s,
+                        e - s + 1,
+                        Some(format!("bytes {s}-{e}/{file_len}")),
+                    )
+                } else {
+                    (StatusCode::OK, 0, file_len, None)
+                };
+                if start > 0 {
+                    file.seek(std::io::SeekFrom::Start(start)).await?;
+                }
+                let limited = file.take(len);
+                let stream = tokio_util::io::ReaderStream::with_capacity(limited, CHUNK as usize);
+                Ok(ObjectStream {
+                    status,
+                    content_length: len,
+                    content_range,
+                    body: axum::body::Body::from_stream(stream),
+                })
+            }
+            StorageBackend::OpenDal { op, .. } => {
+                let key = normalize_rel_key(None, physical_path)?;
+                let meta = op
+                    .stat(&key)
+                    .await
+                    .with_context(|| format!("stat '{key}'"))?;
+                let file_len = meta.content_length();
+                if file_len == 0 {
+                    return Ok(ObjectStream {
+                        status: StatusCode::OK,
+                        content_length: 0,
+                        content_range: None,
+                        body: axum::body::Body::empty(),
+                    });
+                }
+                let (status, start, len, content_range) = if let Some(rh) = range_hdr {
+                    let (s, e) = parse_range_header(rh, file_len)?;
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        s,
+                        e - s + 1,
+                        Some(format!("bytes {s}-{e}/{file_len}")),
+                    )
+                } else {
+                    (StatusCode::OK, 0, file_len, None)
+                };
+                let end = start + len;
+                let reader = op
+                    .reader(&key)
+                    .await
+                    .with_context(|| format!("open reader for '{key}'"))?;
+                // Probe first chunk eagerly so Glacier InvalidObjectState surfaces before HTTP 200
+                let first_end = (start + CHUNK).min(end);
+                let first_chunk = reader
+                    .read(start..first_end)
+                    .await
+                    .with_context(|| format!("read '{key}' {start}..{first_end}"))?
+                    .to_bytes();
+                let next_pos = start + first_chunk.len() as u64;
+
+                let stream = futures::stream::try_unfold(
+                    (Some(first_chunk), reader, next_pos, end),
+                    |(first, reader, pos, end)| async move {
+                        if let Some(buf) = first {
+                            return Ok::<_, std::io::Error>(Some((
+                                buf,
+                                (None, reader, pos, end),
+                            )));
+                        }
+                        if pos >= end {
+                            return Ok(None);
+                        }
+                        let chunk_end = (pos + CHUNK).min(end);
+                        let data = reader
+                            .read(pos..chunk_end)
+                            .await
+                            .map_err(std::io::Error::other)?
+                            .to_bytes();
+                        if data.is_empty() {
+                            return Ok(None);
+                        }
+                        let new_pos = pos + data.len() as u64;
+                        Ok(Some((data, (None, reader, new_pos, end))))
+                    },
+                );
+                Ok(ObjectStream {
+                    status,
+                    content_length: len,
+                    content_range,
+                    body: axum::body::Body::from_stream(stream),
+                })
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub async fn read_object(
         &self,
         physical_path: &str,
@@ -505,7 +638,11 @@ impl StorageBackend {
                     if let Some(parent) = full_path.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    let file = OpenOptions::new().create(true).write(true).open(&full_path)?;
+                    let file = OpenOptions::new()
+                        .create(true)
+                        .truncate(false)
+                        .write(true)
+                        .open(&full_path)?;
                     file.set_len(size)?;
                     Ok(())
                 })
@@ -683,7 +820,7 @@ impl StorageBackend {
                     .with_context(|| format!("stat '{key}' for checksum"))?;
                 let total = meta.content_length();
                 if total == 0 {
-                    return Ok((hex::encode(Sha256::digest(&[])), 0));
+                    return Ok((hex::encode(Sha256::digest([])), 0));
                 }
                 let reader = op
                     .reader(&key)

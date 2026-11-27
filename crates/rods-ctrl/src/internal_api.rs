@@ -52,6 +52,23 @@ fn resolve_col(v: &serde_json::Value) -> Result<i32, ApiError> {
     Err(ApiError(StatusCode::BAD_REQUEST, "invalid column specifier".into()))
 }
 
+fn is_internal_privileged(headers: &HeaderMap, claims: &SessionClaims) -> bool {
+    if claims.is_admin {
+        return true;
+    }
+    let Ok(expected) = std::env::var("RODS_INTERNAL_SECRET") else {
+        return false;
+    };
+    if expected.is_empty() {
+        return false;
+    }
+    headers
+        .get("x-rods-internal-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|got| rods_core::ct_eq(got.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+}
+
 pub async fn internal_genquery1(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -73,10 +90,12 @@ pub async fn internal_genquery1(
         row_offset: req.row_offset,
         options: req.options,
     };
+    let effective_admin =
+        claims.is_admin || (req.as_admin && is_internal_privileged(&headers, &claims));
     let resp = genquery1::execute_genquery1(
         &state.pool,
         claims.principal_id,
-        claims.is_admin || req.as_admin,
+        effective_admin,
         &gq,
     )
     .await
@@ -184,7 +203,14 @@ pub async fn internal_msi(
     Json(req): Json<InternalMsiReq>,
 ) -> Result<Json<InternalMsiResp>, ApiError> {
     let mut claims = authenticate(&headers, &state)?;
-    if req.as_admin {
+    let privileged = is_internal_privileged(&headers, &claims);
+    if req.op.starts_with("sudo_") && !privileged {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "sudo microservice requires admin or internal rule-engine secret".into(),
+        ));
+    }
+    if req.as_admin && privileged {
         claims.is_admin = true;
     }
     let p = &req.params;

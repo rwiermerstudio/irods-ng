@@ -50,15 +50,56 @@ pub struct SessionClaims {
     pub exp: i64,
 }
 
-pub fn sign_payload<T: Serialize>(payload: &T, key: &SigningKey) -> Result<String> {
+const DOMAIN_TICKET: &str = "rods.ticket.v1.";
+const DOMAIN_RECEIPT: &str = "rods.receipt.v1.";
+const DOMAIN_SESSION: &str = "rods.session.v1.";
+
+/// Constant-time byte-slice comparison to prevent timing side-channels on secrets.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Trait binding each signed payload type to a unique cryptographic domain tag
+/// so a session token, capability ticket, and commit receipt can never be replayed
+/// across contexts even when signed by the same key.
+pub trait SignedDomain {
+    const DOMAIN: &'static str;
+}
+
+impl SignedDomain for CapabilityTicket {
+    const DOMAIN: &'static str = DOMAIN_TICKET;
+}
+
+impl SignedDomain for CommitReceipt {
+    const DOMAIN: &'static str = DOMAIN_RECEIPT;
+}
+
+impl SignedDomain for SessionClaims {
+    const DOMAIN: &'static str = DOMAIN_SESSION;
+}
+
+pub fn sign_payload<T: Serialize + SignedDomain>(payload: &T, key: &SigningKey) -> Result<String> {
     let json = serde_json::to_vec(payload)?;
     let b64_payload = URL_SAFE_NO_PAD.encode(&json);
-    let sig: Signature = key.sign(b64_payload.as_bytes());
+    let mut signing_input = Vec::with_capacity(T::DOMAIN.len() + b64_payload.len());
+    signing_input.extend_from_slice(T::DOMAIN.as_bytes());
+    signing_input.extend_from_slice(b64_payload.as_bytes());
+    let sig: Signature = key.sign(&signing_input);
     let b64_sig = URL_SAFE_NO_PAD.encode(sig.to_bytes());
     Ok(format!("{b64_payload}.{b64_sig}"))
 }
 
-pub fn verify_payload<T: DeserializeOwned>(token: &str, key: &VerifyingKey) -> Result<T> {
+pub fn verify_payload<T: DeserializeOwned + SignedDomain>(
+    token: &str,
+    key: &VerifyingKey,
+) -> Result<T> {
     let (b64_payload, b64_sig) = token
         .split_once('.')
         .ok_or_else(|| anyhow!("malformed signed token"))?;
@@ -67,7 +108,10 @@ pub fn verify_payload<T: DeserializeOwned>(token: &str, key: &VerifyingKey) -> R
         .decode(b64_sig)
         .context("invalid signature base64")?;
     let sig = Signature::from_slice(&sig_bytes).context("invalid ed25519 signature length")?;
-    key.verify(b64_payload.as_bytes(), &sig)
+    let mut signing_input = Vec::with_capacity(T::DOMAIN.len() + b64_payload.len());
+    signing_input.extend_from_slice(T::DOMAIN.as_bytes());
+    signing_input.extend_from_slice(b64_payload.as_bytes());
+    key.verify(&signing_input, &sig)
         .map_err(|_| anyhow!("ed25519 signature verification failed"))?;
 
     let json = URL_SAFE_NO_PAD
@@ -150,5 +194,16 @@ mod tests {
         let decoded = verify_ticket(&token, &vk).unwrap();
         assert_eq!(decoded.replica_id, ticket.replica_id);
         assert_eq!(decoded.physical_path, "home/rods/test.bin");
+
+        // Domain separation: a CapabilityTicket cannot verify under CommitReceipt domain
+        assert!(verify_payload::<CommitReceipt>(&token, &vk).is_err());
+        assert!(verify_session(&token, &vk).is_err());
+    }
+
+    #[test]
+    fn ct_eq_matches_identical_and_rejects_different() {
+        assert!(ct_eq(b"secret123", b"secret123"));
+        assert!(!ct_eq(b"secret123", b"secret124"));
+        assert!(!ct_eq(b"secret123", b"secret12"));
     }
 }

@@ -86,6 +86,7 @@ impl AsyncWrite for IrodsStream {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct IrodsMsg {
     pub msg_type: String,
     pub int_info: i32,
@@ -116,6 +117,12 @@ pub fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor>
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
 
+/// Strict wire frame caps to prevent unauthenticated OOM DoS via forged MsgHeader_PI lengths.
+pub const MAX_HEADER_LEN: usize = 64 * 1024;
+pub const MAX_MAIN_MSG_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_ERROR_LEN: usize = 1024 * 1024;
+pub const MAX_BS_LEN: usize = 64 * 1024 * 1024;
+
 pub async fn read_msg<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<IrodsMsg>> {
     let mut len_buf = [0u8; 4];
     match stream.read_exact(&mut len_buf).await {
@@ -124,8 +131,8 @@ pub async fn read_msg<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Iro
         Err(e) => return Err(e.into()),
     }
     let header_len = u32::from_be_bytes(len_buf) as usize;
-    if header_len == 0 || header_len > 16 * 1024 * 1024 {
-        bail!("invalid iRODS header_len: {header_len}");
+    if header_len == 0 || header_len > MAX_HEADER_LEN {
+        bail!("invalid iRODS header_len: {header_len} (max {MAX_HEADER_LEN})");
     }
     let mut header_bytes = vec![0u8; header_len];
     stream.read_exact(&mut header_bytes).await?;
@@ -144,6 +151,16 @@ pub async fn read_msg<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Iro
     let int_info: i32 = xml_tag(&header_xml, "intInfo")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+
+    if msg_len > MAX_MAIN_MSG_LEN {
+        bail!("iRODS msgLen {msg_len} exceeds max {MAX_MAIN_MSG_LEN}");
+    }
+    if error_len > MAX_ERROR_LEN {
+        bail!("iRODS errorLen {error_len} exceeds max {MAX_ERROR_LEN}");
+    }
+    if bs_len > MAX_BS_LEN {
+        bail!("iRODS bsLen {bs_len} exceeds max {MAX_BS_LEN}");
+    }
 
     let main_bytes = if msg_len > 0 {
         let mut buf = vec![0u8; msg_len];
@@ -329,7 +346,7 @@ pub fn xml_kvp(xml: &str) -> HashMap<String, String> {
     let slice = &rest[..end];
     let keys = xml_all_tags(slice, "keyWord");
     let vals = xml_all_tags(slice, "svalue");
-    for (k, v) in keys.into_iter().zip(vals.into_iter()) {
+    for (k, v) in keys.into_iter().zip(vals) {
         map.insert(k, v);
     }
     map

@@ -267,9 +267,93 @@ def main() -> int:
                 deleted_ok = e.response["Error"]["Code"] in ("404", "NoSuchKey")
         check("irm deletes physical object from S3 bucket", deleted_ok)
 
+        # 10. S3 Glacier storage class + RestoreObject + HEAD x-amz-restore E2E
+        s3.create_bucket(Bucket="rods-glacier-vault")
+        glacier_log = open(work / "mover-glacier.log", "w")
+        procs.append(
+            subprocess.Popen(
+                [
+                    str(MOVER_BIN),
+                    "--bind", "127.0.0.1:18464",
+                    "--backend", "s3",
+                    "--bucket", "rods-glacier-vault",
+                    "--endpoint", "http://127.0.0.1:19000",
+                    "--region", "us-east-1",
+                    "--access-key", "testing",
+                    "--secret-key", "testing",
+                    "--s3-storage-class", "GLACIER",
+                    "--glacier-restore-days", "5",
+                    "--glacier-restore-tier", "Expedited",
+                    "--staging-dir", str(work / "stage-glacier"),
+                ],
+                env=env,
+                stdout=glacier_log,
+                stderr=glacier_log,
+            )
+        )
+        wait_port("127.0.0.1", 18464)
+        ginfo = requests.get("http://127.0.0.1:18464/v1/backend", timeout=5).json()
+        check("mover-glacier reports glacier_enabled=true", ginfo.get("glacier_enabled") is True, f"(got {ginfo})")
+
+        glacier_resc = f"glacierResc_{suffix}"
+        r = requests.post(
+            "http://127.0.0.1:18098/v1/resources",
+            headers=hdrs,
+            json={"name": glacier_resc, "kind": "s3", "mover_url": "http://127.0.0.1:18464", "vault_path": "s3://rods-glacier-vault"},
+            timeout=5,
+        )
+        check(f"Register Glacier resource {glacier_resc} (s3)", r.status_code == 200, f"(got {r.status_code})")
+
+        glacier_src = work / "archive_sample.bin"
+        glacier_bytes = b"Cold archival payload stored in S3 GLACIER storage class!\n" * 100
+        glacier_sha = hashlib.sha256(glacier_bytes).hexdigest()
+        glacier_src.write_bytes(glacier_bytes)
+        glacier_logical = f"/tempZone/home/rods/glacier_test_{suffix}.bin"
+        subprocess.check_call([str(CLI_BIN), "iput", "-R", glacier_resc, str(glacier_src), glacier_logical], env=cli_env)
+
+        import json as _json
+        st_before = _json.loads(
+            subprocess.check_output([str(CLI_BIN), "irestore", "--status", glacier_logical], env=cli_env, text=True)
+        )
+        check(
+            "Glacier object stored with storage_class=GLACIER and is_archived=true",
+            st_before.get("storage_class") == "GLACIER" and st_before.get("is_archived") is True,
+            f"(got {st_before})",
+        )
+
+        # Trigger RestoreObject via rods-cli irestore
+        restore_res = _json.loads(
+            subprocess.check_output(
+                [str(CLI_BIN), "irestore", "--days", "5", "--tier", "Expedited", glacier_logical],
+                env=cli_env,
+                text=True,
+            )
+        )
+        check(
+            "irestore triggers S3 Glacier RestoreObject (days=5, tier=Expedited)",
+            restore_res.get("status") in ("restore_initiated", "already_restored")
+            and restore_res.get("days") == 5
+            and restore_res.get("tier") == "Expedited",
+            f"(got {restore_res})",
+        )
+
+        st_after = _json.loads(
+            subprocess.check_output([str(CLI_BIN), "irestore", "--status", glacier_logical], env=cli_env, text=True)
+        )
+        check(
+            "irestore --status reports restored=true with expiry-date after RestoreObject",
+            st_after.get("restored") is True and bool(st_after.get("restore_expiry")),
+            f"(got {st_after})",
+        )
+
+        glacier_dst = work / "glacier_restored.bin"
+        subprocess.check_call([str(CLI_BIN), "iget", glacier_logical, str(glacier_dst)], env=cli_env)
+        check("iget after Glacier restore SHA-256 matches original", hashlib.sha256(glacier_dst.read_bytes()).hexdigest() == glacier_sha)
+
         # Clean up remaining test objects
         subprocess.call([str(CLI_BIN), "irm", mem_logical], env=cli_env)
         subprocess.call([str(CLI_BIN), "irm", repl_logical], env=cli_env)
+        subprocess.call([str(CLI_BIN), "irm", glacier_logical], env=cli_env)
 
         print(f"\n== MULTI-BACKEND E2E RESULT: {passed} passed, {failed} failed", flush=True)
         return 0 if failed == 0 else 1

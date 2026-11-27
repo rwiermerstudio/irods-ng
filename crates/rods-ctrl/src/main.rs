@@ -769,6 +769,174 @@ async fn delete_object(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+struct RestoreObjectQuery {
+    path: String,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default)]
+    days: Option<u32>,
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+async fn resolve_replica_for_restore(
+    state: &AppState,
+    claims: &SessionClaims,
+    logical_path: &str,
+    resource: Option<&str>,
+) -> Result<(Uuid, String, String), ApiError> {
+    let (coll_path, name) = split_logical_path(logical_path)?;
+    let object_id: Uuid = sqlx::query_scalar(
+        "SELECT d.object_id FROM data_objects d \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2",
+    )
+    .bind(&coll_path)
+    .bind(&name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("data object not found: {logical_path}"),
+        )
+    })?;
+
+    acl::require_permission(
+        &state.pool,
+        claims,
+        "object",
+        object_id,
+        PermissionLevel::ReadObject,
+    )
+    .await?;
+
+    let row = if let Some(resc_name) = resource {
+        sqlx::query(
+            "SELECT r.replica_id, r.physical_path, res.mover_url \
+             FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+             WHERE r.object_id = $1 AND res.name = $2 AND r.status = 'good' \
+             ORDER BY r.replica_num ASC LIMIT 1",
+        )
+        .bind(object_id)
+        .bind(resc_name)
+        .fetch_optional(&state.pool)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT r.replica_id, r.physical_path, res.mover_url \
+             FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+             WHERE r.object_id = $1 AND r.status = 'good' \
+             ORDER BY (res.kind = 's3') DESC, r.replica_num ASC LIMIT 1",
+        )
+        .bind(object_id)
+        .fetch_optional(&state.pool)
+        .await?
+    }
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no good replica found for {logical_path}"),
+        )
+    })?;
+
+    Ok((
+        row.get("replica_id"),
+        row.get("physical_path"),
+        row.get("mover_url"),
+    ))
+}
+
+async fn restore_object_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RestoreObjectQuery>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (replica_id, physical_path, mover_url) =
+        resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
+
+    let ticket = CapabilityTicket {
+        replica_id,
+        op: TicketOp::Download,
+        physical_path,
+        max_bytes: u64::MAX,
+        mover_url: mover_url.clone(),
+        exp: Utc::now().timestamp() + 300,
+    };
+    let tok = sign_payload(&ticket, &state.ctrl_sk)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let mut url = format!(
+        "{}/v1/objects/{replica_id}/restore",
+        mover_url.trim_end_matches('/')
+    );
+    let mut sep = '?';
+    if let Some(days) = q.days {
+        url.push_str(&format!("{sep}days={days}"));
+        sep = '&';
+    }
+    if let Some(ref tier) = q.tier {
+        url.push_str(&format!("{sep}tier={tier}"));
+    }
+
+    let resp = state
+        .http
+        .post(&url)
+        .header("x-rods-ticket", tok)
+        .send()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore failed: {e}")))?;
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "status": "unknown" }));
+    Ok((status, Json(body)))
+}
+
+async fn restore_status_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<RestoreObjectQuery>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (replica_id, physical_path, mover_url) =
+        resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
+
+    let ticket = CapabilityTicket {
+        replica_id,
+        op: TicketOp::Download,
+        physical_path,
+        max_bytes: u64::MAX,
+        mover_url: mover_url.clone(),
+        exp: Utc::now().timestamp() + 300,
+    };
+    let tok = sign_payload(&ticket, &state.ctrl_sk)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    let url = format!(
+        "{}/v1/objects/{replica_id}/restore",
+        mover_url.trim_end_matches('/')
+    );
+    let resp = state
+        .http
+        .get(&url)
+        .header("x-rods-ticket", tok)
+        .send()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore status failed: {e}")))?;
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| serde_json::json!({ "error": "invalid mover response" }));
+    Ok((status, Json(body)))
+}
+
 async fn initiate_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1412,6 +1580,10 @@ async fn main() -> Result<()> {
                 .route("/v1/objects", delete(delete_object))
                 .route("/v1/objects/replicate", post(repl::replicate_object))
                 .route("/v1/objects/trim", post(repl::trim_object))
+                .route(
+                    "/v1/objects/restore",
+                    post(restore_object_endpoint).get(restore_status_endpoint),
+                )
                 .route("/v1/transfers/upload/initiate", post(initiate_upload))
                 .route("/v1/transfers/upload/complete", post(complete_upload))
                 .route("/v1/transfers/download/initiate", post(initiate_download))

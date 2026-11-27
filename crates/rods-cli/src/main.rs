@@ -1102,6 +1102,74 @@ async fn cmd_itrim(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+async fn cmd_irestore(args: &[String]) -> Result<()> {
+    let mut status_only = false;
+    let mut resource: Option<String> = None;
+    let mut days: Option<u32> = None;
+    let mut tier: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--status" | "-s" => {
+                status_only = true;
+                i += 1;
+            }
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--days" | "-d" if i + 1 < args.len() => {
+                days = Some(args[i + 1].parse()?);
+                i += 2;
+            }
+            "--tier" | "-t" if i + 1 < args.len() => {
+                tier = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if pos.is_empty() {
+        bail!("usage: irestore [--status] [-R resource] [--days N] [--tier Standard|Expedited|Bulk] <logical_path>");
+    }
+
+    let sess = load_session()?;
+    let logical_path = resolve_logical_path(&pos[0], &sess);
+    let mut query: Vec<(&str, String)> = vec![("path", logical_path)];
+    if let Some(r) = resource {
+        query.push(("resource", r));
+    }
+    if let Some(d) = days {
+        query.push(("days", d.to_string()));
+    }
+    if let Some(t) = tier {
+        query.push(("tier", t));
+    }
+
+    let client = Client::new();
+    let url = format!("{}/v1/objects/restore", sess.endpoint);
+    let req = if status_only {
+        client.get(&url)
+    } else {
+        client.post(&url)
+    };
+    let resp = check_resp(
+        req.header("authorization", format!("Bearer {}", sess.token))
+            .query(&query)
+            .send()
+            .await?,
+    )
+    .await?;
+    let val: serde_json::Value = resp.json().await?;
+    println!("{}", serde_json::to_string_pretty(&val)?);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
@@ -1113,7 +1181,7 @@ async fn main() -> Result<()> {
     let (cmd, rest): (&str, &[String]) = if invoked == "rods-cli" {
         if raw_args.len() < 2 {
             bail!(
-                "usage: rods-cli <iinit|ienv|iadmin|imkdir|ils|iput|iget|irm|imeta|iquery|iquest|ichmod|irepl|itrim> [args...]\n\
+                "usage: rods-cli <iinit|ienv|iadmin|imkdir|ils|iput|iget|irm|imeta|iquery|iquest|ichmod|irepl|itrim|irestore> [args...]\n\
                  (or invoke via BusyBox-style symlinks named ils, iput, iget, etc.)"
             );
         }
@@ -1136,6 +1204,7 @@ async fn main() -> Result<()> {
         "ichmod" => cmd_ichmod(rest).await,
         "irepl" => cmd_irepl(rest).await,
         "itrim" => cmd_itrim(rest).await,
+        "irestore" => cmd_irestore(rest).await,
         other => bail!("unknown command: {other}"),
     }
 }

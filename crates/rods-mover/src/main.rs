@@ -1,3 +1,4 @@
+mod glacier;
 mod storage;
 
 use std::collections::HashMap;
@@ -23,12 +24,13 @@ use tower_http::trace::TraceLayer;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::glacier::{GlacierRestoreResult, GlacierStatus};
 use crate::storage::{build_storage_backend, BackendInfo, StorageBackend};
 
 #[derive(Parser, Debug)]
 #[command(
     name = "rods-mover",
-    about = "Stateless high-throughput multi-backend storage mover (POSIX, S3, GCS, Azure, Swift, SFTP, WebDAV, FTP, WebHDFS, OSS, B2, Memory)"
+    about = "Stateless high-throughput multi-backend storage mover (POSIX, S3 + Glacier, GCS, Azure, Swift, SFTP, WebDAV, FTP, WebHDFS, OSS, B2, Memory)"
 )]
 struct Args {
     #[arg(long, env = "RODS_MOVER_BIND", default_value = "0.0.0.0:8443")]
@@ -91,6 +93,22 @@ struct Args {
     /// Credential file path (GCS service account JSON, SFTP private key)
     #[arg(long, env = "RODS_BACKEND_CREDENTIAL_PATH")]
     credential_path: Option<String>,
+
+    /// Default S3 storage class (e.g. STANDARD, GLACIER_IR, GLACIER, DEEP_ARCHIVE)
+    #[arg(long, env = "RODS_S3_STORAGE_CLASS")]
+    s3_storage_class: Option<String>,
+
+    /// Default S3 Glacier restore retention duration in days (default: 7)
+    #[arg(long, env = "RODS_GLACIER_RESTORE_DAYS")]
+    glacier_restore_days: Option<u32>,
+
+    /// Default S3 Glacier restore tier: Expedited, Standard, or Bulk (default: Standard)
+    #[arg(long, env = "RODS_GLACIER_RESTORE_TIER")]
+    glacier_restore_tier: Option<String>,
+
+    /// Automatically initiate S3 Glacier RestoreObject on GET when an object is archived
+    #[arg(long, env = "RODS_GLACIER_AUTO_RESTORE", default_value_t = false)]
+    glacier_auto_restore: bool,
 
     /// Generic backend option in KEY=VALUE form (repeatable; also accepts RODS_BACKEND_OPT_<KEY> env vars)
     #[arg(long = "backend-opt", value_name = "KEY=VALUE")]
@@ -183,6 +201,18 @@ impl Args {
                 }
             }
         }
+        if let Some(ref sc) = self.s3_storage_class {
+            opts.insert("default_storage_class".into(), sc.clone());
+        }
+        if let Some(days) = self.glacier_restore_days {
+            opts.insert("glacier_restore_days".into(), days.to_string());
+        }
+        if let Some(ref tier) = self.glacier_restore_tier {
+            opts.insert("glacier_restore_tier".into(), tier.clone());
+        }
+        if self.glacier_auto_restore {
+            opts.insert("glacier_auto_restore".into(), "true".into());
+        }
 
         // Explicit --backend-opt KEY=VALUE overrides convenience flags
         for kv in &self.backend_opts {
@@ -207,6 +237,12 @@ struct ChunkQuery {
     offset: u64,
 }
 
+#[derive(Deserialize)]
+struct RestoreQuery {
+    days: Option<u32>,
+    tier: Option<String>,
+}
+
 #[derive(Debug)]
 struct ApiError(StatusCode, String);
 
@@ -217,11 +253,16 @@ impl IntoResponse for ApiError {
 }
 
 fn map_storage_err(err: anyhow::Error, not_found_status: StatusCode) -> ApiError {
-    let msg = err.to_string();
+    let msg = format!("{err:#}");
     if msg.contains("invalid physical_path traversal") || msg.contains("empty object key") {
         ApiError(StatusCode::BAD_REQUEST, msg)
     } else if msg.contains("range out of bounds") || msg.contains("malformed range") {
         ApiError(StatusCode::RANGE_NOT_SATISFIABLE, msg)
+    } else if msg.contains("InvalidObjectState") {
+        ApiError(
+            StatusCode::CONFLICT,
+            "object is archived in S3 Glacier (InvalidObjectState); call restore first".into(),
+        )
     } else {
         ApiError(not_found_status, msg)
     }
@@ -335,21 +376,79 @@ async fn get_object(
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok());
 
-    let (status, data, content_range) = state
+    match state
         .storage
         .read_object(&ticket.physical_path, range_hdr)
         .await
-        .map_err(|e| map_storage_err(e, StatusCode::NOT_FOUND))?;
-
-    let mut resp_headers = HeaderMap::new();
-    resp_headers.insert(
-        header::CONTENT_TYPE,
-        "application/octet-stream".parse().unwrap(),
-    );
-    if let Some(cr) = content_range {
-        resp_headers.insert(header::CONTENT_RANGE, cr.parse().unwrap());
+    {
+        Ok((status, data, content_range)) => {
+            let mut resp_headers = HeaderMap::new();
+            resp_headers.insert(
+                header::CONTENT_TYPE,
+                "application/octet-stream".parse().unwrap(),
+            );
+            if let Some(cr) = content_range {
+                resp_headers.insert(header::CONTENT_RANGE, cr.parse().unwrap());
+            }
+            Ok((status, resp_headers, data).into_response())
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            if msg.contains("InvalidObjectState") && state.storage.auto_restore_on_read() {
+                let restore = state
+                    .storage
+                    .restore_object(&ticket.physical_path, None, None)
+                    .await
+                    .map_err(|re| ApiError(StatusCode::BAD_GATEWAY, re.to_string()))?;
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(serde_json::json!({
+                        "code": "GLACIER_RESTORE_INITIATED",
+                        "message": "object is archived in S3 Glacier; restore has been initiated",
+                        "restore": restore,
+                    })),
+                )
+                    .into_response());
+            }
+            Err(map_storage_err(e, StatusCode::NOT_FOUND))
+        }
     }
-    Ok((status, resp_headers, data).into_response())
+}
+
+async fn restore_object_handler(
+    State(state): State<AppState>,
+    AxumPath(replica_id): AxumPath<Uuid>,
+    Query(q): Query<RestoreQuery>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<GlacierRestoreResult>), ApiError> {
+    let ticket =
+        extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Download)?;
+    let res = state
+        .storage
+        .restore_object(&ticket.physical_path, q.days, q.tier.as_deref())
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    let status = if res.status == "already_restored" {
+        StatusCode::OK
+    } else {
+        StatusCode::ACCEPTED
+    };
+    Ok((status, Json(res)))
+}
+
+async fn get_restore_status_handler(
+    State(state): State<AppState>,
+    AxumPath(replica_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+) -> Result<Json<GlacierStatus>, ApiError> {
+    let ticket =
+        extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Download)?;
+    let st = state
+        .storage
+        .glacier_status(&ticket.physical_path)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("{e:#}")))?;
+    Ok(Json(st))
 }
 
 async fn delete_object(
@@ -476,6 +575,10 @@ async fn main() -> Result<()> {
         .route("/v1/chunks/:replica_id", put(put_chunk))
         .route("/v1/uploads/:replica_id/finalize", post(finalize_upload))
         .route("/v1/objects/:replica_id", get(get_object).delete(delete_object))
+        .route(
+            "/v1/objects/:replica_id/restore",
+            post(restore_object_handler).get(get_restore_status_handler),
+        )
         .route("/v1/objects/:replica_id/truncate", post(truncate_object))
         .route("/v1/vault/stat", get(vault_stat))
         .route("/v1/vault/checksum", get(vault_checksum))

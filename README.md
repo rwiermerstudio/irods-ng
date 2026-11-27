@@ -56,7 +56,17 @@ rods-mover \
   --endpoint https://s3.example.org \
   --region us-east-1 \
   --access-key "$S3_ACCESS_KEY" \
-  --secret-key "$S3_SECRET_KEY"
+  --secret-key "$S3_SECRET_KEY" \
+  --s3-storage-class GLACIER \
+  --glacier-restore-days 7 \
+  --glacier-restore-tier Standard
+```
+
+For archived S3 Glacier / Deep Archive / tape-gateway objects, trigger and inspect restores with:
+
+```bash
+rods-cli irestore --status /tempZone/home/rods/archive.tar
+rods-cli irestore --days 7 --tier Expedited /tempZone/home/rods/archive.tar
 ```
 
 Any OpenDAL-specific option can also be passed via `--backend-opt KEY=VALUE` or `RODS_BACKEND_OPT_<KEY>=<VALUE>`.

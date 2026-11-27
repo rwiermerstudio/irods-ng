@@ -14,6 +14,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use crate::glacier::{GlacierRestoreResult, GlacierStatus, S3GlacierClient};
+
 pub const SUPPORTED_BACKENDS: &[&str] = &[
     "posix",
     "unixfilesystem",
@@ -40,6 +42,14 @@ pub struct VaultStat {
     pub is_dir: bool,
     pub size: u64,
     pub mtime: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_ongoing: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restore_expiry: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -47,6 +57,7 @@ pub struct BackendInfo {
     pub backend: String,
     pub scheme: String,
     pub root: String,
+    pub glacier_enabled: bool,
     pub supported_backends: &'static [&'static str],
 }
 
@@ -58,12 +69,13 @@ pub enum StorageBackend {
     /// Unified async object & remote filesystem storage via Apache OpenDAL
     /// (S3/MinIO/Ceph RGW/R2, GCS, Azure Blob/ADLS/Files, OpenStack Swift,
     /// SFTP, WebDAV, FTP, WebHDFS, OSS, B2, FS, Memory) with local chunk staging
-    /// for arbitrary-offset parallel uploads.
+    /// for arbitrary-offset parallel uploads and S3 Glacier RestoreObject support.
     OpenDal {
         kind: String,
         root_display: String,
         op: Operator,
         staging_dir: Arc<PathBuf>,
+        glacier: Option<S3GlacierClient>,
     },
 }
 
@@ -177,7 +189,17 @@ pub fn build_storage_backend(
         .cloned()
         .unwrap_or_else(|| format!("{kind}://"));
 
-    let op = Operator::via_iter(&kind, opts)
+    let glacier = if kind == "s3" {
+        S3GlacierClient::from_opts(&opts)
+    } else {
+        None
+    };
+
+    // Strip rods-mover-specific glacier_* keys before passing to OpenDAL
+    let mut opendal_opts = opts;
+    opendal_opts.retain(|k, _| !k.starts_with("glacier_"));
+
+    let op = Operator::via_iter(&kind, opendal_opts)
         .with_context(|| format!("initialize OpenDAL backend '{kind}'"))?
         .layer(RetryLayer::new());
 
@@ -186,6 +208,7 @@ pub fn build_storage_backend(
         root_display,
         op,
         staging_dir: Arc::new(staging_dir.to_path_buf()),
+        glacier,
     })
 }
 
@@ -196,19 +219,56 @@ impl StorageBackend {
                 backend: "posix".into(),
                 scheme: "posix".into(),
                 root: vault_root.display().to_string(),
+                glacier_enabled: false,
                 supported_backends: SUPPORTED_BACKENDS,
             },
             StorageBackend::OpenDal {
                 kind,
                 root_display,
                 op,
+                glacier,
                 ..
             } => BackendInfo {
                 backend: kind.clone(),
                 scheme: op.info().scheme().to_string(),
                 root: root_display.clone(),
+                glacier_enabled: glacier.is_some(),
                 supported_backends: SUPPORTED_BACKENDS,
             },
+        }
+    }
+
+    pub fn auto_restore_on_read(&self) -> bool {
+        match self {
+            StorageBackend::OpenDal {
+                glacier: Some(g), ..
+            } => g.auto_restore_on_read,
+            _ => false,
+        }
+    }
+
+    pub async fn restore_object(
+        &self,
+        physical_path: &str,
+        days: Option<u32>,
+        tier: Option<&str>,
+    ) -> Result<GlacierRestoreResult> {
+        let key = normalize_rel_key(None, physical_path)?;
+        match self {
+            StorageBackend::OpenDal {
+                glacier: Some(g), ..
+            } => g.restore_object(&key, days, tier).await,
+            _ => bail!("Glacier RestoreObject is only supported on S3 storage backends"),
+        }
+    }
+
+    pub async fn glacier_status(&self, physical_path: &str) -> Result<GlacierStatus> {
+        let key = normalize_rel_key(None, physical_path)?;
+        match self {
+            StorageBackend::OpenDal {
+                glacier: Some(g), ..
+            } => g.head_glacier_status(&key).await,
+            _ => bail!("Glacier status is only supported on S3 storage backends"),
         }
     }
 
@@ -496,6 +556,10 @@ impl StorageBackend {
                             is_dir: meta.is_dir(),
                             size: meta.len(),
                             mtime,
+                            storage_class: None,
+                            restore_ongoing: None,
+                            restored: None,
+                            restore_expiry: None,
                         }
                     }
                     Err(_) => VaultStat {
@@ -504,12 +568,16 @@ impl StorageBackend {
                         is_dir: false,
                         size: 0,
                         mtime: 0,
+                        storage_class: None,
+                        restore_ongoing: None,
+                        restored: None,
+                        restore_expiry: None,
                     },
                 })
                 .await?;
                 Ok(stat)
             }
-            StorageBackend::OpenDal { op, .. } => {
+            StorageBackend::OpenDal { op, glacier, .. } => {
                 let key = normalize_rel_key(None, physical_path)?;
                 if key.is_empty() {
                     return Ok(VaultStat {
@@ -518,6 +586,10 @@ impl StorageBackend {
                         is_dir: true,
                         size: 0,
                         mtime: 0,
+                        storage_class: None,
+                        restore_ongoing: None,
+                        restored: None,
+                        restore_expiry: None,
                     });
                 }
                 match op.stat(&key).await {
@@ -526,12 +598,25 @@ impl StorageBackend {
                             .last_modified()
                             .map(|ts| ts.into_inner().as_second().max(0) as u64)
                             .unwrap_or(0);
+                        let gs = if meta.is_file() {
+                            if let Some(g) = glacier {
+                                g.head_glacier_status(&key).await.ok()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         Ok(VaultStat {
                             exists: true,
                             is_file: meta.is_file(),
                             is_dir: meta.is_dir(),
                             size: meta.content_length(),
                             mtime,
+                            storage_class: gs.as_ref().map(|s| s.storage_class.clone()),
+                            restore_ongoing: gs.as_ref().map(|s| s.restore_ongoing),
+                            restored: gs.as_ref().map(|s| s.restored),
+                            restore_expiry: gs.and_then(|s| s.restore_expiry),
                         })
                     }
                     Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -544,6 +629,10 @@ impl StorageBackend {
                                 is_dir: true,
                                 size: 0,
                                 mtime: 0,
+                                storage_class: None,
+                                restore_ongoing: None,
+                                restored: None,
+                                restore_expiry: None,
                             }),
                             _ => Ok(VaultStat {
                                 exists: false,
@@ -551,6 +640,10 @@ impl StorageBackend {
                                 is_dir: false,
                                 size: 0,
                                 mtime: 0,
+                                storage_class: None,
+                                restore_ongoing: None,
+                                restored: None,
+                                restore_expiry: None,
                             }),
                         }
                     }

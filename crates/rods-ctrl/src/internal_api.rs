@@ -1,0 +1,931 @@
+//! Fast internal HTTP RPC endpoints on rods-ctrl used by the Stock Yoda Rule Engine
+//! for GenQuery1 and all iRODS / UU / Sudo microservices.
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use chrono::Utc;
+use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, SessionClaims, TicketOp};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::Row;
+use uuid::Uuid;
+
+use crate::acl;
+use crate::genquery1::{self, GenQuery1Req, GenQuery1Resp};
+use crate::{authenticate, ApiError, AppState};
+
+#[derive(Deserialize)]
+pub struct InternalGenQueryReq {
+    /// Each select item: `[col_name_or_id, flags]`
+    pub selects: Vec<(serde_json::Value, i32)>,
+    /// Each condition: `[col_name_or_id, expr]`
+    pub conditions: Vec<(serde_json::Value, String)>,
+    #[serde(default = "default_max")]
+    pub max_rows: i32,
+    #[serde(default)]
+    pub row_offset: i32,
+    #[serde(default)]
+    pub options: i32,
+    /// Optional admin override (for internal system/sudo queries)
+    #[serde(default)]
+    pub as_admin: bool,
+}
+
+fn default_max() -> i32 {
+    256
+}
+
+fn resolve_col(v: &serde_json::Value) -> Result<i32, ApiError> {
+    if let Some(n) = v.as_i64() {
+        return Ok(n as i32);
+    }
+    if let Some(s) = v.as_str() {
+        if let Ok(n) = s.parse::<i32>() {
+            return Ok(n);
+        }
+        return genquery1::lookup_col_id_by_name(s)
+            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("unknown GenQuery column: {s}")));
+    }
+    Err(ApiError(StatusCode::BAD_REQUEST, "invalid column specifier".into()))
+}
+
+pub async fn internal_genquery1(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalGenQueryReq>,
+) -> Result<Json<GenQuery1Resp>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let mut selects = Vec::with_capacity(req.selects.len());
+    for (v, f) in &req.selects {
+        selects.push((resolve_col(v)?, *f));
+    }
+    let mut conditions = Vec::with_capacity(req.conditions.len());
+    for (v, expr) in &req.conditions {
+        conditions.push((resolve_col(v)?, expr.clone()));
+    }
+    let gq = GenQuery1Req {
+        selects,
+        conditions,
+        max_rows: req.max_rows,
+        row_offset: req.row_offset,
+        options: req.options,
+    };
+    let resp = genquery1::execute_genquery1(
+        &state.pool,
+        claims.principal_id,
+        claims.is_admin || req.as_admin,
+        &gq,
+    )
+    .await
+    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    Ok(Json(resp))
+}
+
+#[derive(Deserialize)]
+pub struct InternalMsiReq {
+    pub op: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    #[serde(default)]
+    pub as_admin: bool,
+}
+
+#[derive(Serialize)]
+pub struct InternalMsiResp {
+    pub status: i32,
+    pub data: serde_json::Value,
+}
+
+async fn resolve_target_id(
+    state: &AppState,
+    kind_flag: &str,
+    target: &str,
+) -> Result<Option<(&'static str, Uuid)>, ApiError> {
+    let t = target.trim_end_matches('/');
+    match kind_flag {
+        "-d" | "-D" | "data_object" | "object" => {
+            let Some((cp, name)) = t.rsplit_once('/') else {
+                return Ok(None);
+            };
+            let cp = if cp.is_empty() { "/" } else { cp };
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                 WHERE c.path = $1 AND d.name = $2",
+            )
+            .bind(cp)
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(id.map(|u| ("object", u)))
+        }
+        "-C" | "-c" | "collection" => {
+            let id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(t)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(id.map(|u| ("collection", u)))
+        }
+        "-u" | "-U" | "user" | "principal" => {
+            let uname = t.split('#').next().unwrap_or(t);
+            let id: Option<Uuid> =
+                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 LIMIT 1")
+                    .bind(uname)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(id.map(|u| ("principal", u)))
+        }
+        "-R" | "-r" | "resource" => {
+            let id: Option<Uuid> = sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+                .bind(t)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(id.map(|u| ("resource", u)))
+        }
+        _ => {
+            // Auto-detect collection vs data object
+            if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(t)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                return Ok(Some(("collection", id)));
+            }
+            if let Some((cp, name)) = t.rsplit_once('/') {
+                let cp = if cp.is_empty() { "/" } else { cp };
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+                    "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                     WHERE c.path = $1 AND d.name = $2",
+                )
+                .bind(cp)
+                .bind(name)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                {
+                    return Ok(Some(("object", id)));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+pub async fn internal_msi(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalMsiReq>,
+) -> Result<Json<InternalMsiResp>, ApiError> {
+    let mut claims = authenticate(&headers, &state)?;
+    if req.as_admin {
+        claims.is_admin = true;
+    }
+    let p = &req.params;
+    let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+
+    match req.op.as_str() {
+        "get_obj_type" => {
+            let path = s("path");
+            match resolve_target_id(&state, "", &path).await? {
+                Some(("collection", _)) => Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({ "obj_type": "-c" }),
+                })),
+                Some(("object", _)) => Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({ "obj_type": "-d" }),
+                })),
+                _ => Ok(Json(InternalMsiResp {
+                    status: -310000,
+                    data: serde_json::json!({ "obj_type": "" }),
+                })),
+            }
+        }
+        "obj_stat" => {
+            let path = s("path");
+            let t = path.trim_end_matches('/');
+            if let Some(row) = sqlx::query(
+                "SELECT COALESCE(c.legacy_id::text, c.collection_id::text), u.name, z.name, \
+                        EXTRACT(EPOCH FROM c.created_at)::bigint, EXTRACT(EPOCH FROM c.modified_at)::bigint \
+                 FROM collections c JOIN principals u ON u.principal_id = c.owner_id JOIN zones z ON z.zone_id = u.zone_id \
+                 WHERE c.path = $1",
+            )
+            .bind(t)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                return Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({
+                        "objSize": 0,
+                        "objType": 2,
+                        "dataId": row.get::<String, _>(0),
+                        "ownerName": row.get::<String, _>(1),
+                        "ownerZone": row.get::<String, _>(2),
+                        "createTime": format!("{:011}", row.get::<i64, _>(3)),
+                        "modifyTime": format!("{:011}", row.get::<i64, _>(4)),
+                        "chksum": "",
+                    }),
+                }));
+            }
+            if let Some((cp, name)) = t.rsplit_once('/') {
+                let cp = if cp.is_empty() { "/" } else { cp };
+                if let Some(row) = sqlx::query(
+                    "SELECT COALESCE(d.legacy_id::text, d.object_id::text), u.name, z.name, \
+                            COALESCE((SELECT r.size_bytes FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), 0), \
+                            COALESCE((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), ''), \
+                            EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
+                     FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                     JOIN principals u ON u.principal_id = d.owner_id JOIN zones z ON z.zone_id = u.zone_id \
+                     WHERE c.path = $1 AND d.name = $2",
+                )
+                .bind(cp)
+                .bind(name)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                {
+                    return Ok(Json(InternalMsiResp {
+                        status: 0,
+                        data: serde_json::json!({
+                            "objSize": row.get::<i64, _>(3),
+                            "objType": 1,
+                            "dataId": row.get::<String, _>(0),
+                            "ownerName": row.get::<String, _>(1),
+                            "ownerZone": row.get::<String, _>(2),
+                            "chksum": row.get::<String, _>(4),
+                            "createTime": format!("{:011}", row.get::<i64, _>(5)),
+                            "modifyTime": format!("{:011}", row.get::<i64, _>(6)),
+                        }),
+                    }));
+                }
+            }
+            Ok(Json(InternalMsiResp {
+                status: -310000,
+                data: serde_json::json!({}),
+            }))
+        }
+        "check_access" => {
+            let path = s("path");
+            let perm_str = s("permission");
+            let needed = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::ReadObject);
+            let allowed = if let Some((tkind, tid)) = resolve_target_id(&state, "", &path).await? {
+                if claims.is_admin {
+                    true
+                } else {
+                    acl::effective_permission(&state.pool, &claims, tkind, tid)
+                        .await
+                        .unwrap_or(PermissionLevel::Null)
+                        >= needed
+                }
+            } else {
+                false
+            };
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({ "allowed": allowed }),
+            }))
+        }
+        "set_acl" => {
+            let path = s("path");
+            let principal = s("principal");
+            let perm_str = s("permission");
+            let recursive = p.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+            let perm = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null);
+            let uname = principal.split('#').next().unwrap_or(&principal);
+            let pid: Option<Uuid> =
+                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 LIMIT 1")
+                    .bind(uname)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let Some(pid) = pid else {
+                return Ok(Json(InternalMsiResp {
+                    status: -827000,
+                    data: serde_json::json!({ "error": "principal not found" }),
+                }));
+            };
+            if perm_str == "inherit" || perm_str == "noinherit" {
+                let inh = if perm_str == "inherit" { "1" } else { "0" };
+                let _ = sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE path = $2")
+                    .bind(inh)
+                    .bind(path.trim_end_matches('/'))
+                    .execute(&state.pool)
+                    .await;
+                return Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({}),
+                }));
+            }
+            if let Some((tkind, tid)) = resolve_target_id(&state, "", &path).await? {
+                apply_acl_single(&state, tkind, tid, pid, perm).await?;
+                if recursive && tkind == "collection" {
+                    let prefix = format!("{}/%", path.trim_end_matches('/'));
+                    let cids: Vec<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
+                        .bind(&prefix)
+                        .fetch_all(&state.pool)
+                        .await
+                        .unwrap_or_default();
+                    for cid in cids {
+                        apply_acl_single(&state, "collection", cid, pid, perm).await?;
+                    }
+                    let oids: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                         WHERE c.path = $1 OR c.path LIKE $2",
+                    )
+                    .bind(path.trim_end_matches('/'))
+                    .bind(&prefix)
+                    .fetch_all(&state.pool)
+                    .await
+                    .unwrap_or_default();
+                    for oid in oids {
+                        apply_acl_single(&state, "object", oid, pid, perm).await?;
+                    }
+                }
+                return Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({}),
+                }));
+            }
+            Ok(Json(InternalMsiResp {
+                status: -310000,
+                data: serde_json::json!({ "error": "path not found" }),
+            }))
+        }
+        "mod_avu" => {
+            let action = s("action");
+            let obj_type = s("obj_type");
+            let target = s("target");
+            let attr = s("attr");
+            let val = s("val");
+            let unit = s("unit");
+            let Some((tkind, tid)) = resolve_target_id(&state, &obj_type, &target).await? else {
+                return Ok(Json(InternalMsiResp {
+                    status: -310000,
+                    data: serde_json::json!({ "error": "target not found" }),
+                }));
+            };
+            match action.as_str() {
+                "add" | "adda" => {
+                    sqlx::query(
+                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
+                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(Uuid::new_v4())
+                    .bind(tkind)
+                    .bind(tid)
+                    .bind(&attr)
+                    .bind(&val)
+                    .bind(&unit)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+                "set" => {
+                    sqlx::query("DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3")
+                        .bind(tkind)
+                        .bind(tid)
+                        .bind(&attr)
+                        .execute(&state.pool)
+                        .await
+                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                    sqlx::query(
+                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
+                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(Uuid::new_v4())
+                    .bind(tkind)
+                    .bind(tid)
+                    .bind(&attr)
+                    .bind(&val)
+                    .bind(&unit)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+                "rm" | "rmi" => {
+                    sqlx::query(
+                        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND ($4 = '' OR value = $4) AND ($5 = '' OR unit = $5)",
+                    )
+                    .bind(tkind)
+                    .bind(tid)
+                    .bind(&attr)
+                    .bind(&val)
+                    .bind(&unit)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+                _ => {}
+            }
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "atomic_apply_metadata" => {
+            let entity_name = s("entity_name");
+            let entity_type = s("entity_type");
+            let Some((tkind, tid)) = resolve_target_id(&state, &entity_type, &entity_name).await? else {
+                return Ok(Json(InternalMsiResp {
+                    status: -310000,
+                    data: serde_json::json!({ "error": "entity not found" }),
+                }));
+            };
+            let ops = p.get("operations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut tx = state.pool.begin().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            for item in ops {
+                let op = item.get("operation").and_then(|v| v.as_str()).unwrap_or("");
+                let attr = item.get("attribute").and_then(|v| v.as_str()).unwrap_or("");
+                let val = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                let unit = item.get("units").and_then(|v| v.as_str()).unwrap_or("");
+                if op == "add" {
+                    sqlx::query(
+                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
+                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+                    )
+                    .bind(Uuid::new_v4())
+                    .bind(tkind)
+                    .bind(tid)
+                    .bind(attr)
+                    .bind(val)
+                    .bind(unit)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                } else if op == "remove" {
+                    sqlx::query(
+                        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND unit = $5",
+                    )
+                    .bind(tkind)
+                    .bind(tid)
+                    .bind(attr)
+                    .bind(val)
+                    .bind(unit)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+            }
+            tx.commit().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "coll_create" => {
+            let path = s("path");
+            let recursive = p.get("recursive").and_then(|v| v.as_bool()).unwrap_or(true);
+            create_coll_internal(&state, &claims, &path, recursive).await?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "rm_coll" => {
+            let path = s("path");
+            sqlx::query("DELETE FROM collections WHERE path = $1")
+                .bind(path.trim_end_matches('/'))
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "read_object" => {
+            let path = s("path");
+            let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            let row = sqlx::query(
+                "SELECT r.replica_id, r.physical_path, res.mover_url \
+                 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                 JOIN replicas r ON r.object_id = d.object_id \
+                 JOIN resources res ON res.resource_id = r.resource_id \
+                 WHERE c.path = $1 AND d.name = $2 \
+                 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
+            )
+            .bind(cp)
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let Some(row) = row else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            let rid: Uuid = row.get(0);
+            let ppath: String = row.get(1);
+            let murl: String = row.get(2);
+            let ticket = CapabilityTicket {
+                replica_id: rid,
+                op: TicketOp::Download,
+                physical_path: ppath,
+                max_bytes: u64::MAX,
+                mover_url: murl.clone(),
+                exp: Utc::now().timestamp() + 120,
+            };
+            let tok = sign_payload(&ticket, &state.ctrl_sk)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let resp = state
+                .http
+                .get(format!("{}/v1/objects/{rid}", murl.trim_end_matches('/')))
+                .header("x-rods-ticket", tok)
+                .send()
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            if !resp.status().is_success() {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            }
+            let bytes = resp.bytes().await.unwrap_or_default();
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({ "content_b64": B64.encode(&bytes) }),
+            }))
+        }
+        "write_object" => {
+            let path = s("path");
+            let content_b64 = s("content_b64");
+            let data = B64.decode(&content_b64).unwrap_or_default();
+            let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            let coll_id = create_coll_internal(&state, &claims, cp, true).await?;
+            let existing = sqlx::query(
+                "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
+                 FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
+                 JOIN resources res ON res.resource_id = r.resource_id \
+                 WHERE d.collection_id = $1 AND d.name = $2 LIMIT 1",
+            )
+            .bind(coll_id)
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+            let (oid, rid, ppath, murl) = if let Some(row) = existing {
+                (row.get(0), row.get(1), row.get(2), row.get(3))
+            } else {
+                let rrow = sqlx::query(
+                    "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
+                )
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let resc_id: Uuid = rrow.get(0);
+                let murl: String = rrow.get(1);
+                let oid = Uuid::new_v4();
+                let rid = Uuid::new_v4();
+                let ppath = format!(
+                    "{}/{}",
+                    cp.trim_start_matches(&format!("/{}/", state.zone_name)).trim_start_matches('/'),
+                    name
+                );
+                sqlx::query(
+                    "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
+                     VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
+                )
+                .bind(oid)
+                .bind(coll_id)
+                .bind(name)
+                .bind(claims.principal_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                sqlx::query(
+                    "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
+                     VALUES ($1, $2, $3, 0, $4, 0, 'good')",
+                )
+                .bind(rid)
+                .bind(oid)
+                .bind(resc_id)
+                .bind(&ppath)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                (oid, rid, ppath, murl)
+            };
+
+            let ticket = CapabilityTicket {
+                replica_id: rid,
+                op: TicketOp::Upload,
+                physical_path: ppath,
+                max_bytes: (data.len() as u64).max(1) + 1024,
+                mover_url: murl.clone(),
+                exp: Utc::now().timestamp() + 120,
+            };
+            let tok = sign_payload(&ticket, &state.ctrl_sk)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let base = murl.trim_end_matches('/');
+            let _ = state
+                .http
+                .post(format!("{base}/v1/objects/{rid}/truncate?size={}", data.len()))
+                .header("x-rods-ticket", &tok)
+                .send()
+                .await;
+            if !data.is_empty() {
+                let _ = state
+                    .http
+                    .put(format!("{base}/v1/chunks/{rid}?offset=0"))
+                    .header("x-rods-ticket", &tok)
+                    .body(data.clone())
+                    .send()
+                    .await;
+            }
+            let sha2_irods = format!("sha2:{}", B64.encode(Sha256::digest(&data)));
+            sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3")
+                .bind(data.len() as i64)
+                .bind(&sha2_irods)
+                .bind(rid)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
+                .bind(oid)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({ "bytes_written": data.len() }),
+            }))
+        }
+        "unlink_object" => {
+            let path = s("path");
+            if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
+                sqlx::query(
+                    "DELETE FROM data_objects WHERE name = $1 AND collection_id = (SELECT collection_id FROM collections WHERE path = $2)",
+                )
+                .bind(name)
+                .bind(cp)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            }
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "rename" => {
+            let src = s("src");
+            let dst = s("dst");
+            let src = src.trim_end_matches('/');
+            let dst = dst.trim_end_matches('/');
+            if let Some(cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(src)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            {
+                let (dp, _) = dst.rsplit_once('/').unwrap_or(("", dst));
+                let dp_id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                    .bind(dp)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .unwrap_or(None);
+                sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
+                    .bind(dst)
+                    .bind(dp_id)
+                    .bind(cid)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let prefix = format!("{src}/");
+                sqlx::query("UPDATE collections SET path = $1 || substring(path FROM $2), modified_at = NOW() WHERE path LIKE $3")
+                    .bind(dst)
+                    .bind((src.len() + 1) as i32)
+                    .bind(format!("{prefix}%"))
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            } else if let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) {
+                if let Some(dst_cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+                    .bind(dc)
+                    .fetch_optional(&state.pool)
+                    .await
+                    .unwrap_or(None)
+                {
+                    sqlx::query(
+                        "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() \
+                         WHERE name = $3 AND collection_id = (SELECT collection_id FROM collections WHERE path = $4)",
+                    )
+                    .bind(dst_cid)
+                    .bind(dn)
+                    .bind(sn)
+                    .bind(sc)
+                    .execute(&state.pool)
+                    .await
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                }
+            }
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({}),
+            }))
+        }
+        "sudo_group_add" => {
+            let group_name = s("group_name");
+            let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1 LIMIT 1")
+                .bind(&state.zone_name)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
+                 VALUES ($1, $2, $3, 'group', nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(zone_id)
+            .bind(&group_name)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            // Create /<zone>/home/<group_name> collection like iRODS does for groups
+            let group_home = format!("/{}/home/{group_name}", state.zone_name);
+            let _ = create_coll_internal(&state, &claims, &group_home, true).await;
+            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
+        }
+        "sudo_group_remove" => {
+            let group_name = s("group_name");
+            sqlx::query("DELETE FROM principals WHERE name = $1 AND kind = 'group'")
+                .bind(&group_name)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
+        }
+        "sudo_group_member_add" | "sudo_group_member_remove" => {
+            let group_name = s("group_name");
+            let user_name = s("user_name");
+            let uname = user_name.split('#').next().unwrap_or(&user_name);
+            let gid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
+                .bind(&group_name)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+            let uid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
+                .bind(uname)
+                .fetch_optional(&state.pool)
+                .await
+                .unwrap_or(None);
+            if let (Some(gid), Some(uid)) = (gid, uid) {
+                if req.op == "sudo_group_member_add" {
+                    let _ = sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                        .bind(gid)
+                        .bind(uid)
+                        .execute(&state.pool)
+                        .await;
+                } else {
+                    let _ = sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
+                        .bind(gid)
+                        .bind(uid)
+                        .execute(&state.pool)
+                        .await;
+                }
+            }
+            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
+        }
+        "sudo_user_add" => {
+            let user_name = s("user_name");
+            let uname = user_name.split('#').next().unwrap_or(&user_name);
+            let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1 LIMIT 1")
+                .bind(&state.zone_name)
+                .fetch_one(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            sqlx::query(
+                "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
+                 VALUES ($1, $2, $3, 'user', nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(zone_id)
+            .bind(uname)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
+        }
+        "vault_stat" | "vault_checksum" | "vault_dir_list" => {
+            let path = s("path");
+            let rrow = sqlx::query(
+                "SELECT mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
+            )
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let murl: String = rrow.get(0);
+            let ticket = CapabilityTicket {
+                replica_id: Uuid::new_v4(),
+                op: TicketOp::Vault,
+                physical_path: path,
+                max_bytes: 0,
+                mover_url: murl.clone(),
+                exp: Utc::now().timestamp() + 120,
+            };
+            let tok = sign_payload(&ticket, &state.ctrl_sk)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let ep = match req.op.as_str() {
+                "vault_stat" => "stat",
+                "vault_checksum" => "checksum",
+                _ => "dir_list",
+            };
+            let resp = state
+                .http
+                .get(format!("{}/v1/vault/{ep}", murl.trim_end_matches('/')))
+                .header("x-rods-ticket", tok)
+                .send()
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            let data: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+            Ok(Json(InternalMsiResp { status: 0, data }))
+        }
+        _ => Ok(Json(InternalMsiResp {
+            status: 0,
+            data: serde_json::json!({}),
+        })),
+    }
+}
+
+async fn apply_acl_single(
+    state: &AppState,
+    tkind: &str,
+    tid: Uuid,
+    pid: Uuid,
+    perm: PermissionLevel,
+) -> Result<(), ApiError> {
+    if perm == PermissionLevel::Null {
+        sqlx::query("DELETE FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3")
+            .bind(tkind)
+            .bind(tid)
+            .bind(pid)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    } else {
+        sqlx::query(
+            "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
+        )
+        .bind(tkind)
+        .bind(tid)
+        .bind(pid)
+        .bind(perm.as_i16())
+        .execute(&state.pool)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    }
+    Ok(())
+}
+
+async fn create_coll_internal(
+    state: &AppState,
+    claims: &SessionClaims,
+    path: &str,
+    recursive: bool,
+) -> Result<Uuid, ApiError> {
+    let clean = path.trim_end_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let mut cur = String::new();
+    let mut parent_id: Option<Uuid> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        cur.push('/');
+        cur.push_str(part);
+        let existing: Option<Uuid> =
+            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(&cur)
+                .fetch_optional(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        if let Some(cid) = existing {
+            parent_id = Some(cid);
+        } else {
+            if idx < parts.len() - 1 && !recursive {
+                return Err(ApiError(StatusCode::NOT_FOUND, format!("parent missing: {cur}")));
+            }
+            let new_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO collections (collection_id, parent_id, path, owner_id, legacy_id) \
+                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
+            )
+            .bind(new_id)
+            .bind(parent_id)
+            .bind(&cur)
+            .bind(claims.principal_id)
+            .execute(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            parent_id = Some(new_id);
+        }
+    }
+    parent_id.ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "empty collection path".into()))
+}

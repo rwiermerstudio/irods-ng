@@ -1,0 +1,9 @@
+/target
+/.venv
+/.agents
+**/__pycache__/
+*.pyc
+*.pyo
+*.log
+*.pid
+.DS_Store

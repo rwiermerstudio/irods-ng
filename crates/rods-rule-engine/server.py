@@ -1,0 +1,660 @@
+#!/usr/bin/env python3
+"""Persistent Stock Yoda Rule Engine daemon for rods-ng.
+
+Loads unmodified UtrechtUniversity/yoda-ruleset (both Python PREP modules and
+iRODS Rule Language .r files) and executes rules dispatched by rods-ctrl over
+HTTP (EXEC_MY_RULE_AN).
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import http.server
+import importlib
+import json
+import os
+import sys
+import threading
+import time
+import traceback
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+
+ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
+if ENGINE_DIR not in sys.path:
+    sys.path.insert(0, ENGINE_DIR)
+
+import irods_types  # noqa: E402
+from irl import IRLEngine, IRLFail  # noqa: E402
+
+
+class _ThreadLocalHTTP:
+    def __init__(self) -> None:
+        self._local = threading.local()
+
+    def session(self) -> requests.Session:
+        s = getattr(self._local, "session", None)
+        if s is None:
+            s = requests.Session()
+            adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+            s.mount("http://", adapter)
+            s.mount("https://", adapter)
+            self._local.session = s
+        return s
+
+
+_HTTP = _ThreadLocalHTTP()
+
+
+def _make_rei(
+    client_user: str,
+    client_zone: str,
+    proxy_user: str,
+    proxy_zone: str,
+    is_admin: bool,
+) -> Any:
+    return SimpleNamespace(
+        rsComm=SimpleNamespace(
+            apiInx=625,
+            clientUser=SimpleNamespace(userName=client_user, rodsZone=client_zone),
+            proxyUser=SimpleNamespace(userName=proxy_user, rodsZone=proxy_zone),
+        ),
+        _is_admin=is_admin,
+        _collection={"name": ""},
+        _data_object={"object_path": "", "write_flag": 0},
+        _operation_type=0,
+    )
+
+
+class Callback:
+    """iRODS PREP callback gateway backed by rods-ctrl internal HTTP APIs,
+    loaded stock Python rules, and the IRL (.r) interpreter.
+    """
+
+    def __init__(
+        self,
+        ctrl_url: str,
+        session_token: str,
+        rei: Any,
+        py_rules: Dict[str, Any],
+        irl_engine: IRLEngine,
+    ) -> None:
+        self._ctrl_url = ctrl_url.rstrip("/")
+        self._token = session_token
+        self._rei = rei
+        self._py_rules = py_rules
+        self._irl = irl_engine
+        self.stdout_parts: List[str] = []
+        self.stderr_parts: List[str] = []
+        self._open_fds: Dict[int, Dict[str, Any]] = {}
+        self._next_fd = 10
+
+    def _headers(self) -> Dict[str, str]:
+        return {"Authorization": f"Bearer {self._token}"}
+
+    def _exec_genquery1(
+        self,
+        selects: List[List[Any]],
+        conditions: List[List[Any]],
+        max_rows: int = 10000,
+        row_offset: int = 0,
+        options: int = 0,
+        as_admin: bool = False,
+    ) -> Tuple[List[List[str]], int]:
+        resp = _HTTP.session().post(
+            f"{self._ctrl_url}/v1/internal/genquery1",
+            headers=self._headers(),
+            json={
+                "selects": selects,
+                "conditions": conditions,
+                "max_rows": max_rows,
+                "row_offset": row_offset,
+                "options": options,
+                "as_admin": as_admin,
+            },
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"genquery1 failed ({resp.status_code}): {resp.text}")
+        data = resp.json()
+        return data.get("rows", []), int(data.get("total_row_count", 0))
+
+    def _exec_genquery2(self, query: str, limit: Optional[int] = None) -> List[List[str]]:
+        payload: Dict[str, Any] = {"query": query, "sql_only": False}
+        if limit is not None:
+            payload["limit"] = limit
+        resp = _HTTP.session().post(
+            f"{self._ctrl_url}/v1/query",
+            headers=self._headers(),
+            json=payload,
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            raise RuntimeError(f"genquery2 failed ({resp.status_code}): {resp.text}")
+        data = resp.json()
+        return [["" if c is None else str(c) for c in row] for row in data.get("rows", [])]
+
+    def _msi_rpc(self, op: str, params: Dict[str, Any], as_admin: bool = False) -> Dict[str, Any]:
+        resp = _HTTP.session().post(
+            f"{self._ctrl_url}/v1/internal/msi",
+            headers=self._headers(),
+            json={"op": op, "params": params, "as_admin": as_admin},
+            timeout=30,
+        )
+        if resp.status_code != 200:
+            return {"status": -154000, "data": {"error": resp.text}}
+        return resp.json()
+
+    @staticmethod
+    def _ok(*args: Any) -> Dict[str, Any]:
+        return {"status": True, "code": 0, "arguments": list(args)}
+
+    @staticmethod
+    def _err(code: int, *args: Any) -> Dict[str, Any]:
+        return {"status": False, "code": code, "arguments": list(args)}
+
+    # --- Output / Logging ---
+    def writeString(self, target: str, text: str) -> Dict[str, Any]:
+        s = str(text)
+        if target in ("stdout", "ruleExecOut"):
+            self.stdout_parts.append(s)
+        elif target == "stderr":
+            self.stderr_parts.append(s)
+        return self._ok(target, text)
+
+    def writeLine(self, target: str, text: str) -> Dict[str, Any]:
+        s = str(text) + "\n"
+        if target in ("stdout", "ruleExecOut"):
+            self.stdout_parts.append(s)
+        elif target == "stderr":
+            self.stderr_parts.append(s)
+        elif target == "serverLog":
+            sys.stderr.write(f"[yoda-rule] {text}\n")
+        return self._ok(target, text)
+
+    def msiWriteRodsLog(self, msg: str, status: int = 0) -> Dict[str, Any]:
+        sys.stderr.write(f"[rodsLog] {msg}\n")
+        return self._ok(msg, status)
+
+    def msiExit(self, code: Any, msg: str = "") -> Dict[str, Any]:
+        raise IRLFail(int(code) if str(code).lstrip("-").isdigit() else -1, str(msg))
+
+    def msiGetIcatTime(self, out_ts: str = "", fmt: str = "unix") -> Dict[str, Any]:
+        if fmt == "human":
+            ts = time.strftime("%Y-%m-%d.%H:%M:%S", time.gmtime())
+        else:
+            ts = f"{int(time.time()):011d}"
+        return self._ok(ts, fmt)
+
+    def msiBytesBufToStr(self, buf: Any, out_str: str = "") -> Dict[str, Any]:
+        if isinstance(buf, irods_types.BytesBuf):
+            s = buf.get_bytes().decode("utf-8", errors="replace")
+        elif isinstance(buf, (bytes, bytearray)):
+            s = buf.decode("utf-8", errors="replace")
+        else:
+            s = str(buf)
+        return self._ok(buf, s)
+
+    def msiString2KeyValPair(self, inp: str, kvp: Any) -> Dict[str, Any]:
+        if not isinstance(kvp, irods_types.KeyValPair):
+            kvp = irods_types.KeyValPair()
+        for part in str(inp).split("++++"):
+            if "=" in part:
+                k, v = part.split("=", 1)
+                kvp.set(k.strip(), v.strip())
+        return self._ok(inp, kvp)
+
+    # --- Object / Collection / Stat / Access ---
+    def msiGetObjType(self, path: str, out_type: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc("get_obj_type", {"path": str(path)})
+        if r["status"] != 0:
+            return self._err(r["status"], path, "")
+        return self._ok(path, r["data"].get("obj_type", ""))
+
+    def msiObjStat(self, path: str, stat_out: Any = None) -> Dict[str, Any]:
+        r = self._msi_rpc("obj_stat", {"path": str(path)})
+        if r["status"] != 0:
+            return self._err(r["status"], path, stat_out)
+        return self._ok(path, irods_types.RodsObjStat(r["data"]))
+
+    def msiCheckAccess(self, path: str, perm: str, out_flag: int = 0) -> Dict[str, Any]:
+        r = self._msi_rpc("check_access", {"path": str(path), "permission": str(perm)})
+        allowed = 1 if r.get("data", {}).get("allowed") else 0
+        return self._ok(path, perm, allowed)
+
+    def msiSetACL(self, recursive: str, access: str, user: str, path: str) -> Dict[str, Any]:
+        is_admin = str(access).startswith("admin:")
+        perm = str(access).split(":", 1)[1] if is_admin else str(access)
+        r = self._msi_rpc(
+            "set_acl",
+            {
+                "path": str(path),
+                "principal": str(user),
+                "permission": perm,
+                "recursive": str(recursive) == "recursive",
+            },
+            as_admin=is_admin,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], recursive, access, user, path)
+        return self._ok(recursive, access, user, path)
+
+    def msiCollCreate(self, path: str, flags: Any = 1, status: Any = 0) -> Dict[str, Any]:
+        r = self._msi_rpc("coll_create", {"path": str(path), "recursive": str(flags) != "0"})
+        if r["status"] != 0:
+            return self._err(r["status"], path, flags, r["status"])
+        return self._ok(path, flags, 0)
+
+    def msiRmColl(self, path: str, flags: str = "", status: Any = 0) -> Dict[str, Any]:
+        r = self._msi_rpc("rm_coll", {"path": str(path)})
+        if r["status"] != 0:
+            return self._err(r["status"], path, flags, r["status"])
+        return self._ok(path, flags, 0)
+
+    # --- Data Object File Descriptor I/O ---
+    def msiDataObjCreate(self, path: str, options: str = "", fd: int = 0) -> Dict[str, Any]:
+        new_fd = self._next_fd
+        self._next_fd += 1
+        self._open_fds[new_fd] = {"path": str(path), "buf": bytearray(), "pos": 0, "dirty": True}
+        return self._ok(path, options, new_fd)
+
+    def msiDataObjOpen(self, inp: str, fd: int = 0) -> Dict[str, Any]:
+        # inp can be "objPath=/tempZone/...++++openFlags=O_RDONLY" or just "/tempZone/..."
+        path = str(inp)
+        writable = False
+        if "objPath=" in path:
+            parts = dict(p.split("=", 1) for p in path.split("++++") if "=" in p)
+            path = parts.get("objPath", path)
+            flags = parts.get("openFlags", "")
+            writable = ("O_WRONLY" in flags) or ("O_RDWR" in flags) or ("O_CREAT" in flags)
+        r = self._msi_rpc("read_object", {"path": path})
+        if r["status"] != 0:
+            if writable:
+                buf = bytearray()
+            else:
+                return self._err(r["status"], inp, -1)
+        else:
+            buf = bytearray(base64.b64decode(r["data"].get("content_b64", "")))
+        new_fd = self._next_fd
+        self._next_fd += 1
+        self._open_fds[new_fd] = {"path": path, "buf": buf, "pos": 0, "dirty": False}
+        return self._ok(inp, new_fd)
+
+    def msiDataObjRead(self, fd: Any, length: Any, out_buf: Any = None) -> Dict[str, Any]:
+        info = self._open_fds.get(int(fd))
+        if not info:
+            return self._err(-154000, fd, length, irods_types.BytesBuf(b""))
+        n = int(length)
+        pos = info["pos"]
+        chunk = bytes(info["buf"][pos : pos + n])
+        info["pos"] = pos + len(chunk)
+        return self._ok(fd, length, irods_types.BytesBuf(chunk, len(chunk)))
+
+    def msiDataObjWrite(self, fd: Any, data: Any, out_len: int = 0) -> Dict[str, Any]:
+        info = self._open_fds.get(int(fd))
+        if not info:
+            return self._err(-154000, fd, data, 0)
+        raw = data.get_bytes() if isinstance(data, irods_types.BytesBuf) else (
+            data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
+        )
+        pos = info["pos"]
+        end = pos + len(raw)
+        if end > len(info["buf"]):
+            info["buf"].extend(b"\x00" * (end - len(info["buf"])))
+        info["buf"][pos:end] = raw
+        info["pos"] = end
+        info["dirty"] = True
+        return self._ok(fd, data, len(raw))
+
+    def msiDataObjClose(self, fd: Any, status: int = 0) -> Dict[str, Any]:
+        info = self._open_fds.pop(int(fd), None)
+        if info and info["dirty"]:
+            self._msi_rpc(
+                "write_object",
+                {"path": info["path"], "content_b64": base64.b64encode(bytes(info["buf"])).decode("ascii")},
+            )
+        return self._ok(fd, 0)
+
+    def msiDataObjUnlink(self, inp: str, status: int = 0) -> Dict[str, Any]:
+        path = str(inp)
+        if "objPath=" in path:
+            parts = dict(p.split("=", 1) for p in path.split("++++") if "=" in p)
+            path = parts.get("objPath", path)
+        self._msi_rpc("unlink_object", {"path": path})
+        return self._ok(inp, 0)
+
+    def msiDataObjRename(self, src: str, dst: str, obj_type: Any = 0, status: int = 0) -> Dict[str, Any]:
+        self._msi_rpc("rename", {"src": str(src), "dst": str(dst)})
+        return self._ok(src, dst, obj_type, 0)
+
+    def msiDataObjCopy(self, src: str, dst: str, opts: str = "", status: int = 0) -> Dict[str, Any]:
+        r = self._msi_rpc("read_object", {"path": str(src)})
+        if r["status"] != 0:
+            return self._err(r["status"], src, dst, opts, r["status"])
+        self._msi_rpc("write_object", {"path": str(dst), "content_b64": r["data"].get("content_b64", "")})
+        return self._ok(src, dst, opts, 0)
+
+    def msiDataObjChksum(self, path: str, opts: str = "", out_chksum: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc("read_object", {"path": str(path)})
+        if r["status"] != 0:
+            return self._err(r["status"], path, opts, "")
+        raw = base64.b64decode(r["data"].get("content_b64", ""))
+        chksum = "sha2:" + base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
+        return self._ok(path, opts, chksum)
+
+    def msiDataObjRepl(self, path: str, opts: str = "", status: int = 0) -> Dict[str, Any]:
+        return self._ok(path, opts, 0)
+
+    def msi_touch(self, json_inp: str) -> Dict[str, Any]:
+        return self._ok(json_inp)
+
+    # --- AVU Metadata ---
+    def msiModAVUMetadata(
+        self, obj_type: str, target: str, action: str, attr: str, val: str, unit: str = ""
+    ) -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "mod_avu",
+            {
+                "action": str(action),
+                "obj_type": str(obj_type),
+                "target": str(target),
+                "attr": str(attr),
+                "val": str(val),
+                "unit": str(unit),
+            },
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], obj_type, target, action, attr, val, unit)
+        return self._ok(obj_type, target, action, attr, val, unit)
+
+    def msiSetKeyValuePairsToObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
+        pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
+        for k, v in pairs.items():
+            self._msi_rpc("mod_avu", {"action": "set", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+        return self._ok(kvp, target, obj_type)
+
+    def msiAssociateKeyValuePairsToObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
+        pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
+        for k, v in pairs.items():
+            self._msi_rpc("mod_avu", {"action": "add", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+        return self._ok(kvp, target, obj_type)
+
+    def msiRemoveKeyValuePairsFromObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
+        pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
+        for k, v in pairs.items():
+            self._msi_rpc("mod_avu", {"action": "rm", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+        return self._ok(kvp, target, obj_type)
+
+    def msi_atomic_apply_metadata_operations(self, json_inp: str, out_err: str = "") -> Dict[str, Any]:
+        payload = json.loads(str(json_inp))
+        r = self._msi_rpc("atomic_apply_metadata", payload)
+        if r["status"] != 0:
+            return self._err(r["status"], json_inp, json.dumps(r["data"]))
+        return self._ok(json_inp, "")
+
+    # --- Sudo Microservices (with Yoda pre/post policy hooks) ---
+    def msiSudoObjAclSet(
+        self, recursive: str, access: str, user: str, path: str, policy_kvp: Any = ""
+    ) -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "set_acl",
+            {
+                "path": str(path),
+                "principal": str(user),
+                "permission": str(access),
+                "recursive": str(recursive) == "recursive",
+            },
+            as_admin=True,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], recursive, access, user, path, policy_kvp)
+        return self._ok(recursive, access, user, path, policy_kvp)
+
+    def msiSudoObjMetaAdd(
+        self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
+    ) -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "mod_avu",
+            {"action": "add", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
+            as_admin=True,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+
+    def msiSudoObjMetaSet(
+        self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
+    ) -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "mod_avu",
+            {"action": "set", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
+            as_admin=True,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+
+    def msiSudoObjMetaRemove(
+        self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
+    ) -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "mod_avu",
+            {"action": "rm", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
+            as_admin=True,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+
+    def msiSudoGroupAdd(self, group_name: str, initial_user: str = "", policy_kvp: Any = "") -> Dict[str, Any]:
+        self._msi_rpc("sudo_group_add", {"group_name": str(group_name)}, as_admin=True)
+        if initial_user:
+            self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": str(initial_user)}, as_admin=True)
+        return self._ok(group_name, initial_user, policy_kvp)
+
+    def msiSudoGroupRemove(self, group_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
+        self._msi_rpc("sudo_group_remove", {"group_name": str(group_name)}, as_admin=True)
+        return self._ok(group_name, policy_kvp)
+
+    def msiSudoGroupMemberAdd(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
+        self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": str(user_name)}, as_admin=True)
+        return self._ok(group_name, user_name, policy_kvp)
+
+    def msiSudoGroupMemberRemove(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
+        self._msi_rpc("sudo_group_member_remove", {"group_name": str(group_name), "user_name": str(user_name)}, as_admin=True)
+        return self._ok(group_name, user_name, policy_kvp)
+
+    def msiSudoUserAdd(self, user_name: str, initial_pass: str = "", zone: str = "", policy_kvp: Any = "") -> Dict[str, Any]:
+        self._msi_rpc("sudo_user_add", {"user_name": str(user_name)}, as_admin=True)
+        return self._ok(user_name, initial_pass, zone, policy_kvp)
+
+    # --- UU Vault Microservices (delegated to rods-mover via rods-ctrl) ---
+    def msi_stat_vault(self, resc_id: str, path: str, out_type: str = "", out_size: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc("vault_stat", {"path": str(path)}, as_admin=True)
+        d = r.get("data", {})
+        if not d.get("exists"):
+            return self._ok(resc_id, path, "NOTEXIST", "0")
+        t = "FILE" if d.get("is_file") else "DIR"
+        return self._ok(resc_id, path, t, str(d.get("size", 0)))
+
+    def msi_file_checksum(self, path: str, resc: str, out_chksum: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc("vault_checksum", {"path": str(path)}, as_admin=True)
+        h = r.get("data", {}).get("sha256_hex", "")
+        if h:
+            chksum = "sha2:" + base64.b64encode(bytes.fromhex(h)).decode("ascii")
+        else:
+            chksum = ""
+        return self._ok(path, resc, chksum)
+
+    def msi_dir_list(self, path: str, out_json: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc("vault_dir_list", {"path": str(path)}, as_admin=True)
+        return self._ok(path, json.dumps(r.get("data", {}).get("entries", [])))
+
+    # --- Dynamic dispatch to loaded Stock Python rules & IRL (.r) rules ---
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("_"):
+            raise AttributeError(name)
+
+        # 1. Check loaded Python rules from stock yoda-ruleset
+        if name in self._py_rules:
+            fn = self._py_rules[name]
+
+            def _call_py(*args: Any) -> Dict[str, Any]:
+                rule_args = [str(a) if not isinstance(a, (irods_types.BytesBuf, irods_types.KeyValPair)) else a for a in args]
+                fn(rule_args, self, self._rei)
+                return self._ok(*rule_args)
+
+            return _call_py
+
+        # 2. Check loaded .r rules from stock yoda-ruleset
+        if self._irl.has_rule(name):
+
+            def _call_irl(*args: Any) -> Dict[str, Any]:
+                ok, out = self._irl.call_rule(name, list(args), self, self._rei)
+                if not ok:
+                    return self._err(-1, *args)
+                return self._ok(*out)
+
+            return _call_irl
+
+        raise AttributeError(f"Unknown rule or microservice: {name}")
+
+
+def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine]:
+    ruleset_dir = os.path.abspath(ruleset_dir)
+    util_dir = os.path.join(ruleset_dir, "util")
+    for p in (ruleset_dir, util_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    # Load all .r rules from stock yoda-ruleset
+    irl_engine = IRLEngine()
+    n_irl = irl_engine.load_directory(ruleset_dir)
+    print(f"[rods-rule-engine] Loaded {n_irl} IRL (.r) rule definitions from {ruleset_dir}", flush=True)
+
+    # Import stock yoda-ruleset Python modules (same list as __init__.py)
+    py_rules: Dict[str, Any] = {}
+    module_names = [
+        "admin", "arb", "browse", "checksums", "datacite", "deposit", "epic",
+        "folder", "groups", "groups_import", "json_datacite", "json_landing_page",
+        "mail", "meta", "meta_form", "notifications", "policies",
+        "policies_datamanager", "policies_datapackage_status", "policies_folder_status",
+        "provenance", "publication", "replication", "research", "revisions",
+        "schema", "schema_transformation", "schema_transformations", "settings",
+        "sram", "stats", "vault", "vault_archive", "vault_deaccession",
+    ]
+    loaded_mods = 0
+    for mod_name in module_names:
+        try:
+            mod = importlib.import_module(mod_name)
+            loaded_mods += 1
+            for attr_name in dir(mod):
+                if attr_name.startswith("_"):
+                    continue
+                obj = getattr(mod, attr_name)
+                if callable(obj):
+                    py_rules[attr_name] = obj
+        except Exception as e:
+            print(f"[rods-rule-engine] Note: module '{mod_name}' skipped ({e})", flush=True)
+
+    # Also register util/api.py's registered API functions (e.g. stage_multipart_request_*)
+    try:
+        import api as yoda_api
+
+        for k, v in getattr(yoda_api, "_api_functions", {}).items():
+            py_rules.setdefault(k, v)
+    except Exception:
+        pass
+
+    print(
+        f"[rods-rule-engine] Loaded {loaded_mods} Python modules ({len(py_rules)} callable rules/APIs)",
+        flush=True,
+    )
+    return py_rules, irl_engine
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Stock Yoda Rule Engine daemon for rods-ng")
+    ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
+    ap.add_argument("--ctrl-url", default=os.environ.get("RODS_CTRL_URL", "http://127.0.0.1:8080"))
+    ap.add_argument("--ruleset-dir", default=os.environ.get("YODA_RULESET_DIR", "/etc/irods/yoda-ruleset"))
+    args = ap.parse_args()
+
+    py_rules, irl_engine = load_stock_yoda_ruleset(args.ruleset_dir)
+    host, port_s = args.bind.rsplit(":", 1)
+    port = int(port_s)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt: str, *a: Any) -> None:
+            pass
+
+        def _send_json(self, code: int, obj: Any) -> None:
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if self.path == "/healthz":
+                self._send_json(200, {"status": "ok", "py_rules": len(py_rules), "irl_rules": len(irl_engine.rules)})
+                return
+            self._send_json(404, {"error": "not found"})
+
+        def do_POST(self) -> None:
+            if self.path != "/v1/exec_rule":
+                self._send_json(404, {"error": "not found"})
+                return
+            clen = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(clen)
+            try:
+                req = json.loads(raw)
+                rei = _make_rei(
+                    client_user=req.get("client_user", "rods"),
+                    client_zone=req.get("client_zone", "tempZone"),
+                    proxy_user=req.get("proxy_user", req.get("client_user", "rods")),
+                    proxy_zone=req.get("proxy_zone", req.get("client_zone", "tempZone")),
+                    is_admin=bool(req.get("is_admin", False)),
+                )
+                cb = Callback(
+                    ctrl_url=args.ctrl_url,
+                    session_token=req.get("session_token", ""),
+                    rei=rei,
+                    py_rules=py_rules,
+                    irl_engine=irl_engine,
+                )
+                status = irl_engine.exec_text(req.get("rule_text", ""), cb, rei)
+                self._send_json(
+                    200,
+                    {
+                        "status": status,
+                        "stdout": "".join(cb.stdout_parts),
+                        "stderr": "".join(cb.stderr_parts),
+                    },
+                )
+            except Exception as e:
+                tb = traceback.format_exc()
+                sys.stderr.write(f"[rods-rule-engine] rule error: {e}\n{tb}\n")
+                self._send_json(
+                    200,
+                    {
+                        "status": -1097000,
+                        "stdout": "",
+                        "stderr": str(e),
+                    },
+                )
+
+    srv = http.server.ThreadingHTTPServer((host, port), Handler)
+    print(f"[rods-rule-engine] Listening on {host}:{port} -> ctrl {args.ctrl_url}", flush=True)
+    srv.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

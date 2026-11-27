@@ -1,0 +1,760 @@
+"""Clean-room iRODS Rule Language (.r) lexer, parser, and evaluator.
+
+Loads and executes stock Yoda .r rulebase files (uuGroup.r, uuGroupPolicies.r,
+uuGroupPolicyChecks.r, uuSudoPolicies.r, iiFolderStatusTransitions.r, etc.)
+unmodified, as well as incoming EXEC_MY_RULE_AN rule bodies from yoda-portal.
+"""
+from __future__ import annotations
+
+import glob
+import os
+import re
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+
+class IRLFail(Exception):
+    def __init__(self, code: int = -1, msg: str = "") -> None:
+        super().__init__(msg or f"IRL fail ({code})")
+        self.code = code
+        self.msg = msg
+
+
+class IRLBreak(Exception):
+    pass
+
+
+class IRLSucceed(Exception):
+    pass
+
+
+@dataclass
+class Token:
+    kind: str
+    val: str
+    pos: int
+
+
+_TOKEN_RE = re.compile(
+    r"""
+    (?P<WS>[ \t\r\n]+)
+    |(?P<COMMENT>\#[^\n]*)
+    |(?P<DSTR>"(?:\\.|[^"\\])*")
+    |(?P<SSTR>'(?:\\.|[^'\\])*')
+    |(?P<VAR>\*[A-Za-z_][A-Za-z0-9_]*)
+    |(?P<SVAR>\$[A-Za-z_][A-Za-z0-9_]*)
+    |(?P<AT>@[A-Za-z_][A-Za-z0-9_]*)
+    |(?P<OP>==|!=|<=|>=|&&|\|\||\+\+|->|::|\+=|-=|[=<>!+\-*/%()\[\]{},;:.])
+    |(?P<NUM>\d+(?:\.\d+)?)
+    |(?P<IDENT>[A-Za-z_][A-Za-z0-9_]*)
+    """,
+    re.VERBOSE,
+)
+
+
+def tokenize(src: str) -> List[Token]:
+    tokens: List[Token] = []
+    pos = 0
+    n = len(src)
+    while pos < n:
+        m = _TOKEN_RE.match(src, pos)
+        if not m:
+            pos += 1
+            continue
+        kind = m.lastgroup
+        val = m.group(0)
+        pos = m.end()
+        if kind in ("WS", "COMMENT"):
+            continue
+        tokens.append(Token(kind, val, m.start()))
+    tokens.append(Token("EOF", "", n))
+    return tokens
+
+
+def _unescape_str(tok_val: str) -> str:
+    quote = tok_val[0]
+    inner = tok_val[1:-1]
+    if quote == '"':
+        return (
+            inner.replace(r"\"", '"')
+            .replace(r"\n", "\n")
+            .replace(r"\t", "\t")
+            .replace(r"\r", "\r")
+            .replace(r"\\", "\\")
+        )
+    return inner.replace(r"\'", "'").replace(r"\\", "\\")
+
+
+def _glob_to_regex(pat: str) -> re.Pattern:
+    # iRODS `like` uses `*` and `?` (and `\*` / `\?`)
+    out = ["^"]
+    i = 0
+    while i < len(pat):
+        ch = pat[i]
+        if ch == "\\" and i + 1 < len(pat):
+            out.append(re.escape(pat[i + 1]))
+            i += 2
+        elif ch == "*":
+            out.append(".*")
+            i += 1
+        elif ch == "?":
+            out.append(".")
+            i += 1
+        else:
+            out.append(re.escape(ch))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out), re.DOTALL)
+
+
+@dataclass
+class RuleDef:
+    name: str
+    params: List[str]
+    cond_expr: Any
+    body: Any
+
+
+class Parser:
+    def __init__(self, tokens: List[Token]) -> None:
+        self.toks = tokens
+        self.i = 0
+
+    def peek(self, offset: int = 0) -> Token:
+        idx = min(self.i + offset, len(self.toks) - 1)
+        return self.toks[idx]
+
+    def next(self) -> Token:
+        t = self.peek()
+        if self.i < len(self.toks) - 1:
+            self.i += 1
+        return t
+
+    def match(self, kind: str, val: Optional[str] = None) -> bool:
+        t = self.peek()
+        if t.kind == kind and (val is None or t.val == val):
+            self.next()
+            return True
+        return False
+
+    def expect(self, kind: str, val: Optional[str] = None) -> Token:
+        t = self.peek()
+        if t.kind == kind and (val is None or t.val == val):
+            return self.next()
+        raise SyntaxError(f"Expected {kind} {val or ''} at {t.pos}, got {t.kind}({t.val!r})")
+
+    def parse_rulebase(self) -> List[RuleDef]:
+        rules: List[RuleDef] = []
+        while self.peek().kind != "EOF":
+            if self.peek().kind == "AT":
+                # @external or similar annotation
+                self.next()
+                continue
+            if self.peek().kind == "IDENT":
+                saved = self.i
+                try:
+                    rules.append(self.parse_rule_def())
+                    continue
+                except SyntaxError:
+                    self.i = saved
+            # Skip unexpected token
+            self.next()
+        return rules
+
+    def parse_rule_def(self) -> RuleDef:
+        name = self.expect("IDENT").val
+        params: List[str] = []
+        if self.match("OP", "("):
+            if not self.match("OP", ")"):
+                while True:
+                    t = self.next()
+                    params.append(t.val)
+                    if self.match("OP", ")"):
+                        break
+                    self.expect("OP", ",")
+        cond_expr = None
+        if self.peek().kind == "IDENT" and self.peek().val == "on":
+            self.next()
+            self.expect("OP", "(")
+            cond_expr = self.parse_expr()
+            self.expect("OP", ")")
+        if self.peek().kind == "OP" and self.peek().val == "{":
+            body = self.parse_block()
+        elif self.match("OP", "="):
+            expr = self.parse_expr()
+            body = ("return_expr", expr)
+        else:
+            raise SyntaxError(f"Expected rule body for {name}")
+        return RuleDef(name=name, params=params, cond_expr=cond_expr, body=body)
+
+    def parse_exec_rule(self) -> Any:
+        # Handles `@external rule { ... }`, `rule { ... }`, or bare statements
+        while self.peek().kind == "AT":
+            self.next()
+        if self.peek().kind == "IDENT" and self.peek().val == "rule":
+            self.next()
+        if self.peek().kind == "OP" and self.peek().val == "{":
+            return self.parse_block()
+        stmts = []
+        while self.peek().kind != "EOF":
+            if self.peek().kind == "IDENT" and self.peek().val in ("INPUT", "OUTPUT"):
+                break
+            stmts.append(self.parse_stmt())
+            self.match("OP", ";")
+        return ("block", stmts)
+
+    def parse_block(self) -> Any:
+        self.expect("OP", "{")
+        stmts = []
+        while not self.match("OP", "}"):
+            if self.peek().kind == "EOF":
+                break
+            if self.match("OP", ";"):
+                continue
+            stmts.append(self.parse_stmt())
+            self.match("OP", ";")
+        return ("block", stmts)
+
+    def parse_stmt(self) -> Any:
+        t = self.peek()
+        if t.kind == "OP" and t.val == "{":
+            return self.parse_block()
+        if t.kind == "IDENT" and t.val == "if":
+            self.next()
+            self.expect("OP", "(")
+            cond = self.parse_expr()
+            self.expect("OP", ")")
+            then_b = self.parse_stmt()
+            else_b = None
+            if self.peek().kind == "IDENT" and self.peek().val == "else":
+                self.next()
+                else_b = self.parse_stmt()
+            return ("if", cond, then_b, else_b)
+        if t.kind == "IDENT" and t.val == "while":
+            self.next()
+            self.expect("OP", "(")
+            cond = self.parse_expr()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ("while", cond, body)
+        if t.kind == "IDENT" and t.val == "foreach":
+            self.next()
+            self.expect("OP", "(")
+            var_tok = self.next()
+            if self.peek().kind == "IDENT" and self.peek().val == "in":
+                self.next()
+                if self.peek().kind == "IDENT" and self.peek().val.upper() == "SELECT":
+                    q_node = self.parse_inline_select()
+                    self.expect("OP", ")")
+                    body = self.parse_stmt()
+                    return ("foreach_query", var_tok.val, q_node, body)
+                iterable = self.parse_expr()
+                self.expect("OP", ")")
+                body = self.parse_stmt()
+                return ("foreach_iter", var_tok.val, iterable, body)
+            # foreach (*x)
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ("foreach_iter", var_tok.val, ("var", var_tok.val), body)
+        if t.kind == "IDENT" and t.val == "break":
+            self.next()
+            return ("break",)
+        if t.kind == "IDENT" and t.val == "succeed":
+            self.next()
+            return ("succeed",)
+        if t.kind == "IDENT" and t.val == "cut":
+            self.next()
+            return ("noop",)
+        if t.kind == "IDENT" and t.val == "fail":
+            self.next()
+            if self.match("OP", "("):
+                arg = self.parse_expr() if self.peek().val != ")" else ("lit", -1)
+                self.expect("OP", ")")
+                return ("fail", arg)
+            return ("fail", ("lit", -1))
+        if t.kind == "IDENT" and t.val == "on":
+            self.next()
+            self.expect("OP", "(")
+            cond = self.parse_expr()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ("on", cond, body)
+
+        # Assignment: *x = expr  or  *x.*k = expr
+        if t.kind == "VAR":
+            if self.peek(1).kind == "OP" and self.peek(1).val in ("=", "+=", "-="):
+                var = self.next().val
+                op = self.next().val
+                val = self.parse_expr()
+                return ("assign", var, op, val)
+            if self.peek(1).kind == "OP" and self.peek(1).val == "." and self.peek(3).val == "=":
+                var = self.next().val
+                self.next()  # .
+                key = self.next().val
+                self.next()  # =
+                val = self.parse_expr()
+                return ("assign_field", var, key, val)
+
+        expr = self.parse_expr()
+        return ("expr", expr)
+
+    def parse_inline_select(self) -> Tuple[List[str], List[Tuple[str, str, Any]]]:
+        # SELECT col1, col2 WHERE col3 = *var AND col4 like '...'
+        self.expect("IDENT")  # SELECT
+        cols: List[str] = []
+        while self.peek().kind != "EOF":
+            if self.peek().kind == "IDENT" and self.peek().val.upper() == "WHERE":
+                self.next()
+                break
+            if self.peek().kind == "OP" and self.peek().val == ")":
+                return (cols, [])
+            tok = self.next()
+            col_name = tok.val
+            if self.match("OP", "("):
+                inner = self.next().val
+                self.expect("OP", ")")
+                col_name = f"{col_name}({inner})"
+            cols.append(col_name)
+            self.match("OP", ",")
+
+        conds: List[Tuple[str, str, Any]] = []
+        while self.peek().kind != "EOF" and not (self.peek().kind == "OP" and self.peek().val == ")"):
+            if self.peek().kind == "IDENT" and self.peek().val.upper() == "AND":
+                self.next()
+                continue
+            col = self.next().val
+            op_tok = self.next()
+            op = op_tok.val
+            if op.lower() == "not" and self.peek().val.lower() in ("like", "in"):
+                op = "not " + self.next().val.lower()
+            val_expr = self.parse_primary()
+            conds.append((col, op, val_expr))
+        return (cols, conds)
+
+    def parse_expr(self) -> Any:
+        return self.parse_or()
+
+    def parse_or(self) -> Any:
+        left = self.parse_and()
+        while (self.peek().kind == "OP" and self.peek().val == "||") or (
+            self.peek().kind == "IDENT" and self.peek().val.lower() == "or"
+        ):
+            self.next()
+            right = self.parse_and()
+            left = ("binop", "||", left, right)
+        return left
+
+    def parse_and(self) -> Any:
+        left = self.parse_cmp()
+        while (self.peek().kind == "OP" and self.peek().val == "&&") or (
+            self.peek().kind == "IDENT" and self.peek().val.lower() == "and"
+        ):
+            self.next()
+            right = self.parse_cmp()
+            left = ("binop", "&&", left, right)
+        return left
+
+    def parse_cmp(self) -> Any:
+        left = self.parse_concat()
+        while True:
+            t = self.peek()
+            if t.kind == "OP" and t.val in ("==", "!=", "<", ">", "<=", ">="):
+                op = self.next().val
+                right = self.parse_concat()
+                left = ("binop", op, left, right)
+            elif t.kind == "IDENT" and t.val.lower() == "like":
+                self.next()
+                right = self.parse_concat()
+                left = ("binop", "like", left, right)
+            elif t.kind == "IDENT" and t.val.lower() == "not" and self.peek(1).val.lower() == "like":
+                self.next()
+                self.next()
+                right = self.parse_concat()
+                left = ("binop", "not_like", left, right)
+            else:
+                break
+        return left
+
+    def parse_concat(self) -> Any:
+        left = self.parse_add()
+        while self.peek().kind == "OP" and self.peek().val == "++":
+            self.next()
+            right = self.parse_add()
+            left = ("binop", "++", left, right)
+        return left
+
+    def parse_add(self) -> Any:
+        left = self.parse_mul()
+        while self.peek().kind == "OP" and self.peek().val in ("+", "-"):
+            op = self.next().val
+            right = self.parse_mul()
+            left = ("binop", op, left, right)
+        return left
+
+    def parse_mul(self) -> Any:
+        left = self.parse_unary()
+        while self.peek().kind == "OP" and self.peek().val in ("*", "/", "%"):
+            op = self.next().val
+            right = self.parse_unary()
+            left = ("binop", op, left, right)
+        return left
+
+    def parse_unary(self) -> Any:
+        t = self.peek()
+        if (t.kind == "OP" and t.val in ("!", "-")) or (t.kind == "IDENT" and t.val.lower() == "not"):
+            op = self.next().val
+            return ("unop", "!" if op.lower() == "not" else op, self.parse_unary())
+        return self.parse_postfix()
+
+    def parse_postfix(self) -> Any:
+        node = self.parse_primary()
+        while self.peek().kind == "OP" and self.peek().val == ".":
+            self.next()
+            field = self.next().val
+            node = ("field", node, field)
+        return node
+
+    def parse_primary(self) -> Any:
+        t = self.peek()
+        if t.kind in ("DSTR", "SSTR"):
+            self.next()
+            return ("lit", _unescape_str(t.val))
+        if t.kind == "NUM":
+            self.next()
+            return ("lit", float(t.val) if "." in t.val else int(t.val))
+        if t.kind == "VAR":
+            self.next()
+            return ("var", t.val)
+        if t.kind == "SVAR":
+            self.next()
+            return ("svar", t.val)
+        if t.kind == "OP" and t.val == "(":
+            self.next()
+            expr = self.parse_expr()
+            self.expect("OP", ")")
+            return expr
+        if t.kind == "IDENT":
+            name = self.next().val
+            if name == "true":
+                return ("lit", True)
+            if name == "false":
+                return ("lit", False)
+            if self.match("OP", "("):
+                args = []
+                if not self.match("OP", ")"):
+                    while True:
+                        args.append(self.parse_expr())
+                        if self.match("OP", ")"):
+                            break
+                        self.expect("OP", ",")
+                return ("call", name, args)
+            return ("ident", name)
+        self.next()
+        return ("lit", "")
+
+
+class IRLEngine:
+    """Holds all parsed .r rules from stock yoda-ruleset and evaluates them."""
+
+    def __init__(self) -> None:
+        self.rules: Dict[str, List[RuleDef]] = {}
+
+    def load_directory(self, ruleset_dir: str) -> int:
+        count = 0
+        for path in sorted(glob.glob(os.path.join(ruleset_dir, "*.r"))):
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                src = f.read()
+            toks = tokenize(src)
+            defs = Parser(toks).parse_rulebase()
+            for r in defs:
+                self.rules.setdefault(r.name, []).append(r)
+                count += 1
+        return count
+
+    def has_rule(self, name: str) -> bool:
+        return name in self.rules
+
+    def exec_text(self, rule_text: str, callback: Any, rei: Any) -> int:
+        toks = tokenize(rule_text)
+        ast = Parser(toks).parse_exec_rule()
+        env: Dict[str, Any] = {}
+        try:
+            self._eval_stmt(ast, env, callback, rei)
+            return 0
+        except IRLSucceed:
+            return 0
+        except IRLFail as f:
+            return f.code
+
+    def call_rule(self, name: str, args: List[Any], callback: Any, rei: Any) -> Tuple[bool, List[Any]]:
+        defs = self.rules.get(name)
+        if not defs:
+            return (False, args)
+        for rdef in defs:
+            env: Dict[str, Any] = {}
+            for pname, val in zip(rdef.params, args):
+                env[pname] = val
+            if rdef.cond_expr is not None:
+                if not self._truthy(self._eval_expr(rdef.cond_expr, env, callback, rei)):
+                    continue
+            try:
+                if isinstance(rdef.body, tuple) and rdef.body[0] == "return_expr":
+                    val = self._eval_expr(rdef.body[1], env, callback, rei)
+                    out = [env.get(p, a) for p, a in zip(rdef.params, args)]
+                    return (True, [val] if not out else out)
+                self._eval_stmt(rdef.body, env, callback, rei)
+                out = [env.get(p, a) for p, a in zip(rdef.params, args)]
+                return (True, out)
+            except IRLSucceed:
+                out = [env.get(p, a) for p, a in zip(rdef.params, args)]
+                return (True, out)
+            except IRLFail:
+                continue
+        raise IRLFail(-1, f"All rule branches failed for {name}")
+
+    def _truthy(self, v: Any) -> bool:
+        if isinstance(v, bool):
+            return v
+        if isinstance(v, (int, float)):
+            return v != 0
+        if isinstance(v, str):
+            return v != "" and v != "0" and v.lower() != "false"
+        return bool(v)
+
+    def _get_svar(self, name: str, rei: Any) -> str:
+        rs = getattr(rei, "rsComm", None)
+        cu = getattr(rs, "clientUser", None)
+        pu = getattr(rs, "proxyUser", None)
+        m = {
+            "$userNameClient": getattr(cu, "userName", "rods"),
+            "$rodsZoneClient": getattr(cu, "rodsZone", "tempZone"),
+            "$userNameProxy": getattr(pu, "userName", "rods"),
+            "$rodsZoneProxy": getattr(pu, "rodsZone", "tempZone"),
+            "$otherUserName": getattr(cu, "userName", "rods"),
+        }
+        return m.get(name, "")
+
+    def _eval_stmt(self, node: Any, env: Dict[str, Any], callback: Any, rei: Any) -> Any:
+        kind = node[0]
+        if kind == "block":
+            res = None
+            for st in node[1]:
+                res = self._eval_stmt(st, env, callback, rei)
+            return res
+        if kind == "noop":
+            return None
+        if kind == "succeed":
+            raise IRLSucceed()
+        if kind == "break":
+            raise IRLBreak()
+        if kind == "fail":
+            code = self._eval_expr(node[1], env, callback, rei)
+            raise IRLFail(int(code) if str(code).lstrip("-").isdigit() else -1)
+        if kind == "assign":
+            _, var, op, val_node = node
+            val = self._eval_expr(val_node, env, callback, rei)
+            if op == "=":
+                env[var] = val
+            elif op == "+=":
+                env[var] = (env.get(var, 0) or 0) + val
+            elif op == "-=":
+                env[var] = (env.get(var, 0) or 0) - val
+            return val
+        if kind == "assign_field":
+            _, var, key, val_node = node
+            val = self._eval_expr(val_node, env, callback, rei)
+            d = env.setdefault(var, {})
+            if isinstance(d, dict):
+                d[key] = val
+            return val
+        if kind == "if":
+            _, cond, then_b, else_b = node
+            if self._truthy(self._eval_expr(cond, env, callback, rei)):
+                return self._eval_stmt(then_b, env, callback, rei)
+            elif else_b is not None:
+                return self._eval_stmt(else_b, env, callback, rei)
+            return None
+        if kind == "on":
+            _, cond, body = node
+            if self._truthy(self._eval_expr(cond, env, callback, rei)):
+                return self._eval_stmt(body, env, callback, rei)
+            return None
+        if kind == "while":
+            _, cond, body = node
+            guard = 0
+            while self._truthy(self._eval_expr(cond, env, callback, rei)) and guard < 100000:
+                guard += 1
+                try:
+                    self._eval_stmt(body, env, callback, rei)
+                except IRLBreak:
+                    break
+            return None
+        if kind == "foreach_iter":
+            _, var, iter_node, body = node
+            items = self._eval_expr(iter_node, env, callback, rei)
+            if isinstance(items, (list, tuple)):
+                for item in items:
+                    env[var] = item
+                    try:
+                        self._eval_stmt(body, env, callback, rei)
+                    except IRLBreak:
+                        break
+            return None
+        if kind == "foreach_query":
+            _, var, (cols, conds), body = node
+            cond_pairs = []
+            for c, op, vnode in conds:
+                v = str(self._eval_expr(vnode, env, callback, rei))
+                v_esc = v.replace("'", "''")
+                cond_pairs.append([c, f"{op} '{v_esc}'"])
+            selects = [[c, 0] for c in cols]
+            rows, _ = callback._exec_genquery1(selects=selects, conditions=cond_pairs, max_rows=10000)
+            for row in rows:
+                env[var] = dict(zip(cols, row))
+                try:
+                    self._eval_stmt(body, env, callback, rei)
+                except IRLBreak:
+                    break
+            return None
+        if kind == "expr":
+            return self._eval_expr(node[1], env, callback, rei)
+        return None
+
+    def _eval_expr(self, node: Any, env: Dict[str, Any], callback: Any, rei: Any) -> Any:
+        kind = node[0]
+        if kind == "lit":
+            return node[1]
+        if kind == "var":
+            return env.get(node[1], "")
+        if kind == "svar":
+            return self._get_svar(node[1], rei)
+        if kind == "ident":
+            # Bare constant rule like `uuConstants` (e.g. `IIGROUPPREFIX`)
+            if self.has_rule(node[1]):
+                _, out = self.call_rule(node[1], [], callback, rei)
+                return out[0] if out else ""
+            return node[1]
+        if kind == "field":
+            base = self._eval_expr(node[1], env, callback, rei)
+            key = node[2]
+            if isinstance(base, dict):
+                return base.get(key, "")
+            return getattr(base, key, "")
+        if kind == "unop":
+            v = self._eval_expr(node[2], env, callback, rei)
+            if node[1] == "!":
+                return not self._truthy(v)
+            if node[1] == "-":
+                return -int(v)
+        if kind == "binop":
+            op = node[1]
+            if op == "&&":
+                return self._truthy(self._eval_expr(node[2], env, callback, rei)) and self._truthy(
+                    self._eval_expr(node[3], env, callback, rei)
+                )
+            if op == "||":
+                return self._truthy(self._eval_expr(node[2], env, callback, rei)) or self._truthy(
+                    self._eval_expr(node[3], env, callback, rei)
+                )
+            l = self._eval_expr(node[2], env, callback, rei)
+            r = self._eval_expr(node[3], env, callback, rei)
+            if op == "++":
+                return f"{l}{r}"
+            if op == "==":
+                return str(l) == str(r)
+            if op == "!=":
+                return str(l) != str(r)
+            if op == "like":
+                return bool(_glob_to_regex(str(r)).match(str(l)))
+            if op == "not_like":
+                return not bool(_glob_to_regex(str(r)).match(str(l)))
+            if op in ("<", ">", "<=", ">="):
+                try:
+                    lf, rf = float(l), float(r)
+                    return eval(f"lf {op} rf")
+                except Exception:
+                    return eval(f"str(l) {op} str(r)")
+            if op in ("+", "-", "*", "/", "%"):
+                try:
+                    li, ri = int(l), int(r)
+                    if op == "+": return li + ri
+                    if op == "-": return li - ri
+                    if op == "*": return li * ri
+                    if op == "/": return li // ri if ri else 0
+                    if op == "%": return li % ri if ri else 0
+                except Exception:
+                    return 0
+        if kind == "call":
+            return self._eval_call(node[1], node[2], env, callback, rei)
+        return ""
+
+    def _eval_call(self, name: str, arg_nodes: List[Any], env: Dict[str, Any], callback: Any, rei: Any) -> Any:
+        # Built-in IRL functions
+        if name == "errorcode":
+            try:
+                self._eval_expr(arg_nodes[0], env, callback, rei)
+                return 0
+            except IRLFail as f:
+                return f.code
+            except Exception:
+                return -1
+        if name == "failmsg":
+            code = int(self._eval_expr(arg_nodes[0], env, callback, rei))
+            msg = str(self._eval_expr(arg_nodes[1], env, callback, rei)) if len(arg_nodes) > 1 else ""
+            raise IRLFail(code, msg)
+
+        vals = [self._eval_expr(a, env, callback, rei) for a in arg_nodes]
+
+        if name == "list":
+            return list(vals)
+        if name == "cons":
+            return [vals[0]] + (list(vals[1]) if isinstance(vals[1], list) else [])
+        if name == "hd":
+            return vals[0][0] if vals and vals[0] else ""
+        if name == "tl":
+            return vals[0][1:] if vals and vals[0] else []
+        if name == "elem":
+            return vals[0][int(vals[1])] if vals and isinstance(vals[0], list) else ""
+        if name == "size":
+            return len(vals[0]) if vals else 0
+        if name == "strlen":
+            return len(str(vals[0])) if vals else 0
+        if name == "substr":
+            return str(vals[0])[int(vals[1]) : int(vals[2])]
+        if name == "triml":
+            s, d = str(vals[0]), str(vals[1])
+            idx = s.find(d)
+            return s[idx + len(d) :] if idx >= 0 else s
+        if name == "trimr":
+            s, d = str(vals[0]), str(vals[1])
+            idx = s.rfind(d)
+            return s[:idx] if idx >= 0 else s
+        if name == "split":
+            return str(vals[0]).split(str(vals[1]))
+        if name == "str":
+            return str(vals[0])
+        if name == "int":
+            return int(vals[0])
+        if name == "double":
+            return float(vals[0])
+        if name == "writeLine":
+            callback.writeLine(str(vals[0]), str(vals[1]) if len(vals) > 1 else "")
+            return 0
+        if name == "writeString":
+            callback.writeString(str(vals[0]), str(vals[1]) if len(vals) > 1 else "")
+            return 0
+
+        # Dispatch to callback (handles Python rules, other .r rules, and microservices!)
+        fn = getattr(callback, name, None)
+        if fn is None:
+            raise IRLFail(-1, f"unknown rule or microservice: {name}")
+        ret = fn(*vals)
+        if isinstance(ret, dict) and "arguments" in ret:
+            out_args = ret["arguments"]
+            for a_node, new_val in zip(arg_nodes, out_args):
+                if isinstance(a_node, tuple) and a_node[0] == "var":
+                    env[a_node[1]] = new_val
+            if not ret.get("status", True):
+                raise IRLFail(ret.get("code", -1))
+            return out_args[0] if out_args else ""
+        return ret

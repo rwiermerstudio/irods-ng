@@ -1,0 +1,59 @@
+services:
+  yoda-db:
+    container_name: yoda-bench-db
+    hostname: db.yoda
+    image: postgres:18
+    command: postgres -c standard_conforming_strings=off
+    environment:
+      - POSTGRES_DB=ICAT
+      - POSTGRES_USER=irodsdb
+      - POSTGRES_PASSWORD=yodadev
+    ports:
+      - "127.0.0.1:5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U irodsdb -d ICAT"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  yoda-provider:
+    container_name: yoda-bench-provider
+    hostname: provider.yoda
+    image: ghcr.io/utrechtuniversity/yoda-provider:development
+    depends_on:
+      yoda-db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8247:1247"
+    environment:
+      - TEST_USER_PASSWORD_HASH=${TEST_USER_PASSWORD_HASH}
+    shm_size: 100mb
+    extra_hosts:
+      - "mailpit.yoda:127.0.0.1"
+      - "sram-mock.yoda:127.0.0.1"
+      - "datacite-mock.yoda:127.0.0.1"
+      - "eus.yoda:127.0.0.1"
+      - "portal.yoda:127.0.0.1"
+
+  yoda-portal:
+    container_name: yoda-bench-portal
+    hostname: portal.yoda
+    image: ghcr.io/utrechtuniversity/yoda-portal:development
+    depends_on:
+      - yoda-provider
+    ports:
+      - "127.0.0.1:8445:443"
+    extra_hosts:
+      - "eus.yoda:127.0.0.1"
+      - "public.yoda:127.0.0.1"
+      - "data.yoda:127.0.0.1"
+      - "host.docker.internal:host-gateway"
+
+  yoda-davrods:
+    container_name: yoda-bench-davrods
+    hostname: data.yoda
+    image: ghcr.io/utrechtuniversity/davrods:development
+    ports:
+      - "127.0.0.1:8446:443"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"

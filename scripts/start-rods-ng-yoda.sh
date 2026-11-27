@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Starts 1 rods-ctrl (catalog provider, port 18247 iRODS/TLS + 18088 HTTP),
+# 1 rods-mover (resource instance, port 18450 serving Yoda vault), and
+# 1 rods-rule-engine (port 18090 loading stock unmodified yoda-ruleset).
+set -euo pipefail
+REPO=/home/antigravity/rods-ng
+LOGDIR=/tmp/yoda-runtime/logs
+mkdir -p "$LOGDIR"
+
+eval "$("$REPO/target/release/rods-ctrl" keygen | sed 's/^/export /')"
+export DATABASE_URL="postgres://rods:rods_dev_password@127.0.0.1:5433/rods_ng_yoda"
+export RODS_ZONE_NAME=tempZone
+export RODS_ADMIN_USER=rods
+export RODS_ADMIN_PASSWORD=rods
+export RODS_PAM_DEV_PASSWORD=test
+export RODS_ALLOW_NATIVE_DEV=1
+
+# 1. Start rods-mover (1 resource instance)
+RODS_MOVER_BIND=127.0.0.1:18450 \
+RODS_VAULT_ROOT=/tmp/yoda-runtime/vault \
+  "$REPO/target/release/rods-mover" >"$LOGDIR/mover.log" 2>&1 &
+echo $! >"$LOGDIR/mover.pid"
+
+# 2. Start rods-rule-engine (stock unmodified yoda-ruleset)
+"$REPO/.venv/bin/python" "$REPO/crates/rods-rule-engine/server.py" \
+  --bind 127.0.0.1:18090 \
+  --ctrl-url http://127.0.0.1:18088 \
+  --ruleset-dir /tmp/yoda-runtime/yoda-ruleset >"$LOGDIR/rule_engine.log" 2>&1 &
+echo $! >"$LOGDIR/rule_engine.pid"
+
+# 3. Start rods-ctrl (1 catalog provider instance: HTTP 18088 + iRODS/TLS 18247)
+RODS_CTRL_BIND=0.0.0.0:18088 \
+RODS_IRODS_BIND=0.0.0.0:18247 \
+RODS_IRODS_TLS_CERT=/tmp/yoda-runtime/certs/server.crt \
+RODS_IRODS_TLS_KEY=/tmp/yoda-runtime/certs/server.key \
+RODS_RULE_ENGINE_URL=http://127.0.0.1:18090 \
+RODS_DB_MAX_CONNS=60 \
+  "$REPO/target/release/rods-ctrl" serve >"$LOGDIR/ctrl.log" 2>&1 &
+echo $! >"$LOGDIR/ctrl.pid"
+
+for p in 18450 18090 18088 18247; do
+  for _ in $(seq 1 100); do
+    (echo >/dev/tcp/127.0.0.1/$p) 2>/dev/null && break
+    sleep 0.1
+  done
+done
+echo "rods-ng Yoda stack UP (ctrl=18247/18088, mover=18450, rule-engine=18090)"
+wait

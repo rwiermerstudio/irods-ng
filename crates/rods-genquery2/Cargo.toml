@@ -1,0 +1,10 @@
+[package]
+name = "rods-genquery2"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+rods-core = { path = "../rods-core" }
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

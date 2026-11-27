@@ -1,0 +1,1426 @@
+mod acl;
+mod genquery1;
+mod internal_api;
+mod irods_native;
+mod irods_proto;
+mod irods_wire;
+mod query;
+mod repl;
+mod resc;
+
+use std::net::SocketAddr;
+
+use anyhow::{Context, Result};
+use argon2::password_hash::SaltString;
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::{Json, Router};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use ed25519_dalek::{SigningKey, VerifyingKey};
+use rand::rngs::OsRng;
+use rand::seq::SliceRandom;
+use rods_core::{
+    encode_signing_key, encode_verifying_key, sign_payload, signing_key_from_b64, verify_receipt,
+    verify_session, verifying_key_from_b64, AvuItem, AvuMutationRequest, CapabilityTicket,
+    CompleteUploadRequest, CreateCollectionRequest, CreateResourceRequest, CreateUserRequest,
+    DataObjectInfo, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
+    InitiateUploadResponse, ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse,
+    PermissionLevel, ReplicaInfo, ResourceInfo, SessionClaims, TicketOp,
+};
+use serde::Deserialize;
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{PgPool, Row};
+use tower_http::trace::TraceLayer;
+use tracing::info;
+use uuid::Uuid;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
+
+#[derive(Parser, Debug)]
+#[command(name = "rods-ctrl", about = "Stateless async iRODS-ng Control Plane")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Generate Ed25519 keypairs for rods-ctrl and rods-mover
+    Keygen,
+    /// Run PostgreSQL migrations and idempotently bootstrap default zone & admin user
+    Migrate {
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[arg(long, env = "RODS_ZONE_NAME", default_value = "tempZone")]
+        zone_name: String,
+        #[arg(long, env = "RODS_ADMIN_USER", default_value = "rods")]
+        admin_user: String,
+        #[arg(long, env = "RODS_ADMIN_PASSWORD", default_value = "rods")]
+        admin_password: String,
+    },
+    /// Run the stateless async Control Plane HTTP/2 API server (+ optional native iRODS port 1247)
+    Serve {
+        #[arg(long, env = "RODS_CTRL_BIND", default_value = "0.0.0.0:8080")]
+        bind: SocketAddr,
+        #[arg(long, env = "RODS_IRODS_BIND")]
+        irods_bind: Option<SocketAddr>,
+        #[arg(long, env = "RODS_IRODS_TLS_CERT")]
+        irods_tls_cert: Option<String>,
+        #[arg(long, env = "RODS_IRODS_TLS_KEY")]
+        irods_tls_key: Option<String>,
+        #[arg(long, env = "RODS_RULE_ENGINE_URL")]
+        rule_engine_url: Option<String>,
+        #[arg(long, env = "DATABASE_URL")]
+        database_url: String,
+        #[arg(long, env = "RODS_DB_MAX_CONNS", default_value_t = 50)]
+        db_max_conns: u32,
+        #[arg(long, env = "RODS_CTRL_PRIVATE_KEY")]
+        ctrl_private_key: String,
+        #[arg(long, env = "RODS_MOVER_PUBLIC_KEY")]
+        mover_public_key: String,
+        #[arg(long, env = "RODS_ZONE_NAME", default_value = "tempZone")]
+        zone_name: String,
+        #[arg(long, env = "RODS_ADMIN_USER", default_value = "rods")]
+        admin_user: String,
+        #[arg(long, env = "RODS_ADMIN_PASSWORD", default_value = "rods")]
+        admin_password: String,
+        #[arg(long, env = "RODS_AUTO_MIGRATE", default_value_t = false)]
+        auto_migrate: bool,
+        #[arg(long, env = "RODS_QUERY_TIMEOUT_MS", default_value_t = 5000)]
+        query_timeout_ms: u64,
+        #[arg(long, env = "RODS_QUERY_DEFAULT_LIMIT", default_value_t = 1000)]
+        query_default_limit: i64,
+        #[arg(long, env = "RODS_QUERY_MAX_LIMIT", default_value_t = 10000)]
+        query_max_limit: i64,
+    },
+}
+
+#[derive(Clone)]
+pub(crate) struct AppState {
+    pub pool: PgPool,
+    pub ctrl_sk: SigningKey,
+    pub ctrl_vk: VerifyingKey,
+    pub mover_vk: VerifyingKey,
+    pub http: reqwest::Client,
+    pub zone_name: String,
+    pub rule_engine_url: Option<String>,
+    pub query_timeout_ms: u64,
+    pub query_default_limit: i64,
+    pub query_max_limit: i64,
+}
+
+#[derive(Debug)]
+pub(crate) struct ApiError(pub StatusCode, pub String);
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(e: sqlx::Error) -> Self {
+        ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+    }
+}
+
+fn hash_password(password: &str) -> Result<String> {
+    let salt = SaltString::generate(&mut OsRng);
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("argon2 hash failed: {e}"))?
+        .to_string();
+    Ok(hash)
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    let Ok(parsed) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
+}
+
+pub(crate) fn normalize_path(path: &str) -> Result<String, ApiError> {
+    let trimmed = path.trim().trim_end_matches('/');
+    if !trimmed.starts_with('/') || trimmed.contains("..") {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid logical path: {path}"),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn split_logical_path(path: &str) -> Result<(String, String), ApiError> {
+    let norm = normalize_path(path)?;
+    let (coll, name) = norm
+        .rsplit_once('/')
+        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "path must include collection".into()))?;
+    if coll.is_empty() || name.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid data object path: {path}"),
+        ));
+    }
+    Ok((coll.to_string(), name.to_string()))
+}
+
+pub(crate) fn authenticate(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<SessionClaims, ApiError> {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing bearer token".into()))?;
+    verify_session(auth, &state.ctrl_vk)
+        .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, format!("invalid session: {e}")))
+}
+
+async fn run_migrations_and_bootstrap(
+    pool: &PgPool,
+    zone_name: &str,
+    admin_user: &str,
+    admin_password: &str,
+) -> Result<()> {
+    info!("Running PostgreSQL catalog migrations...");
+    MIGRATOR.run(pool).await.context("run sqlx migrations")?;
+
+    let existing_zone: Option<Uuid> =
+        sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1")
+            .bind(zone_name)
+            .fetch_optional(pool)
+            .await?;
+
+    let zone_id = if let Some(id) = existing_zone {
+        id
+    } else {
+        let id = Uuid::new_v4();
+        sqlx::query("INSERT INTO zones (zone_id, name, is_local) VALUES ($1, $2, TRUE)")
+            .bind(id)
+            .bind(zone_name)
+            .execute(pool)
+            .await?;
+        info!(zone = zone_name, "Bootstrapped default zone");
+        id
+    };
+
+    let existing_admin: Option<Uuid> =
+        sqlx::query_scalar("SELECT principal_id FROM principals WHERE zone_id = $1 AND name = $2")
+            .bind(zone_id)
+            .bind(admin_user)
+            .fetch_optional(pool)
+            .await?;
+
+    let admin_id = if let Some(id) = existing_admin {
+        id
+    } else {
+        let id = Uuid::new_v4();
+        let pw_hash = hash_password(admin_password)?;
+        sqlx::query(
+            "INSERT INTO principals (principal_id, zone_id, name, kind, password_hash) \
+             VALUES ($1, $2, $3, 'admin', $4)",
+        )
+        .bind(id)
+        .bind(zone_id)
+        .bind(admin_user)
+        .bind(pw_hash)
+        .execute(pool)
+        .await?;
+        info!(admin = admin_user, "Bootstrapped admin user");
+        id
+    };
+
+    // Ensure /<zone>, /<zone>/home, /<zone>/home/<admin> collections exist
+    let paths = [
+        format!("/{zone_name}"),
+        format!("/{zone_name}/home"),
+        format!("/{zone_name}/home/{admin_user}"),
+    ];
+    let mut parent_id: Option<Uuid> = None;
+    for p in paths {
+        let cid: Option<Uuid> =
+            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(&p)
+                .fetch_optional(pool)
+                .await?;
+        parent_id = Some(if let Some(id) = cid {
+            id
+        } else {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(parent_id)
+            .bind(&p)
+            .bind(admin_id)
+            .execute(pool)
+            .await?;
+            id
+        });
+    }
+
+    Ok(())
+}
+
+// --- HTTP Handlers ---
+
+async fn healthz() -> &'static str {
+    "ok"
+}
+
+async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
+    sqlx::query_scalar::<_, i32>("SELECT 1")
+        .fetch_one(&state.pool)
+        .await
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("db not ready: {e}")))?;
+    Ok("ready")
+}
+
+async fn login(
+    State(state): State<AppState>,
+    Json(req): Json<LoginRequest>,
+) -> Result<Json<LoginResponse>, ApiError> {
+    let row = sqlx::query(
+        "SELECT p.principal_id, p.name, p.kind, p.password_hash, z.name AS zone_name \
+         FROM principals p JOIN zones z ON p.zone_id = z.zone_id \
+         WHERE z.name = $1 AND p.name = $2",
+    )
+    .bind(&req.zone_name)
+    .bind(&req.username)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
+
+    let pw_hash: Option<String> = row.get("password_hash");
+    let valid = pw_hash
+        .as_deref()
+        .map(|h| verify_password(&req.password, h))
+        .unwrap_or(false);
+    if !valid {
+        return Err(ApiError(
+            StatusCode::UNAUTHORIZED,
+            "invalid credentials".into(),
+        ));
+    }
+
+    let principal_id: Uuid = row.get("principal_id");
+    let kind: String = row.get("kind");
+    let is_admin = kind == "admin";
+    let exp = Utc::now().timestamp() + 86_400;
+
+    let claims = SessionClaims {
+        principal_id,
+        username: req.username.clone(),
+        zone_name: req.zone_name.clone(),
+        is_admin,
+        exp,
+    };
+    let token = sign_payload(&claims, &state.ctrl_sk)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(LoginResponse {
+        token,
+        username: req.username,
+        zone_name: req.zone_name,
+        is_admin,
+        expires_at: exp,
+    }))
+}
+
+async fn create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUserRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1")
+        .bind(&claims.zone_name)
+        .fetch_one(&state.pool)
+        .await?;
+    let pw_hash = hash_password(&req.password)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let uid = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO principals (principal_id, zone_id, name, kind, password_hash) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(uid)
+    .bind(zone_id)
+    .bind(&req.username)
+    .bind(&req.kind)
+    .bind(pw_hash)
+    .execute(&state.pool)
+    .await?;
+
+    // Create home collection
+    let home_parent: Option<Uuid> =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(format!("/{}/home", claims.zone_name))
+            .fetch_optional(&state.pool)
+            .await?;
+    if let Some(pid) = home_parent {
+        let _ = sqlx::query(
+            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(pid)
+        .bind(format!("/{}/home/{}", claims.zone_name, req.username))
+        .bind(uid)
+        .execute(&state.pool)
+        .await;
+    }
+
+    Ok(StatusCode::CREATED)
+}
+
+async fn create_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateResourceRequest>,
+) -> Result<Json<ResourceInfo>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources (resource_id, name, kind, mover_url, vault_path, status) \
+         VALUES ($1, $2, $3, $4, $5, 'up')",
+    )
+    .bind(id)
+    .bind(&req.name)
+    .bind(&req.kind)
+    .bind(&req.mover_url)
+    .bind(&req.vault_path)
+    .execute(&state.pool)
+    .await?;
+
+    Ok(Json(ResourceInfo {
+        resource_id: id,
+        name: req.name,
+        kind: req.kind,
+        mover_url: req.mover_url,
+        vault_path: req.vault_path,
+        status: "up".into(),
+        parent_id: None,
+        parent_name: None,
+    }))
+}
+
+async fn list_resources(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ResourceInfo>>, ApiError> {
+    let _claims = authenticate(&headers, &state)?;
+    let rows = sqlx::query(
+        "SELECT r.resource_id, r.name, r.kind, r.mover_url, r.vault_path, r.status, \
+                r.parent_id, p.name AS parent_name \
+         FROM resources r \
+         LEFT JOIN resources p ON r.parent_id = p.resource_id \
+         ORDER BY r.name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let list = rows
+        .into_iter()
+        .map(|r| ResourceInfo {
+            resource_id: r.get("resource_id"),
+            name: r.get("name"),
+            kind: r.get("kind"),
+            mover_url: r.get("mover_url"),
+            vault_path: r.get("vault_path"),
+            status: r.get("status"),
+            parent_id: r.get("parent_id"),
+            parent_name: r.get("parent_name"),
+        })
+        .collect();
+    Ok(Json(list))
+}
+
+async fn create_collection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCollectionRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let target = normalize_path(&req.path)?;
+    let segments: Vec<&str> = target.trim_start_matches('/').split('/').collect();
+    if segments.len() < 2 {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "cannot create zone root".into(),
+        ));
+    }
+
+    if req.parents {
+        // First find the deepest existing ancestor and verify CreateObject permission on it.
+        let mut cur = String::new();
+        let mut deepest_existing: Option<Uuid> = None;
+        let mut all_exist = true;
+        for seg in &segments {
+            cur.push('/');
+            cur.push_str(seg);
+            let existing: Option<Uuid> =
+                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                    .bind(&cur)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            if let Some(id) = existing {
+                deepest_existing = Some(id);
+            } else {
+                all_exist = false;
+                break;
+            }
+        }
+        if !all_exist {
+            let anc_id = deepest_existing.ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    "no existing ancestor collection found".into(),
+                )
+            })?;
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "collection",
+                anc_id,
+                PermissionLevel::CreateObject,
+            )
+            .await?;
+        }
+
+        let mut cur = String::new();
+        let mut parent_id: Option<Uuid> = None;
+        for seg in segments {
+            cur.push('/');
+            cur.push_str(seg);
+            let existing: Option<Uuid> =
+                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                    .bind(&cur)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            parent_id = Some(if let Some(id) = existing {
+                id
+            } else {
+                let id = Uuid::new_v4();
+                sqlx::query(
+                    "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind(id)
+                .bind(parent_id)
+                .bind(&cur)
+                .bind(claims.principal_id)
+                .execute(&state.pool)
+                .await?;
+                id
+            });
+        }
+    } else {
+        let (parent_path, _) = split_logical_path(&target)?;
+        let parent_id: Uuid =
+            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(&parent_path)
+                .fetch_optional(&state.pool)
+                .await?
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::NOT_FOUND,
+                        format!("parent collection not found: {parent_path}"),
+                    )
+                })?;
+        acl::require_permission(
+            &state.pool,
+            &claims,
+            "collection",
+            parent_id,
+            PermissionLevel::CreateObject,
+        )
+        .await?;
+        sqlx::query(
+            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+             VALUES ($1, $2, $3, $4)",
+        )
+        .bind(Uuid::new_v4())
+        .bind(parent_id)
+        .bind(&target)
+        .bind(claims.principal_id)
+        .execute(&state.pool)
+        .await?;
+    }
+
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct PathQuery {
+    pub path: String,
+}
+
+async fn list_collection(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<ListCollectionResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let path = normalize_path(&q.path)?;
+
+    let coll_id: Uuid = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+        .bind(&path)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("collection not found: {path}")))?;
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "collection",
+        coll_id,
+        PermissionLevel::ReadMetadata,
+    )
+    .await?;
+
+    let min_read_meta = PermissionLevel::ReadMetadata.as_i16();
+    let subcollections: Vec<String> = if claims.is_admin {
+        sqlx::query_scalar("SELECT path FROM collections WHERE parent_id = $1 ORDER BY path")
+            .bind(coll_id)
+            .fetch_all(&state.pool)
+            .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT c.path FROM collections c \
+             WHERE c.parent_id = $1 \
+               AND (c.owner_id = $2 \
+                    OR EXISTS (SELECT 1 FROM acls a \
+                               WHERE a.target_kind = 'collection' \
+                                 AND a.target_id = c.collection_id \
+                                 AND a.permission_level >= $3 \
+                                 AND (a.principal_id = $2 \
+                                      OR a.principal_id IN (SELECT group_id FROM principal_memberships WHERE member_id = $2)))) \
+             ORDER BY c.path",
+        )
+        .bind(coll_id)
+        .bind(claims.principal_id)
+        .bind(min_read_meta)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    let obj_rows = if claims.is_admin {
+        sqlx::query(
+            "SELECT o.object_id, o.name, p.name AS owner \
+             FROM data_objects o JOIN principals p ON o.owner_id = p.principal_id \
+             WHERE o.collection_id = $1 ORDER BY o.name",
+        )
+        .bind(coll_id)
+        .fetch_all(&state.pool)
+        .await?
+    } else {
+        sqlx::query(
+            "SELECT o.object_id, o.name, p.name AS owner \
+             FROM data_objects o JOIN principals p ON o.owner_id = p.principal_id \
+             WHERE o.collection_id = $1 \
+               AND (o.owner_id = $2 \
+                    OR EXISTS (SELECT 1 FROM acls a \
+                               WHERE a.target_kind = 'object' \
+                                 AND a.target_id = o.object_id \
+                                 AND a.permission_level >= $3 \
+                                 AND (a.principal_id = $2 \
+                                      OR a.principal_id IN (SELECT group_id FROM principal_memberships WHERE member_id = $2)))) \
+             ORDER BY o.name",
+        )
+        .bind(coll_id)
+        .bind(claims.principal_id)
+        .bind(min_read_meta)
+        .fetch_all(&state.pool)
+        .await?
+    };
+
+    let mut objects = Vec::with_capacity(obj_rows.len());
+    for row in obj_rows {
+        let object_id: Uuid = row.get("object_id");
+        let rep_rows = sqlx::query(
+            "SELECT r.replica_id, r.replica_num, res.name AS resource_name, \
+                    r.physical_path, r.size_bytes, r.checksum, r.status, r.modified_at \
+             FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+             WHERE r.object_id = $1 ORDER BY r.replica_num",
+        )
+        .bind(object_id)
+        .fetch_all(&state.pool)
+        .await?;
+
+        let replicas = rep_rows
+            .into_iter()
+            .map(|rr| ReplicaInfo {
+                replica_id: rr.get("replica_id"),
+                replica_num: rr.get("replica_num"),
+                resource_name: rr.get("resource_name"),
+                physical_path: rr.get("physical_path"),
+                size_bytes: rr.get("size_bytes"),
+                checksum: rr.get("checksum"),
+                status: rr.get("status"),
+                modified_at: rr.get("modified_at"),
+            })
+            .collect();
+
+        objects.push(DataObjectInfo {
+            object_id,
+            name: row.get("name"),
+            owner: row.get("owner"),
+            replicas,
+        });
+    }
+
+    Ok(Json(ListCollectionResponse {
+        path,
+        subcollections,
+        objects,
+    }))
+}
+
+async fn delete_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PathQuery>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (coll_path, name) = split_logical_path(&q.path)?;
+
+    let object_id: Uuid = sqlx::query_scalar(
+        "SELECT o.object_id FROM data_objects o \
+         JOIN collections c ON o.collection_id = c.collection_id \
+         WHERE c.path = $1 AND o.name = $2",
+    )
+    .bind(&coll_path)
+    .bind(&name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("data object not found: {}", q.path),
+        )
+    })?;
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "object",
+        object_id,
+        PermissionLevel::DeleteObject,
+    )
+    .await?;
+
+    // Collect physical replicas for best-effort mover cleanup after DB deletion
+    let rep_rows = sqlx::query(
+        "SELECT r.replica_id, r.physical_path, res.mover_url \
+         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+         WHERE r.object_id = $1",
+    )
+    .bind(object_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("DELETE FROM avus WHERE target_kind = 'object' AND target_id = $1")
+        .bind(object_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM acls WHERE target_kind = 'object' AND target_id = $1")
+        .bind(object_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
+        .bind(object_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    for r in rep_rows {
+        let replica_id: Uuid = r.get("replica_id");
+        let physical_path: String = r.get("physical_path");
+        let mover_url: String = r.get("mover_url");
+        repl::delete_mover_replica_best_effort(&state, replica_id, &physical_path, &mover_url)
+            .await;
+    }
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn initiate_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InitiateUploadRequest>,
+) -> Result<Json<InitiateUploadResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
+
+    let coll_id: Uuid = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+        .bind(&coll_path)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("collection not found: {coll_path}"),
+            )
+        })?;
+
+    // Check existing object + enforce ACL before allocating replicas
+    let existing_obj_pre: Option<Uuid> = sqlx::query_scalar(
+        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
+    )
+    .bind(coll_id)
+    .bind(&obj_name)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    match existing_obj_pre {
+        Some(id) if req.force => {
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "object",
+                id,
+                PermissionLevel::ModifyObject,
+            )
+            .await?;
+        }
+        Some(_) => {
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "collection",
+                coll_id,
+                PermissionLevel::CreateObject,
+            )
+            .await?;
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "data object already exists (use -f to overwrite)".into(),
+            ));
+        }
+        None => {
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "collection",
+                coll_id,
+                PermissionLevel::CreateObject,
+            )
+            .await?;
+        }
+    }
+
+    // Resolve target leaf storage resource via composable resource hierarchy
+    let leaf = resc::resolve_upload_leaf(&state.pool, req.resource_name.as_deref()).await?;
+    let resource_id = leaf.resource_id;
+    let mover_url = leaf.mover_url;
+
+    let mut tx = state.pool.begin().await?;
+
+    let existing_obj: Option<Uuid> = sqlx::query_scalar(
+        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
+    )
+    .bind(coll_id)
+    .bind(&obj_name)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let object_id = match existing_obj {
+        Some(id) if req.force => {
+            sqlx::query("DELETE FROM replicas WHERE object_id = $1")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            id
+        }
+        Some(_) => {
+            return Err(ApiError(
+                StatusCode::CONFLICT,
+                "data object already exists (use -f to overwrite)".into(),
+            ));
+        }
+        None => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO data_objects (object_id, collection_id, name, owner_id) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(coll_id)
+            .bind(&obj_name)
+            .bind(claims.principal_id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
+
+    let replica_id = Uuid::new_v4();
+    let rel_physical = format!(
+        "{}/{}",
+        coll_path.trim_start_matches('/'),
+        obj_name
+    );
+
+    sqlx::query(
+        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
+         VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+    )
+    .bind(replica_id)
+    .bind(object_id)
+    .bind(resource_id)
+    .bind(&rel_physical)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let ticket_payload = CapabilityTicket {
+        replica_id,
+        op: TicketOp::Upload,
+        physical_path: rel_physical,
+        max_bytes: req.size_bytes.max(1),
+        mover_url: mover_url.clone(),
+        exp: Utc::now().timestamp() + 900,
+    };
+    let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(InitiateUploadResponse {
+        replica_id,
+        mover_url,
+        ticket,
+    }))
+}
+
+async fn complete_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CompleteUploadRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let receipt = verify_receipt(&req.signed_receipt, &state.mover_vk)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid commit receipt: {e}")))?;
+
+    let meta_row = sqlx::query(
+        "SELECT object_id, resource_id FROM replicas WHERE replica_id = $1 AND status = 'intermediate'",
+    )
+    .bind(receipt.replica_id)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "intermediate replica not found".into()))?;
+
+    let object_id: Uuid = meta_row.get("object_id");
+    let resource_id: Uuid = meta_row.get("resource_id");
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "object",
+        object_id,
+        PermissionLevel::ModifyObject,
+    )
+    .await?;
+
+    let mut tx = state.pool.begin().await?;
+    let updated = sqlx::query(
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() \
+         WHERE replica_id = $3 AND status = 'intermediate'",
+    )
+    .bind(receipt.bytes_written as i64)
+    .bind(&receipt.sha256)
+    .bind(receipt.replica_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if updated.rows_affected() == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            "intermediate replica not found".into(),
+        ));
+    }
+
+    // Transactional outbox event for async PEPs (auditing, tiering, replication)
+    let event_payload = serde_json::json!({
+        "replica_id": receipt.replica_id,
+        "physical_path": receipt.physical_path,
+        "bytes_written": receipt.bytes_written,
+        "sha256": receipt.sha256,
+        "actor": claims.username,
+    });
+    sqlx::query("INSERT INTO outbox_events (topic, payload) VALUES ('object.put', $1)")
+        .bind(event_payload)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+
+    // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
+    let repl_targets = resc::find_replication_targets(&state.pool, resource_id).await?;
+    for target_leaf in repl_targets {
+        repl::replicate_object_to_leaf(&state, object_id, &target_leaf, &claims.username, false)
+            .await?;
+    }
+
+    Ok(StatusCode::OK)
+}
+
+async fn initiate_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InitiateDownloadRequest>,
+) -> Result<Json<InitiateDownloadResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
+
+    let object_id: Uuid = sqlx::query_scalar(
+        "SELECT o.object_id FROM data_objects o \
+         JOIN collections c ON o.collection_id = c.collection_id \
+         WHERE c.path = $1 AND o.name = $2",
+    )
+    .bind(&coll_path)
+    .bind(&obj_name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("data object not found: {}", req.logical_path),
+        )
+    })?;
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "object",
+        object_id,
+        PermissionLevel::ReadObject,
+    )
+    .await?;
+
+    let row = if let Some(ref rname) = req.resource_name {
+        let (root_kind, leaf_ids) = resc::resolve_descendant_leaves(&state.pool, rname).await?;
+        let rows = sqlx::query(
+            "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
+             FROM replicas r \
+             JOIN resources res ON r.resource_id = res.resource_id \
+             WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
+               AND r.resource_id = ANY($2) \
+             ORDER BY r.replica_num ASC",
+        )
+        .bind(object_id)
+        .bind(&leaf_ids)
+        .fetch_all(&state.pool)
+        .await?;
+
+        if root_kind == "random" {
+            let mut rng = rand::thread_rng();
+            let chosen_idx = (0..rows.len()).collect::<Vec<_>>().choose(&mut rng).copied();
+            chosen_idx.map(|i| rows.into_iter().nth(i).unwrap())
+        } else {
+            rows.into_iter().next()
+        }
+    } else {
+        sqlx::query(
+            "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
+             FROM replicas r \
+             JOIN resources res ON r.resource_id = res.resource_id \
+             WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
+             ORDER BY r.replica_num ASC LIMIT 1",
+        )
+        .bind(object_id)
+        .fetch_optional(&state.pool)
+        .await?
+    }
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("no good replica found for {}", req.logical_path),
+        )
+    })?;
+
+    let replica_id: Uuid = row.get("replica_id");
+    let physical_path: String = row.get("physical_path");
+    let size_bytes: i64 = row.get("size_bytes");
+    let sha256: Option<String> = row.get("checksum");
+    let mover_url: String = row.get("mover_url");
+
+    // Track replica access time asynchronously in DB
+    let _ = sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
+        .bind(replica_id)
+        .execute(&state.pool)
+        .await;
+
+    let ticket_payload = CapabilityTicket {
+        replica_id,
+        op: TicketOp::Download,
+        physical_path,
+        max_bytes: size_bytes as u64,
+        mover_url: mover_url.clone(),
+        exp: Utc::now().timestamp() + 900,
+    };
+    let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    Ok(Json(InitiateDownloadResponse {
+        replica_id,
+        size_bytes: size_bytes as u64,
+        sha256,
+        mover_url,
+        ticket,
+    }))
+}
+
+async fn resolve_avu_target(
+    pool: &PgPool,
+    target_kind: &str,
+    logical_path: &str,
+    default_zone: &str,
+) -> Result<Uuid, ApiError> {
+    match target_kind {
+        "collection" => {
+            let p = normalize_path(logical_path)?;
+            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(p)
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "collection not found".into()))
+        }
+        "object" => {
+            let (coll, name) = split_logical_path(logical_path)?;
+            sqlx::query_scalar(
+                "SELECT o.object_id FROM data_objects o JOIN collections c ON o.collection_id = c.collection_id \
+                 WHERE c.path = $1 AND o.name = $2",
+            )
+            .bind(coll)
+            .bind(name)
+            .fetch_optional(pool)
+            .await?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "data object not found".into()))
+        }
+        "resource" => {
+            sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+                .bind(logical_path.trim())
+                .fetch_optional(pool)
+                .await?
+                .ok_or_else(|| {
+                    ApiError(
+                        StatusCode::NOT_FOUND,
+                        format!("resource not found: {logical_path}"),
+                    )
+                })
+        }
+        "principal" => acl::resolve_principal(pool, logical_path, default_zone).await,
+        _ => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "target_kind must be object, collection, resource, or principal".into(),
+        )),
+    }
+}
+
+async fn check_avu_permission(
+    pool: &PgPool,
+    claims: &SessionClaims,
+    target_kind: &str,
+    target_id: Uuid,
+    required: PermissionLevel,
+    is_read: bool,
+) -> Result<(), ApiError> {
+    match target_kind {
+        "object" | "collection" => {
+            acl::require_permission(pool, claims, target_kind, target_id, required).await
+        }
+        "resource" | "principal" => {
+            if is_read || claims.is_admin {
+                Ok(())
+            } else {
+                Err(ApiError(
+                    StatusCode::FORBIDDEN,
+                    format!("admin required to modify AVUs on {target_kind}"),
+                ))
+            }
+        }
+        _ => Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported target_kind: {target_kind}"),
+        )),
+    }
+}
+
+async fn add_avu(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AvuMutationRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let target_id = resolve_avu_target(
+        &state.pool,
+        &req.target_kind,
+        &req.logical_path,
+        &claims.zone_name,
+    )
+    .await?;
+    check_avu_permission(
+        &state.pool,
+        &claims,
+        &req.target_kind,
+        target_id,
+        PermissionLevel::CreateMetadata,
+        false,
+    )
+    .await?;
+    sqlx::query(
+        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit) \
+         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&req.target_kind)
+    .bind(target_id)
+    .bind(&req.avu.attribute)
+    .bind(&req.avu.value)
+    .bind(&req.avu.unit)
+    .execute(&state.pool)
+    .await?;
+    Ok(StatusCode::CREATED)
+}
+
+#[derive(Deserialize)]
+struct AvuListQuery {
+    target_kind: String,
+    path: String,
+}
+
+async fn list_avus(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AvuListQuery>,
+) -> Result<Json<ListAvusResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let target_id =
+        resolve_avu_target(&state.pool, &q.target_kind, &q.path, &claims.zone_name).await?;
+    check_avu_permission(
+        &state.pool,
+        &claims,
+        &q.target_kind,
+        target_id,
+        PermissionLevel::ReadMetadata,
+        true,
+    )
+    .await?;
+    let rows = sqlx::query(
+        "SELECT attribute, value, unit FROM avus \
+         WHERE target_kind = $1 AND target_id = $2 ORDER BY attribute, value",
+    )
+    .bind(&q.target_kind)
+    .bind(target_id)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let avus = rows
+        .into_iter()
+        .map(|r| AvuItem {
+            attribute: r.get("attribute"),
+            value: r.get("value"),
+            unit: r.get("unit"),
+        })
+        .collect();
+
+    Ok(Json(ListAvusResponse {
+        logical_path: q.path,
+        avus,
+    }))
+}
+
+async fn delete_avu(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AvuMutationRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let target_id = resolve_avu_target(
+        &state.pool,
+        &req.target_kind,
+        &req.logical_path,
+        &claims.zone_name,
+    )
+    .await?;
+    check_avu_permission(
+        &state.pool,
+        &claims,
+        &req.target_kind,
+        target_id,
+        PermissionLevel::DeleteMetadata,
+        false,
+    )
+    .await?;
+    sqlx::query(
+        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 \
+         AND attribute = $3 AND value = $4 AND unit = $5",
+    )
+    .bind(&req.target_kind)
+    .bind(target_id)
+    .bind(&req.avu.attribute)
+    .bind(&req.avu.value)
+    .bind(&req.avu.unit)
+    .execute(&state.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .json()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rods_ctrl=info,tower_http=info".into()),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.cmd {
+        Command::Keygen => {
+            let ctrl_sk = SigningKey::generate(&mut OsRng);
+            let mover_sk = SigningKey::generate(&mut OsRng);
+            println!("RODS_CTRL_PRIVATE_KEY={}", encode_signing_key(&ctrl_sk));
+            println!(
+                "RODS_CTRL_PUBLIC_KEY={}",
+                encode_verifying_key(&ctrl_sk.verifying_key())
+            );
+            println!("RODS_MOVER_PRIVATE_KEY={}", encode_signing_key(&mover_sk));
+            println!(
+                "RODS_MOVER_PUBLIC_KEY={}",
+                encode_verifying_key(&mover_sk.verifying_key())
+            );
+        }
+        Command::Migrate {
+            database_url,
+            zone_name,
+            admin_user,
+            admin_password,
+        } => {
+            let pool = PgPoolOptions::new()
+                .max_connections(5)
+                .connect(&database_url)
+                .await?;
+            run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password).await?;
+            info!("Migration and bootstrap complete.");
+        }
+        Command::Serve {
+            bind,
+            irods_bind,
+            irods_tls_cert,
+            irods_tls_key,
+            rule_engine_url,
+            database_url,
+            db_max_conns,
+            ctrl_private_key,
+            mover_public_key,
+            zone_name,
+            admin_user,
+            admin_password,
+            auto_migrate,
+            query_timeout_ms,
+            query_default_limit,
+            query_max_limit,
+        } => {
+            let pool = PgPoolOptions::new()
+                .max_connections(db_max_conns)
+                .connect(&database_url)
+                .await
+                .context("connect to PostgreSQL")?;
+
+            if auto_migrate {
+                run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password)
+                    .await?;
+            }
+
+            let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
+            let ctrl_vk = ctrl_sk.verifying_key();
+            let mover_vk = verifying_key_from_b64(&mover_public_key)?;
+
+            let state = AppState {
+                pool,
+                ctrl_sk,
+                ctrl_vk,
+                mover_vk,
+                http: reqwest::Client::new(),
+                zone_name: zone_name.clone(),
+                rule_engine_url,
+                query_timeout_ms,
+                query_default_limit,
+                query_max_limit,
+            };
+
+            if let Some(irods_addr) = irods_bind {
+                let tls_acceptor = match (irods_tls_cert.as_deref(), irods_tls_key.as_deref()) {
+                    (Some(cert), Some(key)) => Some(irods_wire::load_tls_acceptor(cert, key)?),
+                    _ => None,
+                };
+                let proto_state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) =
+                        irods_proto::serve_irods_protocol(irods_addr, proto_state, tls_acceptor)
+                            .await
+                    {
+                        tracing::error!(error = %e, "native iRODS protocol listener failed");
+                    }
+                });
+            }
+
+            let app = Router::new()
+                .route("/healthz", get(healthz))
+                .route("/readyz", get(readyz))
+                .route("/v1/auth/login", post(login))
+                .route("/v1/users", post(create_user))
+                .route("/v1/groups", post(acl::create_group))
+                .route(
+                    "/v1/groups/members",
+                    post(acl::add_group_member).delete(acl::remove_group_member),
+                )
+                .route("/v1/resources", post(create_resource).get(list_resources))
+                .route(
+                    "/v1/resources/children",
+                    post(resc::add_child_to_resource).delete(resc::remove_child_from_resource),
+                )
+                .route("/v1/collections", post(create_collection))
+                .route("/v1/collections/list", get(list_collection))
+                .route("/v1/objects", delete(delete_object))
+                .route("/v1/objects/replicate", post(repl::replicate_object))
+                .route("/v1/objects/trim", post(repl::trim_object))
+                .route("/v1/transfers/upload/initiate", post(initiate_upload))
+                .route("/v1/transfers/upload/complete", post(complete_upload))
+                .route("/v1/transfers/download/initiate", post(initiate_download))
+                .route("/v1/avus", post(add_avu).get(list_avus).delete(delete_avu))
+                .route("/v1/acls", post(acl::set_acl).get(acl::list_acls))
+                .route("/v1/query", post(query::execute_query))
+                .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
+                .route("/v1/internal/msi", post(internal_api::internal_msi))
+                .layer(TraceLayer::new_for_http())
+                .with_state(state);
+
+            info!(bind = %bind, db_max_conns, "starting rods-ctrl");
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            axum::serve(listener, app).await?;
+        }
+    }
+
+    Ok(())
+}

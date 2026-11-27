@@ -1,0 +1,1141 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{anyhow, bail, Context, Result};
+use reqwest::Client;
+use rods_core::{
+    AvuItem, AvuMutationRequest, CompleteUploadRequest, CreateCollectionRequest,
+    CreateGroupRequest, CreateResourceRequest, CreateUserRequest, FinalizeMoverResponse,
+    GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
+    InitiateUploadResponse, ListAclsResponse, ListAvusResponse, ListCollectionResponse,
+    LoginRequest, LoginResponse, QueryRequest, QueryResponse, ReplicateRequest, ReplicateResponse,
+    ResourceChildRequest, ResourceInfo, SetAclRequest, TrimRequest, TrimResponse,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB parallel chunks
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RodsEnv {
+    irods_endpoint: String,
+    irods_zone_name: String,
+    irods_user_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SessionFile {
+    endpoint: String,
+    zone_name: String,
+    username: String,
+    token: String,
+    expires_at: i64,
+}
+
+fn irods_dir() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    PathBuf::from(home).join(".irods")
+}
+
+fn env_file_path() -> PathBuf {
+    irods_dir().join("irods_environment.json")
+}
+
+fn session_file_path() -> PathBuf {
+    irods_dir().join("rods_ng_session.json")
+}
+
+fn load_session() -> Result<SessionFile> {
+    let p = session_file_path();
+    let raw = fs::read_to_string(&p)
+        .with_context(|| format!("not logged in (missing {}); run iinit first", p.display()))?;
+    Ok(serde_json::from_str(&raw)?)
+}
+
+fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
+    if input.starts_with('/') {
+        input.trim_end_matches('/').to_string()
+    } else {
+        format!(
+            "/{}/home/{}/{}",
+            sess.zone_name,
+            sess.username,
+            input.trim_start_matches("./")
+        )
+    }
+}
+
+fn home_collection(sess: &SessionFile) -> String {
+    format!("/{}/home/{}", sess.zone_name, sess.username)
+}
+
+async fn check_resp(resp: reqwest::Response) -> Result<reqwest::Response> {
+    if resp.status().is_success() {
+        Ok(resp)
+    } else {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        bail!("server returned {status}: {text}")
+    }
+}
+
+async fn cmd_iinit(args: &[String]) -> Result<()> {
+    let mut endpoint = std::env::var("RODS_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    let mut zone = std::env::var("RODS_ZONE_NAME").unwrap_or_else(|_| "tempZone".into());
+    let mut user = std::env::var("RODS_USER_NAME").unwrap_or_else(|_| "rods".into());
+    let mut password: Option<String> = std::env::var("RODS_PASSWORD").ok();
+
+    if let Ok(raw) = fs::read_to_string(env_file_path()) {
+        if let Ok(env) = serde_json::from_str::<RodsEnv>(&raw) {
+            endpoint = env.irods_endpoint;
+            zone = env.irods_zone_name;
+            user = env.irods_user_name;
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--endpoint" if i + 1 < args.len() => {
+                endpoint = args[i + 1].clone();
+                i += 2;
+            }
+            "--zone" if i + 1 < args.len() => {
+                zone = args[i + 1].clone();
+                i += 2;
+            }
+            "--user" if i + 1 < args.len() => {
+                user = args[i + 1].clone();
+                i += 2;
+            }
+            "--password" if i + 1 < args.len() => {
+                password = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => bail!("unknown iinit flag: {other}"),
+        }
+    }
+
+    let pw = match password {
+        Some(p) => p,
+        None => {
+            eprint!("Enter password for {user}#{zone} ({endpoint}): ");
+            let mut line = String::new();
+            io::stdin().read_line(&mut line)?;
+            line.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+    };
+
+    let client = Client::new();
+    let resp = check_resp(
+        client
+            .post(format!("{}/v1/auth/login", endpoint.trim_end_matches('/')))
+            .json(&LoginRequest {
+                username: user.clone(),
+                zone_name: zone.clone(),
+                password: pw,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+
+    let login: LoginResponse = resp.json().await?;
+    fs::create_dir_all(irods_dir())?;
+    let sess = SessionFile {
+        endpoint: endpoint.trim_end_matches('/').to_string(),
+        zone_name: login.zone_name.clone(),
+        username: login.username.clone(),
+        token: login.token,
+        expires_at: login.expires_at,
+    };
+    fs::write(session_file_path(), serde_json::to_string_pretty(&sess)?)?;
+    println!("Authenticated as {}#{} at {}", sess.username, sess.zone_name, sess.endpoint);
+    Ok(())
+}
+
+fn cmd_ienv() -> Result<()> {
+    let sess = load_session()?;
+    println!("rods_ng_version - 0.1.0");
+    println!("irods_endpoint - {}", sess.endpoint);
+    println!("irods_zone_name - {}", sess.zone_name);
+    println!("irods_user_name - {}", sess.username);
+    println!("irods_session_file - {}", session_file_path().display());
+    Ok(())
+}
+
+async fn cmd_iadmin(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    if args.is_empty() {
+        bail!("usage: iadmin <lr|mkresc|mkuser|mkgroup|atg|rfg|addchildtoresc|rmchildfromresc> ...");
+    }
+    match args[0].as_str() {
+        "lr" => {
+            let resp = check_resp(
+                client
+                    .get(format!("{}/v1/resources", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let list: Vec<ResourceInfo> = resp.json().await?;
+            for r in list {
+                let parent_suffix = match r.parent_name.as_deref() {
+                    Some(p) => format!(", parent={p}"),
+                    None => String::new(),
+                };
+                if r.mover_url.is_empty() && r.vault_path.is_empty() {
+                    println!("{} ({}{})", r.name, r.kind, parent_suffix);
+                } else {
+                    println!(
+                        "{} ({}, {} -> {}{})",
+                        r.name, r.kind, r.mover_url, r.vault_path, parent_suffix
+                    );
+                }
+            }
+        }
+        "mkresc" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin mkresc <name> <kind> [mover_url] [vault_path]");
+            }
+            let kind = args[2].clone();
+            let is_coordinating = matches!(kind.as_str(), "passthru" | "random" | "replication");
+            if !is_coordinating && args.len() < 5 {
+                bail!("usage: iadmin mkresc <name> <kind> <mover_url> <vault_path>");
+            }
+            let req = CreateResourceRequest {
+                name: args[1].clone(),
+                kind,
+                mover_url: args.get(3).cloned().unwrap_or_default(),
+                vault_path: args.get(4).cloned().unwrap_or_default(),
+            };
+            let resp = check_resp(
+                client
+                    .post(format!("{}/v1/resources", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&req)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let created: ResourceInfo = resp.json().await?;
+            if created.mover_url.is_empty() {
+                println!("Created resource '{}' ({})", created.name, created.kind);
+            } else {
+                println!(
+                    "Created resource '{}' ({}) -> {}",
+                    created.name, created.kind, created.mover_url
+                );
+            }
+        }
+        "addchildtoresc" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin addchildtoresc <parent> <child>");
+            }
+            check_resp(
+                client
+                    .post(format!("{}/v1/resources/children", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&ResourceChildRequest {
+                        parent_name: args[1].clone(),
+                        child_name: args[2].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Added child '{}' to parent '{}'", args[2], args[1]);
+        }
+        "rmchildfromresc" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin rmchildfromresc <parent> <child>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/resources/children", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&ResourceChildRequest {
+                        parent_name: args[1].clone(),
+                        child_name: args[2].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed child '{}' from parent '{}'", args[2], args[1]);
+        }
+        "mkuser" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin mkuser <username> <password> [user|admin]");
+            }
+            let kind = args.get(3).cloned().unwrap_or_else(|| "user".into());
+            check_resp(
+                client
+                    .post(format!("{}/v1/users", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&CreateUserRequest {
+                        username: args[1].clone(),
+                        password: args[2].clone(),
+                        kind: kind.clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Created user '{}' ({kind})", args[1]);
+        }
+        "mkgroup" => {
+            if args.len() < 2 {
+                bail!("usage: iadmin mkgroup <group_name>");
+            }
+            check_resp(
+                client
+                    .post(format!("{}/v1/groups", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&CreateGroupRequest {
+                        name: args[1].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Created group '{}'", args[1]);
+        }
+        "atg" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin atg <group_name> <username>");
+            }
+            check_resp(
+                client
+                    .post(format!("{}/v1/groups/members", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&GroupMemberRequest {
+                        group_name: args[1].clone(),
+                        username: args[2].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Added '{}' to group '{}'", args[2], args[1]);
+        }
+        "rfg" => {
+            if args.len() < 3 {
+                bail!("usage: iadmin rfg <group_name> <username>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/groups/members", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&GroupMemberRequest {
+                        group_name: args[1].clone(),
+                        username: args[2].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed '{}' from group '{}'", args[2], args[1]);
+        }
+        other => bail!("unsupported iadmin subcommand: {other}"),
+    }
+    Ok(())
+}
+
+async fn cmd_imkdir(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut parents = false;
+    let mut paths = Vec::new();
+    for a in args {
+        if a == "-p" {
+            parents = true;
+        } else {
+            paths.push(a.clone());
+        }
+    }
+    if paths.is_empty() {
+        bail!("usage: imkdir [-p] <collection>");
+    }
+    let client = Client::new();
+    for p in paths {
+        let logical = resolve_logical_path(&p, &sess);
+        check_resp(
+            client
+                .post(format!("{}/v1/collections", sess.endpoint))
+                .bearer_auth(&sess.token)
+                .json(&CreateCollectionRequest {
+                    path: logical,
+                    parents,
+                })
+                .send()
+                .await?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cmd_ils(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut long = false;
+    let mut very_long = false;
+    let mut show_acls = false;
+    let mut target: Option<String> = None;
+
+    for a in args {
+        match a.as_str() {
+            "-l" => long = true,
+            "-L" => {
+                long = true;
+                very_long = true;
+            }
+            "-A" => show_acls = true,
+            _ => target = Some(a.clone()),
+        }
+    }
+    let path = target
+        .map(|t| resolve_logical_path(&t, &sess))
+        .unwrap_or_else(|| home_collection(&sess));
+
+    let client = Client::new();
+    if show_acls {
+        let resp: ListAclsResponse = check_resp(
+            client
+                .get(format!("{}/v1/acls", sess.endpoint))
+                .query(&[("path", &path)])
+                .bearer_auth(&sess.token)
+                .send()
+                .await?,
+        )
+        .await?
+        .json()
+        .await?;
+        println!("{} ({}):", resp.path, resp.target_kind);
+        println!("        ACL - owner: {}", resp.owner);
+        for a in resp.acls {
+            println!(
+                "        ACL - {}#{} ({}): {} ({})",
+                a.principal_name, a.zone_name, a.principal_kind, a.permission_name, a.permission_level
+            );
+        }
+        if resp.target_kind != "collection" {
+            return Ok(());
+        }
+    }
+
+    let resp = check_resp(
+        client
+            .get(format!("{}/v1/collections/list", sess.endpoint))
+            .query(&[("path", &path)])
+            .bearer_auth(&sess.token)
+            .send()
+            .await?,
+    )
+    .await?;
+    let list: ListCollectionResponse = resp.json().await?;
+    println!("{}:", list.path);
+    for obj in list.objects {
+        if !long {
+            println!("  {}", obj.name);
+        } else {
+            for r in obj.replicas {
+                let status_ch = if r.status == "good" { '&' } else { 'X' };
+                println!(
+                    "  {:<12} {:>2} {:<15} {:>12} {} {} {}",
+                    obj.owner,
+                    r.replica_num,
+                    r.resource_name,
+                    r.size_bytes,
+                    r.modified_at.format("%Y-%m-%d.%H:%M"),
+                    status_ch,
+                    obj.name
+                );
+                if very_long {
+                    println!(
+                        "        sha256:{}  {}",
+                        r.checksum.as_deref().unwrap_or("-"),
+                        r.physical_path
+                    );
+                }
+            }
+        }
+    }
+    for sub in list.subcollections {
+        println!("  C- {sub}");
+    }
+    Ok(())
+}
+
+async fn cmd_iput(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut force = false;
+    let mut verbose = false;
+    let mut resource: Option<String> = None;
+    let mut threads: usize = 4;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" => {
+                force = true;
+                i += 1;
+            }
+            "-v" => {
+                verbose = true;
+                i += 1;
+            }
+            "-R" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "-N" if i + 1 < args.len() => {
+                threads = args[i + 1].parse::<usize>()?.max(1);
+                i += 2;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.is_empty() {
+        bail!("usage: iput [-f] [-v] [-R resc] [-N threads] <local_file> [remote_path]");
+    }
+
+    let local_path = PathBuf::from(&positional[0]);
+    let file_len = fs::metadata(&local_path)
+        .with_context(|| format!("stat {}", local_path.display()))?
+        .len();
+    let fname = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid local filename"))?;
+
+    let remote_logical = match positional.get(1) {
+        Some(r) => resolve_logical_path(r, &sess),
+        None => format!("{}/{}", home_collection(&sess), fname),
+    };
+
+    let started = Instant::now();
+    let client = Client::new();
+
+    // 1. Initiate upload with rods-ctrl -> get Ed25519 CapabilityTicket
+    let init_resp: InitiateUploadResponse = check_resp(
+        client
+            .post(format!("{}/v1/transfers/upload/initiate", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&InitiateUploadRequest {
+                logical_path: remote_logical.clone(),
+                resource_name: resource,
+                size_bytes: file_len,
+                force,
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    // 2. Stream parallel chunks directly to rods-mover (zero DB / ctrl round-trips)
+    let mut chunks = Vec::new();
+    let mut offset = 0u64;
+    if file_len == 0 {
+        chunks.push((0u64, 0usize));
+    } else {
+        while offset < file_len {
+            let len = (file_len - offset).min(CHUNK_SIZE) as usize;
+            chunks.push((offset, len));
+            offset += len as u64;
+        }
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(threads));
+    let mut handles = Vec::new();
+    let mover_base = init_resp.mover_url.trim_end_matches('/').to_string();
+
+    for (off, len) in chunks {
+        let permit = sem.clone().acquire_owned().await?;
+        let client = client.clone();
+        let local = local_path.clone();
+        let url = format!("{mover_base}/v1/chunks/{}?offset={off}", init_resp.replica_id);
+        let ticket = init_resp.ticket.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let buf = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                let mut data = vec![0u8; len];
+                if len > 0 {
+                    let f = File::open(&local)?;
+                    f.read_exact_at(&mut data, off)?;
+                }
+                Ok(data)
+            })
+            .await??;
+
+            check_resp(
+                client
+                    .put(&url)
+                    .header("X-Rods-Ticket", &ticket)
+                    .body(buf)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        }));
+    }
+
+    for h in handles {
+        h.await??;
+    }
+
+    // 3. Finalize on rods-mover -> get signed CommitReceipt with SHA-256
+    let fin: FinalizeMoverResponse = check_resp(
+        client
+            .post(format!("{mover_base}/v1/uploads/{}/finalize", init_resp.replica_id))
+            .header("X-Rods-Ticket", &init_resp.ticket)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    // 4. Commit signed receipt to rods-ctrl
+    check_resp(
+        client
+            .post(format!("{}/v1/transfers/upload/complete", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&CompleteUploadRequest {
+                signed_receipt: fin.signed_receipt,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+
+    if verbose {
+        let secs = started.elapsed().as_secs_f64().max(0.001);
+        let mb = fin.bytes_written as f64 / (1024.0 * 1024.0);
+        println!(
+            "   {:<30} {:.3} MB | {:.3} sec | {} thr | {:.3} MB/s | sha256:{}",
+            fname,
+            mb,
+            secs,
+            threads,
+            mb / secs,
+            &fin.sha256[..16]
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_iget(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut force = false;
+    let mut verbose = false;
+    let mut resource: Option<String> = None;
+    let mut threads: usize = 4;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-f" => {
+                force = true;
+                i += 1;
+            }
+            "-v" => {
+                verbose = true;
+                i += 1;
+            }
+            "-R" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "-N" if i + 1 < args.len() => {
+                threads = args[i + 1].parse::<usize>()?.max(1);
+                i += 2;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.is_empty() {
+        bail!("usage: iget [-f] [-v] [-R resc] [-N threads] <remote_path> [local_file]");
+    }
+
+    let remote_logical = resolve_logical_path(&positional[0], &sess);
+    let default_name = Path::new(&remote_logical)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid remote path"))?
+        .to_string();
+    let local_path = PathBuf::from(
+        positional
+            .get(1)
+            .map(|s| s.as_str())
+            .unwrap_or(&default_name),
+    );
+    if local_path.exists() && !force {
+        bail!("local file exists (use -f to overwrite): {}", local_path.display());
+    }
+
+    let started = Instant::now();
+    let client = Client::new();
+
+    // 1. Request download ticket from rods-ctrl
+    let init: InitiateDownloadResponse = check_resp(
+        client
+            .post(format!("{}/v1/transfers/download/initiate", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&InitiateDownloadRequest {
+                logical_path: remote_logical,
+                resource_name: resource,
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    // Pre-create local file
+    {
+        let f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&local_path)?;
+        f.set_len(init.size_bytes)?;
+    }
+
+    // 2. Parallel byte-range download directly from rods-mover
+    let mover_base = init.mover_url.trim_end_matches('/').to_string();
+    let mut ranges = Vec::new();
+    let mut offset = 0u64;
+    while offset < init.size_bytes {
+        let end = (offset + CHUNK_SIZE - 1).min(init.size_bytes - 1);
+        ranges.push((offset, end));
+        offset = end + 1;
+    }
+
+    let sem = Arc::new(tokio::sync::Semaphore::new(threads));
+    let mut handles = Vec::new();
+    for (start, end) in ranges {
+        let permit = sem.clone().acquire_owned().await?;
+        let client = client.clone();
+        let local = local_path.clone();
+        let url = format!("{mover_base}/v1/objects/{}", init.replica_id);
+        let ticket = init.ticket.clone();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let data = check_resp(
+                client
+                    .get(&url)
+                    .header("X-Rods-Ticket", &ticket)
+                    .header("Range", format!("bytes={start}-{end}"))
+                    .send()
+                    .await?,
+            )
+            .await?
+            .bytes()
+            .await?;
+
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let f = OpenOptions::new().write(true).open(&local)?;
+                f.write_all_at(&data, start)?;
+                Ok(())
+            })
+            .await??;
+            Ok::<_, anyhow::Error>(())
+        }));
+    }
+
+    for h in handles {
+        h.await??;
+    }
+
+    // 3. Verify SHA-256 against catalog checksum if present
+    if let Some(expected_sha) = init.sha256 {
+        let local = local_path.clone();
+        let actual_sha = tokio::task::spawn_blocking(move || -> Result<String> {
+            let mut f = File::open(&local)?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop {
+                let n = f.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Ok(hex::encode(hasher.finalize()))
+        })
+        .await??;
+        if actual_sha != expected_sha {
+            bail!("checksum mismatch: expected {expected_sha}, got {actual_sha}");
+        }
+    }
+
+    if verbose {
+        let secs = started.elapsed().as_secs_f64().max(0.001);
+        let mb = init.size_bytes as f64 / (1024.0 * 1024.0);
+        println!(
+            "   {:<30} {:.3} MB | {:.3} sec | {} thr | {:.3} MB/s",
+            default_name,
+            mb,
+            secs,
+            threads,
+            mb / secs
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_irm(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    for a in args {
+        if a.starts_with('-') {
+            continue;
+        }
+        let logical = resolve_logical_path(a, &sess);
+        check_resp(
+            client
+                .delete(format!("{}/v1/objects", sess.endpoint))
+                .query(&[("path", &logical)])
+                .bearer_auth(&sess.token)
+                .send()
+                .await?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn cmd_imeta(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    if args.len() < 3 {
+        bail!("usage: imeta <add|ls|rm> <-d|-C|-R|-u> <target> [attr] [val] [unit]");
+    }
+    let op = args[0].as_str();
+    let (target_kind, logical) = match args[1].as_str() {
+        "-d" => ("object", resolve_logical_path(&args[2], &sess)),
+        "-C" => ("collection", resolve_logical_path(&args[2], &sess)),
+        "-R" => ("resource", args[2].clone()),
+        "-u" => ("principal", args[2].clone()),
+        other => bail!("unsupported imeta target flag: {other} (use -d, -C, -R, or -u)"),
+    };
+
+    match op {
+        "ls" => {
+            let resp: ListAvusResponse = check_resp(
+                client
+                    .get(format!("{}/v1/avus", sess.endpoint))
+                    .query(&[("target_kind", target_kind), ("path", &logical)])
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            println!("AVUs defined for {target_kind} {}:", resp.logical_path);
+            for a in resp.avus {
+                println!("attribute: {}", a.attribute);
+                println!("value: {}", a.value);
+                println!("units: {}", a.unit);
+                println!("----");
+            }
+        }
+        "add" | "rm" => {
+            if args.len() < 5 {
+                bail!("usage: imeta {op} <-d|-C|-R|-u> <target> <attr> <val> [unit]");
+            }
+            let req = AvuMutationRequest {
+                target_kind: target_kind.into(),
+                logical_path: logical,
+                avu: AvuItem {
+                    attribute: args[3].clone(),
+                    value: args[4].clone(),
+                    unit: args.get(5).cloned().unwrap_or_default(),
+                },
+            };
+            let builder = if op == "add" {
+                client.post(format!("{}/v1/avus", sess.endpoint))
+            } else {
+                client.delete(format!("{}/v1/avus", sess.endpoint))
+            };
+            check_resp(builder.bearer_auth(&sess.token).json(&req).send().await?).await?;
+        }
+        other => bail!("unsupported imeta op: {other}"),
+    }
+    Ok(())
+}
+
+fn format_json_cell(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "NULL".to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
+async fn cmd_iquery(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut sql_only = false;
+    let mut as_json = false;
+    let mut limit: Option<i64> = None;
+    let mut query_parts = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--sql-only" => {
+                sql_only = true;
+                i += 1;
+            }
+            "--json" => {
+                as_json = true;
+                i += 1;
+            }
+            "--limit" if i + 1 < args.len() => {
+                limit = Some(args[i + 1].parse::<i64>().context("invalid --limit value")?);
+                i += 2;
+            }
+            _ => {
+                query_parts.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+
+    if query_parts.is_empty() {
+        bail!("usage: iquery [--sql-only] [--limit <N>] [--json] <query...>");
+    }
+    let query = query_parts.join(" ");
+
+    let client = Client::new();
+    let resp: QueryResponse = check_resp(
+        client
+            .post(format!("{}/v1/query", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&QueryRequest {
+                query,
+                sql_only,
+                limit,
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
+
+    if sql_only {
+        if let Some(sql) = resp.sql {
+            println!("SQL:\n{sql}");
+        }
+        if let Some(params) = resp.params {
+            println!("PARAMS:\n{}", serde_json::to_string(&params)?);
+        }
+        return Ok(());
+    }
+
+    println!("{}", resp.columns.join("\t"));
+    for row in resp.rows {
+        let line: Vec<String> = row.iter().map(format_json_cell).collect();
+        println!("{}", line.join("\t"));
+    }
+    Ok(())
+}
+
+async fn cmd_ichmod(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut recursive = false;
+    let mut positional = Vec::new();
+
+    for a in args {
+        if a == "-r" {
+            recursive = true;
+        } else {
+            positional.push(a.clone());
+        }
+    }
+    if positional.len() < 3 {
+        bail!("usage: ichmod [-r] <permission> <user|group> <path>");
+    }
+    let permission = positional[0].clone();
+    let principal = positional[1].clone();
+    let path = resolve_logical_path(&positional[2], &sess);
+
+    let client = Client::new();
+    check_resp(
+        client
+            .post(format!("{}/v1/acls", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&SetAclRequest {
+                path: path.clone(),
+                principal: principal.clone(),
+                permission: permission.clone(),
+                recursive,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+    println!("Set ACL '{permission}' for '{principal}' on {path}");
+    Ok(())
+}
+
+async fn cmd_irepl(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut target_resource: Option<String> = None;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" if i + 1 < args.len() => {
+                target_resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.is_empty() {
+        bail!("usage: irepl [-R target_resc] <path>");
+    }
+    let logical_path = resolve_logical_path(&positional[0], &sess);
+
+    let client = Client::new();
+    let resp: ReplicateResponse = check_resp(
+        client
+            .post(format!("{}/v1/objects/replicate", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&ReplicateRequest {
+                logical_path: logical_path.clone(),
+                target_resource,
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    println!(
+        "Replicated {} -> resource '{}' (replica_num={}, size={}, sha256={})",
+        logical_path, resp.resource_name, resp.replica_num, resp.size_bytes, resp.sha256
+    );
+    Ok(())
+}
+
+async fn cmd_itrim(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut min_copies: Option<usize> = None;
+    let mut resource_name: Option<String> = None;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-N" if i + 1 < args.len() => {
+                min_copies = Some(args[i + 1].parse::<usize>().context("invalid -N value")?);
+                i += 2;
+            }
+            "-S" if i + 1 < args.len() => {
+                resource_name = Some(args[i + 1].clone());
+                i += 2;
+            }
+            _ => {
+                positional.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    if positional.is_empty() {
+        bail!("usage: itrim [-N min_copies] [-S resc] <path>");
+    }
+    let logical_path = resolve_logical_path(&positional[0], &sess);
+
+    let client = Client::new();
+    let resp: TrimResponse = check_resp(
+        client
+            .post(format!("{}/v1/objects/trim", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&TrimRequest {
+                logical_path: logical_path.clone(),
+                resource_name,
+                min_copies,
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    println!(
+        "Trimmed {:?} from {} (remaining good replicas: {})",
+        resp.trimmed_replicas, logical_path, resp.remaining_good_replicas
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let invoked = Path::new(&raw_args[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("rods-cli");
+
+    let (cmd, rest): (&str, &[String]) = if invoked == "rods-cli" {
+        if raw_args.len() < 2 {
+            bail!(
+                "usage: rods-cli <iinit|ienv|iadmin|imkdir|ils|iput|iget|irm|imeta|iquery|iquest|ichmod|irepl|itrim> [args...]\n\
+                 (or invoke via BusyBox-style symlinks named ils, iput, iget, etc.)"
+            );
+        }
+        (&raw_args[1], &raw_args[2..])
+    } else {
+        (invoked, &raw_args[1..])
+    };
+
+    match cmd {
+        "iinit" => cmd_iinit(rest).await,
+        "ienv" => cmd_ienv(),
+        "iadmin" => cmd_iadmin(rest).await,
+        "imkdir" => cmd_imkdir(rest).await,
+        "ils" => cmd_ils(rest).await,
+        "iput" => cmd_iput(rest).await,
+        "iget" => cmd_iget(rest).await,
+        "irm" => cmd_irm(rest).await,
+        "imeta" => cmd_imeta(rest).await,
+        "iquery" | "iquest" => cmd_iquery(rest).await,
+        "ichmod" => cmd_ichmod(rest).await,
+        "irepl" => cmd_irepl(rest).await,
+        "itrim" => cmd_itrim(rest).await,
+        other => bail!("unknown command: {other}"),
+    }
+}

@@ -25,6 +25,22 @@ ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 futures = "0.3"
 hex = "0.4"
 md-5 = "0.10"
+opendal = { version = "0.59", features = [
+    "services-s3",
+    "services-gcs",
+    "services-azblob",
+    "services-azdls",
+    "services-azfile",
+    "services-swift",
+    "services-sftp",
+    "services-webdav",
+    "services-ftp",
+    "services-webhdfs",
+    "services-oss",
+    "services-b2",
+    "services-memory",
+    "services-fs",
+] }
 quick-xml = "0.36"
 rand = "0.8"
 reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }

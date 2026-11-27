@@ -25,7 +25,24 @@ pub(crate) fn is_coordinating_kind(kind: &str) -> bool {
 }
 
 pub(crate) fn is_leaf_kind(kind: &str) -> bool {
-    matches!(kind, "posix" | "s3")
+    matches!(
+        kind,
+        "posix"
+            | "unixfilesystem"
+            | "s3"
+            | "gcs"
+            | "azblob"
+            | "azdls"
+            | "azfile"
+            | "swift"
+            | "sftp"
+            | "webdav"
+            | "ftp"
+            | "webhdfs"
+            | "oss"
+            | "b2"
+            | "memory"
+    )
 }
 
 pub(crate) async fn load_all_resources(pool: &PgPool) -> Result<HashMap<Uuid, RescNode>, ApiError> {
@@ -98,7 +115,7 @@ pub(crate) fn resolve_upload_leaf_in_tree(
     }
 
     match node.kind.as_str() {
-        "posix" | "s3" => Some(node.clone()),
+        k if is_leaf_kind(k) => Some(node.clone()),
         "passthru" => {
             for child in children_sorted(nodes, root_id) {
                 if child.status == "up" {

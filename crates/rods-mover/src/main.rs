@@ -1,11 +1,10 @@
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::net::SocketAddr;
-use std::os::unix::fs::FileExt;
-use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+mod storage;
 
-use anyhow::{anyhow, bail, Context, Result};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+
+use anyhow::{bail, Result};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -20,19 +19,33 @@ use rods_core::{
     CommitReceipt, FinalizeMoverResponse, TicketOp,
 };
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use tower_http::trace::TraceLayer;
 use tracing::info;
 use uuid::Uuid;
 
+use crate::storage::{build_storage_backend, BackendInfo, StorageBackend};
+
 #[derive(Parser, Debug)]
-#[command(name = "rods-mover", about = "Stateless high-throughput POSIX storage mover")]
+#[command(
+    name = "rods-mover",
+    about = "Stateless high-throughput multi-backend storage mover (POSIX, S3, GCS, Azure, Swift, SFTP, WebDAV, FTP, WebHDFS, OSS, B2, Memory)"
+)]
 struct Args {
     #[arg(long, env = "RODS_MOVER_BIND", default_value = "0.0.0.0:8443")]
     bind: SocketAddr,
 
+    /// Storage backend kind: posix (default), fs, s3, gcs, azblob, azdls, azfile,
+    /// swift, sftp, webdav, ftp, webhdfs, oss, b2, memory
+    #[arg(long, env = "RODS_STORAGE_BACKEND", default_value = "posix")]
+    backend: String,
+
+    /// Local POSIX vault directory (used for `posix` and default root for `fs`)
     #[arg(long, env = "RODS_VAULT_ROOT", default_value = "/var/lib/rods/vault")]
     vault_root: PathBuf,
+
+    /// Local staging directory for arbitrary-offset parallel chunk uploads on object/remote backends
+    #[arg(long, env = "RODS_STAGING_DIR", default_value = "/tmp/rods-mover-stage")]
+    staging_dir: PathBuf,
 
     /// Base64url-encoded Ed25519 public key of rods-ctrl (for local ticket verification)
     #[arg(long, env = "RODS_CTRL_PUBLIC_KEY")]
@@ -41,11 +54,150 @@ struct Args {
     /// Base64url-encoded Ed25519 private key of this mover (for signing commit receipts)
     #[arg(long, env = "RODS_MOVER_PRIVATE_KEY")]
     mover_private_key: String,
+
+    // --- Common cloud / remote backend convenience options ---
+    /// Bucket (S3, GCS, OSS, B2) or container (Azure Blob, Swift)
+    #[arg(long, env = "RODS_BACKEND_BUCKET")]
+    bucket: Option<String>,
+
+    /// Service endpoint URL (S3/MinIO/Ceph RGW/R2, Azure, Swift, WebDAV, SFTP, FTP, WebHDFS, OSS)
+    #[arg(long, env = "RODS_BACKEND_ENDPOINT")]
+    endpoint: Option<String>,
+
+    /// Region (S3, OSS)
+    #[arg(long, env = "RODS_BACKEND_REGION")]
+    region: Option<String>,
+
+    /// Root prefix inside the bucket/container/remote filesystem
+    #[arg(long, env = "RODS_BACKEND_ROOT")]
+    root: Option<String>,
+
+    /// Access key ID (S3, OSS, B2) or account name (Azure)
+    #[arg(long, env = "RODS_BACKEND_ACCESS_KEY")]
+    access_key: Option<String>,
+
+    /// Secret access key (S3, OSS, B2) or account key (Azure)
+    #[arg(long, env = "RODS_BACKEND_SECRET_KEY")]
+    secret_key: Option<String>,
+
+    /// Username (WebDAV, SFTP, FTP, WebHDFS)
+    #[arg(long, env = "RODS_BACKEND_USERNAME")]
+    username: Option<String>,
+
+    /// Password or auth token (WebDAV, FTP, Swift)
+    #[arg(long, env = "RODS_BACKEND_PASSWORD")]
+    password: Option<String>,
+
+    /// Credential file path (GCS service account JSON, SFTP private key)
+    #[arg(long, env = "RODS_BACKEND_CREDENTIAL_PATH")]
+    credential_path: Option<String>,
+
+    /// Generic backend option in KEY=VALUE form (repeatable; also accepts RODS_BACKEND_OPT_<KEY> env vars)
+    #[arg(long = "backend-opt", value_name = "KEY=VALUE")]
+    backend_opts: Vec<String>,
+}
+
+impl Args {
+    fn collect_backend_opts(&self) -> Result<HashMap<String, String>> {
+        let mut opts = HashMap::new();
+        let kind = self.backend.trim().to_ascii_lowercase();
+
+        if let Some(ref b) = self.bucket {
+            match kind.as_str() {
+                "azblob" | "swift" => {
+                    opts.insert("container".into(), b.clone());
+                }
+                "azdls" => {
+                    opts.insert("filesystem".into(), b.clone());
+                }
+                "azfile" => {
+                    opts.insert("share_name".into(), b.clone());
+                }
+                _ => {
+                    opts.insert("bucket".into(), b.clone());
+                }
+            }
+        }
+        if let Some(ref ep) = self.endpoint {
+            opts.insert("endpoint".into(), ep.clone());
+        }
+        if let Some(ref r) = self.region {
+            opts.insert("region".into(), r.clone());
+        }
+        if let Some(ref root) = self.root {
+            opts.insert("root".into(), root.clone());
+        }
+        if let Some(ref ak) = self.access_key {
+            match kind.as_str() {
+                "azblob" | "azdls" | "azfile" => {
+                    opts.insert("account_name".into(), ak.clone());
+                }
+                "b2" => {
+                    opts.insert("application_key_id".into(), ak.clone());
+                }
+                _ => {
+                    opts.insert("access_key_id".into(), ak.clone());
+                }
+            }
+        }
+        if let Some(ref sk) = self.secret_key {
+            match kind.as_str() {
+                "azblob" | "azdls" | "azfile" => {
+                    opts.insert("account_key".into(), sk.clone());
+                }
+                "b2" => {
+                    opts.insert("application_key".into(), sk.clone());
+                }
+                _ => {
+                    opts.insert("secret_access_key".into(), sk.clone());
+                }
+            }
+        }
+        if let Some(ref u) = self.username {
+            match kind.as_str() {
+                "sftp" | "ftp" | "webhdfs" => {
+                    opts.insert("user".into(), u.clone());
+                }
+                _ => {
+                    opts.insert("username".into(), u.clone());
+                }
+            }
+        }
+        if let Some(ref p) = self.password {
+            match kind.as_str() {
+                "swift" => {
+                    opts.insert("token".into(), p.clone());
+                }
+                _ => {
+                    opts.insert("password".into(), p.clone());
+                }
+            }
+        }
+        if let Some(ref cp) = self.credential_path {
+            match kind.as_str() {
+                "sftp" => {
+                    opts.insert("key".into(), cp.clone());
+                }
+                _ => {
+                    opts.insert("credential_path".into(), cp.clone());
+                }
+            }
+        }
+
+        // Explicit --backend-opt KEY=VALUE overrides convenience flags
+        for kv in &self.backend_opts {
+            let Some((k, v)) = kv.split_once('=') else {
+                bail!("invalid --backend-opt '{kv}', expected KEY=VALUE");
+            };
+            opts.insert(k.trim().to_ascii_lowercase(), v.to_string());
+        }
+        Ok(opts)
+    }
 }
 
 #[derive(Clone)]
 struct AppState {
-    vault_root: Arc<PathBuf>,
+    storage: StorageBackend,
     ctrl_vk: VerifyingKey,
     mover_sk: SigningKey,
 }
@@ -64,33 +216,15 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn resolve_safe_path(vault_root: &Path, rel: &str) -> Result<PathBuf> {
-    let mut trimmed = rel.trim();
-    if let Some(vr_str) = vault_root.to_str() {
-        let vr_clean = vr_str.trim_end_matches('/');
-        if let Some(rest) = trimmed.strip_prefix(vr_clean) {
-            trimmed = rest;
-        }
+fn map_storage_err(err: anyhow::Error, not_found_status: StatusCode) -> ApiError {
+    let msg = err.to_string();
+    if msg.contains("invalid physical_path traversal") || msg.contains("empty object key") {
+        ApiError(StatusCode::BAD_REQUEST, msg)
+    } else if msg.contains("range out of bounds") || msg.contains("malformed range") {
+        ApiError(StatusCode::RANGE_NOT_SATISFIABLE, msg)
+    } else {
+        ApiError(not_found_status, msg)
     }
-    for prefix in ["/var/lib/irods/Vault", "/var/lib/irods/iRODS/Vault"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            trimmed = rest;
-            break;
-        }
-    }
-    let rel_path = Path::new(trimmed.trim_start_matches('/'));
-    let mut clean = PathBuf::new();
-    for comp in rel_path.components() {
-        match comp {
-            Component::Normal(c) => clean.push(c),
-            Component::CurDir => {}
-            _ => bail!("invalid physical_path traversal: {rel}"),
-        }
-    }
-    if clean.as_os_str().is_empty() {
-        return Ok(vault_root.to_path_buf());
-    }
-    Ok(vault_root.join(clean))
 }
 
 fn extract_and_verify_ticket(
@@ -126,6 +260,10 @@ async fn healthz() -> &'static str {
     "ok"
 }
 
+async fn backend_info(State(state): State<AppState>) -> Json<BackendInfo> {
+    Json(state.storage.info())
+}
+
 async fn put_chunk(
     State(state): State<AppState>,
     AxumPath(replica_id): AxumPath<Uuid>,
@@ -146,26 +284,11 @@ async fn put_chunk(
         ));
     }
 
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-
-    let offset = q.offset;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent).context("create vault parent dirs")?;
-        }
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .open(&full_path)
-            .with_context(|| format!("open {}", full_path.display()))?;
-        file.write_all_at(&body, offset)
-            .with_context(|| format!("pwrite at offset {offset}"))?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .storage
+        .put_chunk(replica_id, &ticket.physical_path, q.offset, body)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::INTERNAL_SERVER_ERROR))?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -176,28 +299,12 @@ async fn finalize_upload(
     headers: HeaderMap,
 ) -> Result<Json<FinalizeMoverResponse>, ApiError> {
     let ticket = extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Upload)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let (bytes_written, sha256) = tokio::task::spawn_blocking(move || -> Result<(u64, String)> {
-        let mut file = fs::File::open(&full_path)
-            .with_context(|| format!("open {} for hashing", full_path.display()))?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            total += n as u64;
-        }
-        Ok((total, hex::encode(hasher.finalize())))
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let (bytes_written, sha256) = state
+        .storage
+        .finalize_upload(replica_id, &ticket.physical_path)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::INTERNAL_SERVER_ERROR))?;
 
     let receipt = CommitReceipt {
         replica_id,
@@ -216,25 +323,6 @@ async fn finalize_upload(
     }))
 }
 
-fn parse_range_header(range: &str, file_len: u64) -> Result<(u64, u64)> {
-    let spec = range
-        .strip_prefix("bytes=")
-        .ok_or_else(|| anyhow!("unsupported range unit"))?;
-    let (s, e) = spec
-        .split_once('-')
-        .ok_or_else(|| anyhow!("malformed range"))?;
-    let start: u64 = s.parse()?;
-    let end: u64 = if e.is_empty() {
-        file_len.saturating_sub(1)
-    } else {
-        e.parse::<u64>()?.min(file_len.saturating_sub(1))
-    };
-    if start > end || start >= file_len {
-        bail!("range out of bounds");
-    }
-    Ok((start, end))
-}
-
 async fn get_object(
     State(state): State<AppState>,
     AxumPath(replica_id): AxumPath<Uuid>,
@@ -242,38 +330,16 @@ async fn get_object(
 ) -> Result<Response, ApiError> {
     let ticket =
         extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Download)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let range_hdr = headers
         .get(header::RANGE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|v| v.to_str().ok());
 
-    let (status, data, content_range) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let file = fs::File::open(&full_path)
-            .with_context(|| format!("open {} for read", full_path.display()))?;
-        let file_len = file.metadata()?.len();
-        if file_len == 0 {
-            return Ok((StatusCode::OK, Vec::new(), None));
-        }
-
-        if let Some(ref rh) = range_hdr {
-            let (start, end) = parse_range_header(rh, file_len)?;
-            let len = (end - start + 1) as usize;
-            let mut buf = vec![0u8; len];
-            file.read_exact_at(&mut buf, start)?;
-            let cr = format!("bytes {start}-{end}/{file_len}");
-            Ok((StatusCode::PARTIAL_CONTENT, buf, Some(cr)))
-        } else {
-            let mut buf = vec![0u8; file_len as usize];
-            file.read_exact_at(&mut buf, 0)?;
-            Ok((StatusCode::OK, buf, None))
-        }
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.to_string()))?;
+    let (status, data, content_range) = state
+        .storage
+        .read_object(&ticket.physical_path, range_hdr)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::NOT_FOUND))?;
 
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
@@ -293,19 +359,12 @@ async fn delete_object(
 ) -> Result<StatusCode, ApiError> {
     let ticket =
         extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Delete)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        match fs::remove_file(&full_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("remove {}", full_path.display())),
-        }
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    state
+        .storage
+        .delete_object(replica_id, &ticket.physical_path)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::INTERNAL_SERVER_ERROR))?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -322,20 +381,13 @@ async fn truncate_object(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let ticket = extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Upload)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let size = q.size;
-    tokio::task::spawn_blocking(move || -> Result<()> {
-        if let Some(parent) = full_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        let file = OpenOptions::new().create(true).write(true).open(&full_path)?;
-        file.set_len(size)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+
+    state
+        .storage
+        .truncate_object(replica_id, &ticket.physical_path, q.size)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -357,31 +409,12 @@ async fn vault_stat(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ticket = verify_vault_ticket(&headers, &state.ctrl_vk)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let val = tokio::task::spawn_blocking(move || -> serde_json::Value {
-        match fs::metadata(&full_path) {
-            Ok(meta) => {
-                let mtime = meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                serde_json::json!({
-                    "exists": true,
-                    "is_file": meta.is_file(),
-                    "is_dir": meta.is_dir(),
-                    "size": meta.len(),
-                    "mtime": mtime,
-                })
-            }
-            Err(_) => serde_json::json!({ "exists": false }),
-        }
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(val))
+    let stat = state
+        .storage
+        .vault_stat(&ticket.physical_path)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::INTERNAL_SERVER_ERROR))?;
+    Ok(Json(serde_json::to_value(stat).unwrap()))
 }
 
 async fn vault_checksum(
@@ -389,26 +422,11 @@ async fn vault_checksum(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ticket = verify_vault_ticket(&headers, &state.ctrl_vk)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let (sha256_hex, size) = tokio::task::spawn_blocking(move || -> Result<(String, u64)> {
-        let mut file = fs::File::open(&full_path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 256 * 1024];
-        let mut total = 0u64;
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-            total += n as u64;
-        }
-        Ok((hex::encode(hasher.finalize()), total))
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.to_string()))?;
+    let (sha256_hex, size) = state
+        .storage
+        .vault_checksum(&ticket.physical_path)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::NOT_FOUND))?;
     Ok(Json(serde_json::json!({
         "sha256_hex": sha256_hex,
         "size": size,
@@ -420,22 +438,11 @@ async fn vault_dir_list(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let ticket = verify_vault_ticket(&headers, &state.ctrl_vk)?;
-    let full_path = resolve_safe_path(&state.vault_root, &ticket.physical_path)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        let mut out = Vec::new();
-        for entry in fs::read_dir(&full_path)? {
-            let entry = entry?;
-            if let Some(name) = entry.file_name().to_str() {
-                out.push(name.to_string());
-            }
-        }
-        out.sort();
-        Ok(out)
-    })
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    .map_err(|e| ApiError(StatusCode::NOT_FOUND, e.to_string()))?;
+    let entries = state
+        .storage
+        .vault_dir_list(&ticket.physical_path)
+        .await
+        .map_err(|e| map_storage_err(e, StatusCode::NOT_FOUND))?;
     Ok(Json(serde_json::json!({ "entries": entries })))
 }
 
@@ -450,20 +457,22 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
-    fs::create_dir_all(&args.vault_root)
-        .with_context(|| format!("create vault root {}", args.vault_root.display()))?;
+    let opts = args.collect_backend_opts()?;
+    let storage = build_storage_backend(&args.backend, &args.vault_root, &args.staging_dir, opts)?;
+    let binfo = storage.info();
 
     let ctrl_vk = verifying_key_from_b64(&args.ctrl_public_key)?;
     let mover_sk = signing_key_from_b64(&args.mover_private_key)?;
 
     let state = AppState {
-        vault_root: Arc::new(args.vault_root.clone()),
+        storage,
         ctrl_vk,
         mover_sk,
     };
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/v1/backend", get(backend_info))
         .route("/v1/chunks/:replica_id", put(put_chunk))
         .route("/v1/uploads/:replica_id/finalize", post(finalize_upload))
         .route("/v1/objects/:replica_id", get(get_object).delete(delete_object))
@@ -476,7 +485,13 @@ async fn main() -> Result<()> {
         .layer(TraceLayer::new_for_http())
         .with_state(state);
 
-    info!(bind = %args.bind, vault = %args.vault_root.display(), "starting rods-mover");
+    info!(
+        bind = %args.bind,
+        backend = %binfo.backend,
+        scheme = %binfo.scheme,
+        root = %binfo.root,
+        "starting rods-mover"
+    );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -485,12 +500,16 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::Arc;
 
     fn test_state(vault_root: PathBuf) -> (AppState, SigningKey) {
         let ctrl_sk = SigningKey::from_bytes(&[11u8; 32]);
         let mover_sk = SigningKey::from_bytes(&[22u8; 32]);
         let state = AppState {
-            vault_root: Arc::new(vault_root),
+            storage: StorageBackend::Posix {
+                vault_root: Arc::new(vault_root),
+            },
             ctrl_vk: ctrl_sk.verifying_key(),
             mover_sk,
         };

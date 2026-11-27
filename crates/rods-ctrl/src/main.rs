@@ -396,6 +396,13 @@ async fn create_resource(
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if !resc::is_leaf_kind(&kind) && !resc::is_coordinating_kind(&kind) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported resource kind '{kind}'"),
+        ));
+    }
     let id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO resources (resource_id, name, kind, mover_url, vault_path, status) \
@@ -403,7 +410,7 @@ async fn create_resource(
     )
     .bind(id)
     .bind(&req.name)
-    .bind(&req.kind)
+    .bind(&kind)
     .bind(&req.mover_url)
     .bind(&req.vault_path)
     .execute(&state.pool)

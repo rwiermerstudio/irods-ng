@@ -10,7 +10,9 @@ bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+futures.workspace = true
 hex.workspace = true
+opendal.workspace = true
 rods-core = { path = "../rods-core" }
 serde.workspace = true
 serde_json.workspace = true

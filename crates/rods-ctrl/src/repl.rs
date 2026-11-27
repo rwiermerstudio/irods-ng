@@ -435,7 +435,7 @@ pub(crate) async fn replicate_object(
     .fetch_all(&state.pool)
     .await?;
 
-    let nodes = resc::load_all_resources(&state.pool).await?;
+    let nodes = state.resc_cache.get_or_load(&state.pool).await?;
 
     let target_leaf = if let Some(ref target_name) = req.target_resource {
         let root = nodes
@@ -539,7 +539,7 @@ pub(crate) async fn trim_object(
     let min_copies = req.min_copies.unwrap_or(2).max(1);
 
     let filter_leaves: Option<Vec<Uuid>> = if let Some(ref rname) = req.resource_name {
-        let (_kind, leaves) = resc::resolve_descendant_leaves(&state.pool, rname).await?;
+        let (_kind, leaves) = resc::resolve_descendant_leaves(&state, rname).await?;
         Some(leaves)
     } else {
         None

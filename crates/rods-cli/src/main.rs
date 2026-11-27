@@ -1,3 +1,5 @@
+mod session;
+
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
@@ -15,73 +17,14 @@ use rods_core::{
     LoginRequest, LoginResponse, QueryRequest, QueryResponse, ReplicateRequest, ReplicateResponse,
     ResourceChildRequest, ResourceInfo, SetAclRequest, TrimRequest, TrimResponse,
 };
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::session::{
+    check_resp, env_file_path, home_collection, irods_dir, load_session, resolve_logical_path,
+    save_session, session_file_path, RodsEnv, SessionFile,
+};
+
 const CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB parallel chunks
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RodsEnv {
-    irods_endpoint: String,
-    irods_zone_name: String,
-    irods_user_name: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct SessionFile {
-    endpoint: String,
-    zone_name: String,
-    username: String,
-    token: String,
-    expires_at: i64,
-}
-
-fn irods_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".irods")
-}
-
-fn env_file_path() -> PathBuf {
-    irods_dir().join("irods_environment.json")
-}
-
-fn session_file_path() -> PathBuf {
-    irods_dir().join("rods_ng_session.json")
-}
-
-fn load_session() -> Result<SessionFile> {
-    let p = session_file_path();
-    let raw = fs::read_to_string(&p)
-        .with_context(|| format!("not logged in (missing {}); run iinit first", p.display()))?;
-    Ok(serde_json::from_str(&raw)?)
-}
-
-fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
-    if input.starts_with('/') {
-        input.trim_end_matches('/').to_string()
-    } else {
-        format!(
-            "/{}/home/{}/{}",
-            sess.zone_name,
-            sess.username,
-            input.trim_start_matches("./")
-        )
-    }
-}
-
-fn home_collection(sess: &SessionFile) -> String {
-    format!("/{}/home/{}", sess.zone_name, sess.username)
-}
-
-async fn check_resp(resp: reqwest::Response) -> Result<reqwest::Response> {
-    if resp.status().is_success() {
-        Ok(resp)
-    } else {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        bail!("server returned {status}: {text}")
-    }
-}
 
 async fn cmd_iinit(args: &[String]) -> Result<()> {
     let mut endpoint = std::env::var("RODS_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
@@ -145,7 +88,6 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
     .await?;
 
     let login: LoginResponse = resp.json().await?;
-    fs::create_dir_all(irods_dir())?;
     let sess = SessionFile {
         endpoint: endpoint.trim_end_matches('/').to_string(),
         zone_name: login.zone_name.clone(),
@@ -153,13 +95,7 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
         token: login.token,
         expires_at: login.expires_at,
     };
-    let sess_path = session_file_path();
-    fs::write(&sess_path, serde_json::to_string_pretty(&sess)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&sess_path, fs::Permissions::from_mode(0o600));
-    }
+    save_session(&sess)?;
     println!("Authenticated as {}#{} at {}", sess.username, sess.zone_name, sess.endpoint);
     Ok(())
 }

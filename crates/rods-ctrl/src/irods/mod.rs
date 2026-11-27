@@ -1,0 +1,515 @@
+//! Native iRODS TCP/TLS wire protocol server (port 1247) for rods-ng.
+//! Allows unmodified python-irodsclient (PRC), Yoda Portal, and DavRODS to connect
+//! directly to rods-ctrl as a drop-in iRODS catalog provider.
+
+mod auth;
+mod coll;
+mod data_obj;
+mod query;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use chrono::Utc;
+use rand::RngCore;
+use rods_core::SessionClaims;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::genquery1::GenQuery1Req;
+use crate::irods_native::NativeBuf;
+use crate::irods_wire::{
+    build_rerror_xml, read_msg, write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream,
+};
+use crate::AppState;
+
+// Standard iRODS API numbers
+const DATA_OBJ_CREATE_AN: i32 = 601;
+const DATA_OBJ_OPEN_AN: i32 = 602;
+const DATA_OBJ_COPY_OLD_AN: i32 = 613;
+const DATA_OBJ_UNLINK_AN: i32 = 615;
+const EXEC_MY_RULE_AN: i32 = 625;
+const DATA_OBJ_RENAME_AN: i32 = 627;
+const DATA_OBJ_CHKSUM_AN: i32 = 629;
+const OBJ_STAT_AN: i32 = 633;
+const DATA_OBJ_TRUNCATE_AN: i32 = 652;
+const DATA_OBJ_CLOSE_AN: i32 = 673;
+const DATA_OBJ_LSEEK_AN: i32 = 674;
+const DATA_OBJ_READ_AN: i32 = 675;
+const DATA_OBJ_WRITE_AN: i32 = 676;
+const RM_COLL_AN: i32 = 679;
+const COLL_CREATE_AN: i32 = 681;
+const DATA_OBJ_COPY_AN: i32 = 696;
+const GET_MISC_SVR_INFO_AN: i32 = 700;
+const GENERAL_ADMIN_AN: i32 = 701;
+const GEN_QUERY_AN: i32 = 702;
+const AUTH_REQUEST_AN: i32 = 703;
+const AUTH_RESPONSE_AN: i32 = 704;
+const MOD_AVU_METADATA_AN: i32 = 706;
+const MOD_ACCESS_CONTROL_AN: i32 = 707;
+const PAM_AUTH_REQUEST_AN: i32 = 725;
+const OPEN_COLLECTION_AN: i32 = 780;
+const READ_COLLECTION_AN: i32 = 781;
+const CLOSE_COLLECTION_AN: i32 = 782;
+const SSL_START_AN: i32 = 1100;
+const SSL_END_AN: i32 = 1101;
+const AUTH_PLUG_REQ_AN: i32 = 1201;
+const AUTHENTICATION_APN: i32 = 110000;
+
+// Standard iRODS error codes
+const CAT_NO_ROWS_FOUND: i32 = -808000;
+const CAT_INVALID_AUTHENTICATION: i32 = -826000;
+const CAT_INVALID_USER: i32 = -827000;
+const CAT_NO_ACCESS_PERMISSION: i32 = -818000;
+const OBJ_PATH_DOES_NOT_EXIST: i32 = -310000;
+const SYS_INTERNAL_ERR: i32 = -154000;
+const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
+
+pub(super) const MAX_OPEN_FILES: usize = 256;
+pub(super) const MAX_OPEN_COLLS: usize = 64;
+pub(super) const MAX_CURSORS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WireFormat {
+    Xml,
+    Native,
+}
+
+pub(super) struct OpenFile {
+    pub object_id: Uuid,
+    pub replica_id: Uuid,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub offset: u64,
+    pub size: u64,
+    pub writable: bool,
+    pub dirty: bool,
+    pub upload_ticket: Option<String>,
+    pub download_ticket: Option<String>,
+}
+
+pub(super) struct QueryCursor {
+    pub req: GenQuery1Req,
+    pub next_offset: i32,
+}
+
+pub(super) struct CollEntry {
+    pub obj_type: i32, // 1 = data object, 2 = collection
+    pub coll_name: String,
+    pub data_name: String,
+    pub data_id: String,
+    pub data_size: i64,
+    pub create_time: i64,
+    pub modify_time: i64,
+    pub chksum: String,
+    pub resource: String,
+    pub phy_path: String,
+    pub owner_name: String,
+}
+
+pub(super) struct OpenCollection {
+    pub entries: std::collections::VecDeque<CollEntry>,
+}
+
+pub(super) struct ConnState {
+    pub native_prot: bool,
+    pub proxy_user: String,
+    pub proxy_zone: String,
+    pub client_user: String,
+    pub client_zone: String,
+    pub claims: Option<SessionClaims>,
+    pub challenge: Option<[u8; 64]>,
+    pub pam_authenticated: bool,
+    pub next_fd: i32,
+    pub open_files: HashMap<i32, OpenFile>,
+    pub next_cursor: i32,
+    pub cursors: HashMap<i32, QueryCursor>,
+    pub next_coll_handle: i32,
+    pub open_colls: HashMap<i32, OpenCollection>,
+}
+
+impl ConnState {
+    #[allow(dead_code)]
+    pub(super) fn wire_format(&self) -> WireFormat {
+        if self.native_prot {
+            WireFormat::Native
+        } else {
+            WireFormat::Xml
+        }
+    }
+}
+
+impl ConnState {
+    fn new(zone: &str) -> Self {
+        Self {
+            native_prot: false,
+            proxy_user: String::new(),
+            proxy_zone: zone.to_string(),
+            client_user: String::new(),
+            client_zone: zone.to_string(),
+            claims: None,
+            challenge: None,
+            pam_authenticated: false,
+            next_fd: 3,
+            open_files: HashMap::new(),
+            next_cursor: 1,
+            cursors: HashMap::new(),
+            next_coll_handle: 1,
+            open_colls: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct RuleEngineExecReq {
+    rule_text: String,
+    client_user: String,
+    client_zone: String,
+    proxy_user: String,
+    proxy_zone: String,
+    principal_id: String,
+    is_admin: bool,
+    session_token: String,
+}
+
+#[derive(Deserialize)]
+struct RuleEngineExecResp {
+    status: i32,
+    stdout: String,
+    stderr: String,
+}
+
+pub async fn serve_irods_protocol(
+    bind: SocketAddr,
+    state: AppState,
+    tls_acceptor: Option<TlsAcceptor>,
+) -> Result<()> {
+    if std::env::var("RODS_ALLOW_NATIVE_DEV").as_deref() == Ok("1") {
+        warn!("SECURITY WARNING: RODS_ALLOW_NATIVE_DEV=1 is enabled; native iRODS auth bypasses password verification!");
+    }
+    if std::env::var("RODS_PAM_DEV_PASSWORD")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false)
+    {
+        warn!("SECURITY WARNING: RODS_PAM_DEV_PASSWORD is set; all users accept the dev password!");
+    }
+
+    let max_conns: usize = std::env::var("RODS_IRODS_MAX_CONNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2048);
+    let idle_timeout = std::time::Duration::from_secs(
+        std::env::var("RODS_IRODS_IDLE_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(300),
+    );
+    let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
+    let listener = TcpListener::bind(bind).await?;
+    info!(
+        bind = %bind,
+        tls = tls_acceptor.is_some(),
+        max_conns,
+        idle_timeout_secs = idle_timeout.as_secs(),
+        "starting native iRODS wire protocol listener"
+    );
+    let acceptor = Arc::new(tls_acceptor);
+    loop {
+        let (tcp, peer) = listener.accept().await?;
+        let permit = match sem.clone().try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => {
+                warn!(peer = %peer, max_conns, "rejecting iRODS connection: max_conns reached");
+                drop(tcp);
+                continue;
+            }
+        };
+        let _ = tcp.set_nodelay(true);
+        let st = state.clone();
+        let acc = acceptor.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Err(e) = handle_connection(tcp, st, acc, idle_timeout).await {
+                debug!(peer = %peer, error = %e, "iRODS connection closed");
+            }
+        });
+    }
+}
+
+async fn handle_connection(
+    tcp: tokio::net::TcpStream,
+    state: AppState,
+    tls_acceptor: Arc<Option<TlsAcceptor>>,
+    idle_timeout: std::time::Duration,
+) -> Result<()> {
+    let mut stream = IrodsStream::Plain(tcp);
+    let mut conn = ConnState::new(&state.zone_name);
+
+    // 1. Expect RODS_CONNECT StartupPack_PI (with idle timeout)
+    let Some(msg) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
+        .await
+        .map_err(|_| anyhow!("iRODS handshake timed out"))??
+    else {
+        return Ok(());
+    };
+    if msg.msg_type != "RODS_CONNECT" {
+        return Err(anyhow!("expected RODS_CONNECT, got {}", msg.msg_type));
+    }
+
+    conn.native_prot = xml_tag(&msg.main_msg, "irodsProt")
+        .map(|s| s.trim() == "0")
+        .unwrap_or(false);
+    conn.proxy_user = xml_tag(&msg.main_msg, "proxyUser").unwrap_or_default();
+    conn.proxy_zone = xml_tag(&msg.main_msg, "proxyRcatZone")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.zone_name.clone());
+    conn.client_user = xml_tag(&msg.main_msg, "clientUser")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| conn.proxy_user.clone());
+    conn.client_zone = xml_tag(&msg.main_msg, "clientRcatZone")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| conn.proxy_zone.clone());
+    let option = xml_tag(&msg.main_msg, "option").unwrap_or_default();
+    debug!(
+        user = %conn.client_user,
+        native_prot = conn.native_prot,
+        "iRODS client connected"
+    );
+
+    // 2. Client-server negotiation if requested
+    let mut use_ssl = false;
+    if option.contains("request_server_negotiation") {
+        let server_policy = if tls_acceptor.is_some() {
+            "CS_NEG_DONT_CARE"
+        } else {
+            "CS_NEG_REFUSE"
+        };
+        let neg_xml = format!(
+            "<CS_NEG_PI>\n<status>1</status>\n<result>{server_policy}</result>\n</CS_NEG_PI>\n"
+        );
+        write_msg(&mut stream, "RODS_CS_NEG_T", 0, &neg_xml, "", &[]).await?;
+
+        let Some(client_neg) = read_msg(&mut stream).await? else {
+            return Ok(());
+        };
+        if client_neg.msg_type != "RODS_CS_NEG_T" {
+            return Err(anyhow!("expected RODS_CS_NEG_T"));
+        }
+        if client_neg.main_msg.contains("CS_NEG_USE_SSL") {
+            use_ssl = true;
+        }
+    }
+
+    // 3. Send Version_PI
+    let version_xml = "<Version_PI>\n<status>0</status>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<reconnPort>0</reconnPort>\n<reconnAddr></reconnAddr>\n<cookie>0</cookie>\n</Version_PI>\n";
+    write_msg(&mut stream, "RODS_VERSION", 0, version_xml, "", &[]).await?;
+
+    // 3b. If CS_NEG_USE_SSL negotiated, immediately perform TLS handshake + consume
+    // encryption-algorithm header and SHARED_SECRET frame sent by client.
+    if use_ssl {
+        if let Some(acc) = tls_acceptor.as_ref() {
+            stream = stream.upgrade_tls(acc).await?;
+            use tokio::io::AsyncReadExt;
+            let mut lbuf = [0u8; 4];
+            stream.read_exact(&mut lbuf).await?;
+            let hlen = u32::from_be_bytes(lbuf) as usize;
+            let mut h1 = vec![0u8; hlen];
+            stream.read_exact(&mut h1).await?;
+            stream.read_exact(&mut lbuf).await?;
+            let h2len = u32::from_be_bytes(lbuf) as usize;
+            let mut h2 = vec![0u8; h2len];
+            stream.read_exact(&mut h2).await?;
+            let h2_xml = String::from_utf8_lossy(&h2);
+            let key_len: usize = xml_tag(&h2_xml, "msgLen")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            if key_len > 0 {
+                let mut key_buf = vec![0u8; key_len];
+                stream.read_exact(&mut key_buf).await?;
+            }
+        }
+    }
+
+    // 4. Main request loop (with per-message idle timeout)
+    while let Some(req) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
+        .await
+        .map_err(|_| anyhow!("iRODS connection idle timeout"))??
+    {
+        if req.msg_type == "RODS_DISCONNECT" {
+            use tokio::io::AsyncWriteExt;
+            let _ = stream.shutdown().await;
+            break;
+        }
+        if req.msg_type != "RODS_API_REQ" {
+            debug!(msg_type = %req.msg_type, "ignoring non-API message");
+            continue;
+        }
+
+        if conn.native_prot {
+            debug!(api_num = req.int_info, len = req.main_bytes.len(), "NATIVE_PROT API req");
+        }
+        match req.int_info {
+            SSL_START_AN => {
+                if let Some(acc) = tls_acceptor.as_ref() {
+                    write_msg(&mut stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+                    stream = stream.upgrade_tls(acc).await?;
+                } else {
+                    write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, "TLS not configured").await?;
+                }
+            }
+            SSL_END_AN => {
+                write_msg(&mut stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+                stream = stream.downgrade_tls().await?;
+            }
+            AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
+                auth::handle_pam_auth(&mut stream, &state, &mut conn, req.int_info, &req.main_msg, &req.main_bytes).await?;
+            }
+            AUTHENTICATION_APN => {
+                auth::handle_auth_plugin_json(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            AUTH_REQUEST_AN => {
+                let mut challenge = [0u8; 64];
+                rand::rngs::OsRng.fill_bytes(&mut challenge);
+                conn.challenge = Some(challenge);
+                if conn.native_prot {
+                    write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &challenge, &[], &[]).await?;
+                } else {
+                    let b64 = B64.encode(challenge);
+                    let xml = format!("<authRequestOut_PI>\n<challenge>{b64}</challenge>\n</authRequestOut_PI>\n");
+                    write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
+                }
+            }
+            AUTH_RESPONSE_AN => {
+                auth::handle_auth_response(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            GET_MISC_SVR_INFO_AN => {
+                let now = Utc::now().timestamp();
+                if conn.native_prot {
+                    let mut b = NativeBuf::new();
+                    b.put_i32(1);
+                    b.put_u32(now as u32);
+                    b.put_cstr("rods4.3.3");
+                    b.put_cstr("d");
+                    b.put_cstr(&state.zone_name);
+                    b.put_i32(0); // BinBytesBuf_PI.buflen
+                    b.put_null_ptr(); // BinBytesBuf_PI.buf NULL
+                    write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
+                } else {
+                    let xml = format!(
+                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
+                        xml_escape(&state.zone_name)
+                    );
+                    write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
+                }
+            }
+            GEN_QUERY_AN => {
+                query::handle_gen_query(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            EXEC_MY_RULE_AN => {
+                query::handle_exec_rule(&mut stream, &state, &conn, &req.main_msg).await?;
+            }
+            OBJ_STAT_AN => {
+                data_obj::handle_obj_stat(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            COLL_CREATE_AN => {
+                coll::handle_coll_create(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            RM_COLL_AN => {
+                coll::handle_rm_coll(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_CREATE_AN | DATA_OBJ_OPEN_AN => {
+                data_obj::handle_data_obj_open(
+                    &mut stream,
+                    &state,
+                    &mut conn,
+                    req.int_info == DATA_OBJ_CREATE_AN,
+                    &req.main_msg,
+                    &req.main_bytes,
+                )
+                .await?;
+            }
+            DATA_OBJ_READ_AN => {
+                data_obj::handle_data_obj_read(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_WRITE_AN => {
+                data_obj::handle_data_obj_write(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, &req.bs).await?;
+            }
+            DATA_OBJ_LSEEK_AN => {
+                data_obj::handle_data_obj_lseek(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_CLOSE_AN => {
+                data_obj::handle_data_obj_close(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_UNLINK_AN => {
+                data_obj::handle_data_obj_unlink(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_RENAME_AN => {
+                data_obj::handle_data_obj_rename(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_TRUNCATE_AN => {
+                data_obj::handle_data_obj_truncate(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_CHKSUM_AN => {
+                data_obj::handle_data_obj_chksum(&mut stream, &state, &conn, &req.main_msg).await?;
+            }
+            DATA_OBJ_COPY_AN | DATA_OBJ_COPY_OLD_AN => {
+                data_obj::handle_data_obj_copy(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            OPEN_COLLECTION_AN => {
+                coll::handle_open_collection(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            READ_COLLECTION_AN => {
+                coll::handle_read_collection(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            CLOSE_COLLECTION_AN => {
+                coll::handle_close_collection(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            MOD_AVU_METADATA_AN => {
+                query::handle_mod_avu(&mut stream, &state, &conn, &req.main_msg).await?;
+            }
+            MOD_ACCESS_CONTROL_AN => {
+                query::handle_mod_acl(&mut stream, &state, &conn, &req.main_msg).await?;
+            }
+            GENERAL_ADMIN_AN => {
+                query::handle_general_admin(&mut stream, &state, &conn, &req.main_msg).await?;
+            }
+            other => {
+                warn!(api_num = other, native = conn.native_prot, "unsupported iRODS API number");
+                write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, &format!("unsupported API {other}")).await?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+
+async fn write_api_err(
+    stream: &mut IrodsStream,
+    conn: &ConnState,
+    code: i32,
+    msg: &str,
+) -> Result<()> {
+    if conn.native_prot {
+        write_msg_bytes(stream, "RODS_API_REPLY", code, &[], &[], &[]).await
+    } else {
+        let err = build_rerror_xml(code, msg);
+        write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await
+    }
+}
+
+/// Constant-time password check against Argon2 hash, optional dev password, or rods admin password.
+
+fn require_auth(conn: &ConnState) -> Result<&SessionClaims, (i32, &'static str)> {
+    conn.claims
+        .as_ref()
+        .ok_or((CAT_INVALID_AUTHENTICATION, "not authenticated"))
+}
+

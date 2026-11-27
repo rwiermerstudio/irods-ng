@@ -1,0 +1,591 @@
+//! GenQuery1, rule execution, AVU/ACL, and admin handlers.
+use anyhow::Result;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rods_core::{sign_payload, PermissionLevel};
+use tracing::warn;
+use uuid::Uuid;
+
+use crate::genquery1::{self, GenQuery1Req};
+use crate::irods_native::{NativeBuf, NativeReader};
+use crate::irods_wire::{
+    build_rerror_xml, write_msg, write_msg_bytes, xml_escape, xml_inx_ival_pair, xml_inx_val_pair,
+    xml_tag, IrodsStream,
+};
+use crate::AppState;
+
+use super::*;
+
+pub(super) async fn handle_gen_query(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &mut ConnState,
+    xml: &str,
+    raw_bytes: &[u8],
+) -> Result<()> {
+    let claims = match require_auth(conn) {
+        Ok(c) => c.clone(),
+        Err((code, msg)) => {
+            write_api_err(stream, conn, code, msg).await?;
+            return Ok(());
+        }
+    };
+
+    let (max_rows, continue_inx, row_offset, options, parsed_selects, parsed_conds) =
+        if conn.native_prot {
+            let mut r = NativeReader::new(raw_bytes);
+            let mr = r.get_i32().unwrap_or(256);
+            let ci = r.get_i32().unwrap_or(0);
+            let ro = r.get_i32().unwrap_or(0);
+            let op = r.get_i32().unwrap_or(0);
+            let _kvp = r.get_kvp();
+            let sels = r.get_inx_ival_pair();
+            let conds = r.get_inx_val_pair();
+            (mr, ci, ro, op, sels, conds)
+        } else {
+            let mr: i32 = xml_tag(xml, "maxRows")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(256);
+            let ci: i32 = xml_tag(xml, "continueInx")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let ro: i32 = xml_tag(xml, "rowOffset")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let op: i32 = xml_tag(xml, "options")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            (mr, ci, ro, op, xml_inx_ival_pair(xml), xml_inx_val_pair(xml))
+        };
+
+    if continue_inx > 0 && max_rows == 0 {
+        conn.cursors.remove(&continue_inx);
+        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+        return Ok(());
+    }
+
+    let (gq_req, active_cursor) = if continue_inx > 0 {
+        if let Some(cur) = conn.cursors.get(&continue_inx) {
+            let mut r = cur.req.clone();
+            r.max_rows = max_rows;
+            r.row_offset = cur.next_offset;
+            (r, Some(continue_inx))
+        } else {
+            write_api_err(stream, conn, CAT_NO_ROWS_FOUND, "no more rows").await?;
+            return Ok(());
+        }
+    } else {
+        (
+            GenQuery1Req {
+                selects: parsed_selects,
+                conditions: parsed_conds,
+                max_rows,
+                row_offset,
+                options,
+            },
+            None,
+        )
+    };
+
+    match genquery1::execute_genquery1(&state.pool, claims.principal_id, claims.is_admin, &gq_req)
+        .await
+    {
+        Ok(resp) => {
+            if resp.rows.is_empty() {
+                if let Some(cid) = active_cursor {
+                    conn.cursors.remove(&cid);
+                }
+                write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
+                return Ok(());
+            }
+
+            let out_continue = if resp.has_more {
+                let cid = active_cursor.unwrap_or_else(|| {
+                    let c = conn.next_cursor;
+                    conn.next_cursor += 1;
+                    c
+                });
+                conn.cursors.insert(
+                    cid,
+                    QueryCursor {
+                        req: gq_req.clone(),
+                        next_offset: gq_req.row_offset + resp.rows.len() as i32,
+                    },
+                );
+                cid
+            } else {
+                if let Some(cid) = active_cursor {
+                    conn.cursors.remove(&cid);
+                }
+                0
+            };
+
+            if conn.native_prot {
+                let mut b = NativeBuf::new();
+                b.put_i32(resp.rows.len() as i32);
+                b.put_i32(resp.col_ids.len() as i32);
+                b.put_i32(out_continue);
+                b.put_i32(resp.total_row_count as i32);
+                // MAX_SQL_ATTR = 50 in iRODS GenQueryOut_PI (fixed array in NATIVE_PROT)
+                for (col_idx, col_id) in resp.col_ids.iter().enumerate() {
+                    let max_len = resp
+                        .rows
+                        .iter()
+                        .map(|r| r[col_idx].len())
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    b.put_i32(*col_id);
+                    b.put_i32(max_len as i32);
+                    for r in &resp.rows {
+                        b.put_cstr(&r[col_idx]);
+                    }
+                }
+                for _ in resp.col_ids.len()..50 {
+                    b.put_i32(0);
+                    b.put_i32(0);
+                    b.put_null_ptr();
+                }
+                write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
+            } else {
+                let mut out = format!(
+                    "<GenQueryOut_PI>\n<rowCnt>{}</rowCnt>\n<attriCnt>{}</attriCnt>\n<continueInx>{out_continue}</continueInx>\n<totalRowCount>{}</totalRowCount>\n",
+                    resp.rows.len(),
+                    resp.col_ids.len(),
+                    resp.total_row_count
+                );
+                for (col_idx, col_id) in resp.col_ids.iter().enumerate() {
+                    let max_len = resp
+                        .rows
+                        .iter()
+                        .map(|r| r[col_idx].len())
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    out.push_str(&format!(
+                        "<SqlResult_PI>\n<attriInx>{col_id}</attriInx>\n<reslen>{max_len}</reslen>\n"
+                    ));
+                    for r in &resp.rows {
+                        out.push_str("<value>");
+                        out.push_str(&xml_escape(&r[col_idx]));
+                        out.push_str("</value>\n");
+                    }
+                    out.push_str("</SqlResult_PI>\n");
+                }
+                out.push_str("</GenQueryOut_PI>\n");
+                write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
+            }
+        }
+        Err(e) => {
+            warn!(error = %e, "GenQuery1 failed");
+            write_api_err(stream, conn, SYS_INTERNAL_ERR, &e.to_string()).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn handle_exec_rule(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &ConnState,
+    xml: &str,
+) -> Result<()> {
+    let claims = match require_auth(conn) {
+        Ok(c) => c.clone(),
+        Err((code, msg)) => {
+            let err = build_rerror_xml(code, msg);
+            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            return Ok(());
+        }
+    };
+
+    let rule_text = xml_tag(xml, "myRule").unwrap_or_default();
+    let session_token = sign_payload(&claims, &state.ctrl_sk).unwrap_or_default();
+
+    let Some(ref engine_url) = state.rule_engine_url else {
+        let err = build_rerror_xml(SYS_INTERNAL_ERR, "rule engine not configured");
+        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", &err, &[]).await?;
+        return Ok(());
+    };
+
+    let payload = RuleEngineExecReq {
+        rule_text,
+        client_user: claims.username.clone(),
+        client_zone: claims.zone_name.clone(),
+        proxy_user: conn.proxy_user.clone(),
+        proxy_zone: conn.proxy_zone.clone(),
+        principal_id: claims.principal_id.to_string(),
+        is_admin: claims.is_admin,
+        session_token,
+    };
+
+    let resp = state
+        .http
+        .post(format!("{}/v1/exec_rule", engine_url.trim_end_matches('/')))
+        .json(&payload)
+        .send()
+        .await;
+
+    match resp {
+        Ok(r) if r.status().is_success() => {
+            let er: RuleEngineExecResp = r.json().await?;
+            let stdout_b64 = if er.stdout.is_empty() {
+                "AA==".to_string()
+            } else {
+                B64.encode(er.stdout.as_bytes())
+            };
+            let stderr_b64 = if er.stderr.is_empty() {
+                "AA==".to_string()
+            } else {
+                B64.encode(er.stderr.as_bytes())
+            };
+            let out_xml = format!(
+                "<MsParamArray_PI>\n<paramLen>1</paramLen>\n<oprType>0</oprType>\n\
+                 <MsParam_PI>\n<label>ruleExecOut</label>\n<type>ExecCmdOut_PI</type>\n\
+                 <ExecCmdOut_PI>\n\
+                 <BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{stdout_b64}</buf>\n</BinBytesBuf_PI>\n\
+                 <BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{stderr_b64}</buf>\n</BinBytesBuf_PI>\n\
+                 <status>{}</status>\n\
+                 </ExecCmdOut_PI>\n</MsParam_PI>\n</MsParamArray_PI>\n",
+                er.stdout.len(),
+                er.stderr.len(),
+                er.status
+            );
+            let reply_status = if er.status == 0 {
+                0
+            } else {
+                FAIL_ACTION_ENCOUNTERED_ERR
+            };
+            write_msg(stream, "RODS_API_REPLY", reply_status, &out_xml, "", &[]).await?;
+        }
+        Ok(r) => {
+            let txt = r.text().await.unwrap_or_default();
+            let err = build_rerror_xml(FAIL_ACTION_ENCOUNTERED_ERR, &txt);
+            write_msg(
+                stream,
+                "RODS_API_REPLY",
+                FAIL_ACTION_ENCOUNTERED_ERR,
+                "",
+                &err,
+                &[],
+            )
+            .await?;
+        }
+        Err(e) => {
+            let err = build_rerror_xml(SYS_INTERNAL_ERR, &format!("rule engine unreachable: {e}"));
+            write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", &err, &[]).await?;
+        }
+    }
+    Ok(())
+}
+
+
+pub(super) async fn handle_mod_avu(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &ConnState,
+    xml: &str,
+) -> Result<()> {
+    let _claims = match require_auth(conn) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            let err = build_rerror_xml(code, msg);
+            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            return Ok(());
+        }
+    };
+    let op = xml_tag(xml, "arg0").unwrap_or_default();
+    let obj_type = xml_tag(xml, "arg1").unwrap_or_default();
+    let target = xml_tag(xml, "arg2").unwrap_or_default();
+    let attr = xml_tag(xml, "arg3").unwrap_or_default();
+    let val = xml_tag(xml, "arg4").unwrap_or_default();
+    let unit = xml_tag(xml, "arg5").unwrap_or_default();
+
+    let (tkind, tid) = match obj_type.as_str() {
+        "-d" | "-D" => {
+            let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
+                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+                return Ok(());
+            };
+            let id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
+            )
+            .bind(cp)
+            .bind(n)
+            .fetch_optional(&state.pool)
+            .await?;
+            ("object", id)
+        }
+        "-C" | "-c" => {
+            let id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(target.trim_end_matches('/'))
+                .fetch_optional(&state.pool)
+                .await?;
+            ("collection", id)
+        }
+        "-u" | "-U" => {
+            let uname = target.split('#').next().unwrap_or(&target);
+            let id: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 LIMIT 1")
+                .bind(uname)
+                .fetch_optional(&state.pool)
+                .await?;
+            ("principal", id)
+        }
+        "-R" | "-r" => {
+            let id: Option<Uuid> = sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+                .bind(&target)
+                .fetch_optional(&state.pool)
+                .await?;
+            ("resource", id)
+        }
+        _ => ("", None),
+    };
+
+    let Some(tid) = tid else {
+        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+        return Ok(());
+    };
+
+    match op.as_str() {
+        "add" | "adda" => {
+            sqlx::query(
+                "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tkind)
+            .bind(tid)
+            .bind(&attr)
+            .bind(&val)
+            .bind(&unit)
+            .execute(&state.pool)
+            .await?;
+        }
+        "set" => {
+            sqlx::query("DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3")
+                .bind(tkind)
+                .bind(tid)
+                .bind(&attr)
+                .execute(&state.pool)
+                .await?;
+            sqlx::query(
+                "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
+                 VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(tkind)
+            .bind(tid)
+            .bind(&attr)
+            .bind(&val)
+            .bind(&unit)
+            .execute(&state.pool)
+            .await?;
+        }
+        "rm" | "rmi" => {
+            sqlx::query(
+                "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND ($5 = '' OR unit = $5)",
+            )
+            .bind(tkind)
+            .bind(tid)
+            .bind(&attr)
+            .bind(&val)
+            .bind(&unit)
+            .execute(&state.pool)
+            .await?;
+        }
+        _ => {}
+    }
+
+    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    Ok(())
+}
+
+pub(super) async fn handle_mod_acl(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &ConnState,
+    xml: &str,
+) -> Result<()> {
+    let _claims = match require_auth(conn) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            let err = build_rerror_xml(code, msg);
+            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            return Ok(());
+        }
+    };
+    let access_level = xml_tag(xml, "accessLevel").unwrap_or_default();
+    let user_name = xml_tag(xml, "userName").unwrap_or_default();
+    let path = xml_tag(xml, "path").unwrap_or_default();
+    let path = path.trim_end_matches('/');
+
+    // Strip optional "admin:" prefix
+    let perm_str = access_level.strip_prefix("admin:").unwrap_or(&access_level);
+    let perm_level = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null);
+
+    let Some(pid) = sqlx::query_scalar::<_, Uuid>(
+        "SELECT principal_id FROM principals WHERE name = $1 LIMIT 1",
+    )
+    .bind(&user_name)
+    .fetch_optional(&state.pool)
+    .await?
+    else {
+        write_msg(stream, "RODS_API_REPLY", CAT_INVALID_USER, "", "", &[]).await?;
+        return Ok(());
+    };
+
+    if let Some(cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+        .bind(path)
+        .fetch_optional(&state.pool)
+        .await?
+    {
+        if perm_level == PermissionLevel::Null {
+            sqlx::query("DELETE FROM acls WHERE target_kind = 'collection' AND target_id = $1 AND principal_id = $2")
+                .bind(cid)
+                .bind(pid)
+                .execute(&state.pool)
+                .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('collection', $1, $2, $3) \
+                 ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
+            )
+            .bind(cid)
+            .bind(pid)
+            .bind(perm_level.as_i16())
+            .execute(&state.pool)
+            .await?;
+        }
+        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+        return Ok(());
+    }
+
+    if let Some((cp, n)) = path.rsplit_once('/') {
+        if let Some(oid) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
+        )
+        .bind(cp)
+        .bind(n)
+        .fetch_optional(&state.pool)
+        .await?
+        {
+            if perm_level == PermissionLevel::Null {
+                sqlx::query("DELETE FROM acls WHERE target_kind = 'object' AND target_id = $1 AND principal_id = $2")
+                    .bind(oid)
+                    .bind(pid)
+                    .execute(&state.pool)
+                    .await?;
+            } else {
+                sqlx::query(
+                    "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('object', $1, $2, $3) \
+                     ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
+                )
+                .bind(oid)
+                .bind(pid)
+                .bind(perm_level.as_i16())
+                .execute(&state.pool)
+                .await?;
+            }
+            write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+            return Ok(());
+        }
+    }
+
+    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    Ok(())
+}
+
+pub(super) async fn handle_general_admin(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &ConnState,
+    xml: &str,
+) -> Result<()> {
+    let claims = match require_auth(conn) {
+        Ok(c) => c,
+        Err((code, msg)) => {
+            let err = build_rerror_xml(code, msg);
+            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            return Ok(());
+        }
+    };
+    if !claims.is_admin {
+        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
+        return Ok(());
+    }
+    let action = xml_tag(xml, "arg0").unwrap_or_default();
+    let target = xml_tag(xml, "arg1").unwrap_or_default();
+    let a2 = xml_tag(xml, "arg2").unwrap_or_default();
+    let a3 = xml_tag(xml, "arg3").unwrap_or_default();
+    let a4 = xml_tag(xml, "arg4").unwrap_or_default();
+
+    let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1 LIMIT 1")
+        .bind(&state.zone_name)
+        .fetch_one(&state.pool)
+        .await?;
+
+    match (action.as_str(), target.as_str()) {
+        ("add", "user") => {
+            let kind = match a3.as_str() {
+                "rodsadmin" => "admin",
+                "rodsgroup" => "group",
+                _ => "user",
+            };
+            sqlx::query(
+                "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
+                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+            )
+            .bind(Uuid::new_v4())
+            .bind(zone_id)
+            .bind(a2.split('#').next().unwrap_or(&a2))
+            .bind(kind)
+            .execute(&state.pool)
+            .await?;
+        }
+        ("modify", "group") if a3 == "add" => {
+            let g: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
+                .bind(&a2)
+                .fetch_optional(&state.pool)
+                .await?;
+            let u: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
+                .bind(a4.split('#').next().unwrap_or(&a4))
+                .fetch_optional(&state.pool)
+                .await?;
+            if let (Some(gid), Some(uid)) = (g, u) {
+                sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    .bind(gid)
+                    .bind(uid)
+                    .execute(&state.pool)
+                    .await?;
+            }
+        }
+        ("modify", "group") if a3 == "remove" => {
+            let g: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
+                .bind(&a2)
+                .fetch_optional(&state.pool)
+                .await?;
+            let u: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
+                .bind(a4.split('#').next().unwrap_or(&a4))
+                .fetch_optional(&state.pool)
+                .await?;
+            if let (Some(gid), Some(uid)) = (g, u) {
+                sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
+                    .bind(gid)
+                    .bind(uid)
+                    .execute(&state.pool)
+                    .await?;
+            }
+        }
+        ("rm", "user") => {
+            sqlx::query("DELETE FROM principals WHERE name = $1")
+                .bind(a2.split('#').next().unwrap_or(&a2))
+                .execute(&state.pool)
+                .await?;
+        }
+        _ => {}
+    }
+
+    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    Ok(())
+}
+

@@ -68,6 +68,34 @@ pub(crate) async fn load_all_resources(pool: &PgPool) -> Result<HashMap<Uuid, Re
     Ok(map)
 }
 
+/// In-memory cache of the resource hierarchy to avoid querying PostgreSQL on every
+/// upload, download, and replication. Invalidated automatically on resource mutations.
+#[derive(Clone, Default)]
+pub(crate) struct RescCache {
+    inner: std::sync::Arc<tokio::sync::RwLock<Option<HashMap<Uuid, RescNode>>>>,
+}
+
+impl RescCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_or_load(&self, pool: &PgPool) -> Result<HashMap<Uuid, RescNode>, ApiError> {
+        if let Some(cached) = self.inner.read().await.as_ref() {
+            return Ok(cached.clone());
+        }
+        let fresh = load_all_resources(pool).await?;
+        let mut guard = self.inner.write().await;
+        *guard = Some(fresh.clone());
+        Ok(fresh)
+    }
+
+    pub async fn invalidate(&self) {
+        let mut guard = self.inner.write().await;
+        *guard = None;
+    }
+}
+
 /// Returns true if setting `child_id.parent_id = Some(parent_id)` would form a cycle.
 pub(crate) fn would_create_cycle(
     nodes: &HashMap<Uuid, RescNode>,
@@ -287,10 +315,10 @@ pub(crate) fn find_replication_siblings(
 
 /// Resolve an optional resource name into an active `'up'` leaf storage resource for upload.
 pub(crate) async fn resolve_upload_leaf(
-    pool: &PgPool,
+    state: &AppState,
     resource_name: Option<&str>,
 ) -> Result<RescNode, ApiError> {
-    let nodes = load_all_resources(pool).await?;
+    let nodes = state.resc_cache.get_or_load(&state.pool).await?;
 
     if let Some(name) = resource_name {
         let root = nodes
@@ -336,10 +364,10 @@ pub(crate) async fn resolve_upload_leaf(
 
 /// Resolve a named resource into `(root_kind, descendant_leaf_ids)` for download / trim.
 pub(crate) async fn resolve_descendant_leaves(
-    pool: &PgPool,
+    state: &AppState,
     resource_name: &str,
 ) -> Result<(String, Vec<Uuid>), ApiError> {
-    let nodes = load_all_resources(pool).await?;
+    let nodes = state.resc_cache.get_or_load(&state.pool).await?;
     let root = nodes
         .values()
         .find(|n| n.name == resource_name)
@@ -359,10 +387,10 @@ pub(crate) async fn resolve_descendant_leaves(
 /// Find sibling leaf resources that should receive automatic replication fan-out
 /// after a replica is committed on `committed_resource_id`.
 pub(crate) async fn find_replication_targets(
-    pool: &PgPool,
+    state: &AppState,
     committed_resource_id: Uuid,
 ) -> Result<Vec<RescNode>, ApiError> {
-    let nodes = load_all_resources(pool).await?;
+    let nodes = state.resc_cache.get_or_load(&state.pool).await?;
     Ok(find_replication_siblings(&nodes, committed_resource_id))
 }
 
@@ -445,6 +473,7 @@ pub(crate) async fn add_child_to_resource(
         .bind(child.resource_id)
         .execute(&state.pool)
         .await?;
+    state.resc_cache.invalidate().await;
 
     Ok(StatusCode::OK)
 }
@@ -494,6 +523,7 @@ pub(crate) async fn remove_child_from_resource(
         .bind(child.resource_id)
         .execute(&state.pool)
         .await?;
+    state.resc_cache.invalidate().await;
 
     Ok(StatusCode::OK)
 }

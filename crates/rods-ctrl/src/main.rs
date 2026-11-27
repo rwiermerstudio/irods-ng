@@ -1,8 +1,9 @@
 mod acl;
+mod auth;
 mod genquery1;
 mod internal_api;
+mod irods;
 mod irods_native;
-mod irods_proto;
 mod irods_wire;
 mod query;
 mod repl;
@@ -111,6 +112,8 @@ pub(crate) struct AppState {
     pub query_timeout_ms: u64,
     pub query_default_limit: i64,
     pub query_max_limit: i64,
+    pub auth: std::sync::Arc<dyn auth::AuthProvider>,
+    pub resc_cache: resc::RescCache,
 }
 
 #[derive(Debug)]
@@ -290,39 +293,26 @@ async fn login(
     State(state): State<AppState>,
     Json(req): Json<LoginRequest>,
 ) -> Result<Json<LoginResponse>, ApiError> {
-    let row = sqlx::query(
-        "SELECT p.principal_id, p.name, p.kind, p.password_hash, z.name AS zone_name \
-         FROM principals p JOIN zones z ON p.zone_id = z.zone_id \
-         WHERE z.name = $1 AND p.name = $2",
-    )
-    .bind(&req.zone_name)
-    .bind(&req.username)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
+    let principal = state
+        .auth
+        .lookup_principal(&state.pool, &req.username, &req.zone_name)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "invalid credentials".into()))?;
 
-    let pw_hash: Option<String> = row.get("password_hash");
-    let valid = pw_hash
-        .as_deref()
-        .map(|h| verify_password(&req.password, h))
-        .unwrap_or(false);
-    if !valid {
+    if !state.auth.verify_password(&principal, &req.password) {
         return Err(ApiError(
             StatusCode::UNAUTHORIZED,
             "invalid credentials".into(),
         ));
     }
 
-    let principal_id: Uuid = row.get("principal_id");
-    let kind: String = row.get("kind");
-    let is_admin = kind == "admin";
     let exp = Utc::now().timestamp() + 86_400;
-
     let claims = SessionClaims {
-        principal_id,
-        username: req.username.clone(),
-        zone_name: req.zone_name.clone(),
-        is_admin,
+        principal_id: principal.principal_id,
+        username: principal.username.clone(),
+        zone_name: principal.zone_name.clone(),
+        is_admin: principal.is_admin(),
         exp,
     };
     let token = sign_payload(&claims, &state.ctrl_sk)
@@ -332,7 +322,7 @@ async fn login(
         token,
         username: req.username,
         zone_name: req.zone_name,
-        is_admin,
+        is_admin: principal.is_admin(),
         expires_at: exp,
     }))
 }
@@ -415,6 +405,7 @@ async fn create_resource(
     .bind(&req.vault_path)
     .execute(&state.pool)
     .await?;
+    state.resc_cache.invalidate().await;
 
     Ok(Json(ResourceInfo {
         resource_id: id,
@@ -1003,7 +994,7 @@ async fn initiate_upload(
     }
 
     // Resolve target leaf storage resource via composable resource hierarchy
-    let leaf = resc::resolve_upload_leaf(&state.pool, req.resource_name.as_deref()).await?;
+    let leaf = resc::resolve_upload_leaf(&state, req.resource_name.as_deref()).await?;
     let resource_id = leaf.resource_id;
     let mover_url = leaf.mover_url;
 
@@ -1148,7 +1139,7 @@ async fn complete_upload(
     tx.commit().await?;
 
     // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
-    let repl_targets = resc::find_replication_targets(&state.pool, resource_id).await?;
+    let repl_targets = resc::find_replication_targets(&state, resource_id).await?;
     for target_leaf in repl_targets {
         repl::replicate_object_to_leaf(&state, object_id, &target_leaf, &claims.username, false)
             .await?;
@@ -1191,7 +1182,7 @@ async fn initiate_download(
     .await?;
 
     let row = if let Some(ref rname) = req.resource_name {
-        let (root_kind, leaf_ids) = resc::resolve_descendant_leaves(&state.pool, rname).await?;
+        let (root_kind, leaf_ids) = resc::resolve_descendant_leaves(&state, rname).await?;
         let rows = sqlx::query(
             "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
              FROM replicas r \
@@ -1542,6 +1533,8 @@ async fn main() -> Result<()> {
                 query_timeout_ms,
                 query_default_limit,
                 query_max_limit,
+                auth: std::sync::Arc::new(auth::DefaultAuthProvider),
+                resc_cache: resc::RescCache::new(),
             };
 
             if let Some(irods_addr) = irods_bind {
@@ -1552,7 +1545,7 @@ async fn main() -> Result<()> {
                 let proto_state = state.clone();
                 tokio::spawn(async move {
                     if let Err(e) =
-                        irods_proto::serve_irods_protocol(irods_addr, proto_state, tls_acceptor)
+                        irods::serve_irods_protocol(irods_addr, proto_state, tls_acceptor)
                             .await
                     {
                         tracing::error!(error = %e, "native iRODS protocol listener failed");

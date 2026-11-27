@@ -381,10 +381,18 @@ impl StorageBackend {
                 let mut file = tokio::fs::File::open(&stage_file)
                     .await
                     .with_context(|| format!("open staged file {}", stage_file.display()))?;
-                let mut writer = op
-                    .writer(&key)
-                    .await
-                    .with_context(|| format!("open writer for '{key}'"))?;
+                let cap = op.info().capability();
+                let mut writer = if cap.write_can_multi {
+                    op.writer_with(&key)
+                        .concurrent(8)
+                        .chunk(8 * 1024 * 1024)
+                        .await
+                        .with_context(|| format!("open concurrent multipart writer for '{key}'"))?
+                } else {
+                    op.writer(&key)
+                        .await
+                        .with_context(|| format!("open writer for '{key}'"))?
+                };
 
                 use tokio::io::AsyncReadExt;
                 let mut hasher = Sha256::new();

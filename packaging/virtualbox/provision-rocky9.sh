@@ -126,6 +126,27 @@ CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets \
 # 6. Install stock unmodified Yoda ruleset + Python 3.12 virtualenv
 rm -rf /opt/irods-ng/yoda-ruleset /opt/irods-ng/venv
 git clone --depth 1 "$YODA_RULESET_REPO" /opt/irods-ng/yoda-ruleset
+cat >/opt/irods-ng/yoda-ruleset/rules_uu.cfg <<'RUCFG'
+environment                    = 'development'
+default_yoda_schema            = 'default-3'
+resource_primary               = 'irodsResc'
+resource_replica               = 'irodsResc'
+resource_research              = 'irodsResc'
+resource_vault                 = 'irodsResc'
+resource_trigger_pol           = ''
+resource_repl_exempt           = ''
+enable_nfs_resource            = 'false'
+notifications_enabled          = 'false'
+enable_revisions               = 'true'
+enable_tokens                  = 'false'
+enable_open_search             = 'false'
+enable_deposit                 = 'false'
+enable_datarequest             = 'false'
+enable_sram                    = 'false'
+enable_data_package_archive    = 'false'
+enable_data_package_download   = 'false'
+enable_landingpage_publication = 'false'
+RUCFG
 python3.12 -m venv /opt/irods-ng/venv
 /opt/irods-ng/venv/bin/pip install --upgrade pip
 /opt/irods-ng/venv/bin/pip install requests orjson jsonschema lxml python-irodsclient flask gunicorn
@@ -259,6 +280,7 @@ User=rods
 Group=rods
 RuntimeDirectory=irods-ng
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 ExecStart=/opt/irods-ng/venv/bin/python /opt/irods-ng/rule-engine/server.py \
   --bind unix:///run/irods-ng/rule-engine.sock \
   --ctrl-url unix:///run/irods-ng/ctrl-internal.sock \
@@ -282,6 +304,7 @@ User=rods
 Group=rods
 RuntimeDirectory=irods-ng
 RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
 LoadCredential=ctrl_private_key:/etc/irods-ng/secrets/ctrl_private_key
 LoadCredential=database_url:/etc/irods-ng/secrets/database_url
 Environment=RODS_CTRL_BIND=0.0.0.0:8080

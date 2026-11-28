@@ -10,12 +10,13 @@ use std::time::Instant;
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use rods_core::{
-    AvuItem, AvuMutationRequest, CompleteUploadRequest, CreateCollectionRequest,
-    CreateGroupRequest, CreateResourceRequest, CreateUserRequest, FinalizeMoverResponse,
-    GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
-    InitiateUploadResponse, ListAclsResponse, ListAvusResponse, ListCollectionResponse,
-    LoginRequest, LoginResponse, QueryRequest, QueryResponse, ReplicateRequest, ReplicateResponse,
-    ResourceChildRequest, ResourceInfo, SetAclRequest, TrimRequest, TrimResponse,
+    normalize_mover_url, parse_resc_location, AvuItem, AvuMutationRequest, CompleteUploadRequest,
+    CreateCollectionRequest, CreateGroupRequest, CreateResourceRequest, CreateUserRequest,
+    FinalizeMoverResponse, GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse,
+    InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse, ListAvusResponse,
+    ListCollectionResponse, LoginRequest, LoginResponse, ModifyResourceRequest, QueryRequest,
+    QueryResponse, ReplicateRequest, ReplicateResponse, ResourceChildRequest, ResourceInfo,
+    SetAclRequest, TrimRequest, TrimResponse,
 };
 use sha2::{Digest, Sha256};
 
@@ -114,10 +115,13 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
     let sess = load_session()?;
     let client = Client::new();
     if args.is_empty() {
-        bail!("usage: iadmin <lr|mkresc|mkuser|mkgroup|atg|rfg|addchildtoresc|rmchildfromresc> ...");
+        bail!(
+            "usage: iadmin <lr|mkresc|rmresc|modresc|addchildtoresc|rmchildfromresc|mkuser|mkgroup|atg|rfg> ..."
+        );
     }
     match args[0].as_str() {
         "lr" => {
+            let filter = args.get(1).map(|s| s.as_str());
             let resp = check_resp(
                 client
                     .get(format!("{}/v1/resources", sess.endpoint))
@@ -127,35 +131,96 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
             )
             .await?;
             let list: Vec<ResourceInfo> = resp.json().await?;
+            let mut matched = false;
             for r in list {
+                if let Some(target) = filter {
+                    if r.name != target {
+                        continue;
+                    }
+                    matched = true;
+                    println!("resc_id: {}", r.resource_id);
+                    println!("resc_name: {}", r.name);
+                    println!("resc_type_name: {}", r.kind);
+                    println!("resc_net: {}", r.mover_url);
+                    println!("resc_def_path: {}", r.vault_path);
+                    println!("resc_status: {}", r.status);
+                    println!(
+                        "resc_parent: {}",
+                        r.parent_name.as_deref().unwrap_or("")
+                    );
+                    continue;
+                }
                 let parent_suffix = match r.parent_name.as_deref() {
                     Some(p) => format!(", parent={p}"),
                     None => String::new(),
                 };
+                let status_suffix = if r.status != "up" {
+                    format!(", status={}", r.status)
+                } else {
+                    String::new()
+                };
                 if r.mover_url.is_empty() && r.vault_path.is_empty() {
-                    println!("{} ({}{})", r.name, r.kind, parent_suffix);
+                    println!("{} ({}{}{})", r.name, r.kind, parent_suffix, status_suffix);
                 } else {
                     println!(
-                        "{} ({}, {} -> {}{})",
-                        r.name, r.kind, r.mover_url, r.vault_path, parent_suffix
+                        "{} ({}, {} -> {}{}{})",
+                        r.name, r.kind, r.mover_url, r.vault_path, parent_suffix, status_suffix
                     );
+                }
+            }
+            if let Some(target) = filter {
+                if !matched {
+                    bail!("resource not found: {target}");
                 }
             }
         }
         "mkresc" => {
             if args.len() < 3 {
-                bail!("usage: iadmin mkresc <name> <kind> [mover_url] [vault_path]");
+                bail!(
+                    "usage: iadmin mkresc <name> <kind> [host[:port]:/vault/path | <mover_url> <vault_path>] [context]"
+                );
             }
+            let name = args[1].clone();
             let kind = args[2].clone();
-            let is_coordinating = matches!(kind.as_str(), "passthru" | "random" | "replication");
-            if !is_coordinating && args.len() < 5 {
-                bail!("usage: iadmin mkresc <name> <kind> <mover_url> <vault_path>");
-            }
+            let is_coordinating = matches!(
+                kind.to_ascii_lowercase().as_str(),
+                "passthru" | "random" | "replication"
+            );
+            let (mover_url, vault_path) = if is_coordinating {
+                (String::new(), String::new())
+            } else if args.len() == 4 {
+                // Standard iCommands 4-arg syntax: iadmin mkresc <name> <type> <host[:port]:/vault/path>
+                let (m, v) = parse_resc_location(&args[3], "");
+                if m.is_empty() || v.is_empty() {
+                    bail!(
+                        "usage: iadmin mkresc <name> <kind> <host[:port]:/vault/path> [context]\n\
+                         or:    iadmin mkresc <name> <kind> <mover_url> <vault_path>"
+                    );
+                }
+                (m, v)
+            } else if args.len() >= 5 {
+                // Disambiguate:
+                // - Stock iCommands 5-arg: mkresc <name> <type> <host:/vault> <context>
+                // - Explicit rods-cli 5-arg: mkresc <name> <type> <mover_url> <vault_path>
+                let arg3 = &args[3];
+                let arg4 = &args[4];
+                let looks_like_combined = arg3.contains(":/") && !arg4.starts_with('/');
+                if looks_like_combined {
+                    parse_resc_location(arg3, arg4)
+                } else {
+                    (normalize_mover_url(arg3), arg4.clone())
+                }
+            } else {
+                bail!(
+                    "usage: iadmin mkresc <name> <kind> <host[:port]:/vault/path> [context]\n\
+                     or:    iadmin mkresc <name> <kind> <mover_url> <vault_path>"
+                );
+            };
             let req = CreateResourceRequest {
-                name: args[1].clone(),
+                name,
                 kind,
-                mover_url: args.get(3).cloned().unwrap_or_default(),
-                vault_path: args.get(4).cloned().unwrap_or_default(),
+                mover_url,
+                vault_path,
             };
             let resp = check_resp(
                 client
@@ -171,10 +236,46 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
                 println!("Created resource '{}' ({})", created.name, created.kind);
             } else {
                 println!(
-                    "Created resource '{}' ({}) -> {}",
-                    created.name, created.kind, created.mover_url
+                    "Created resource '{}' ({}) -> {} ({})",
+                    created.name, created.kind, created.mover_url, created.vault_path
                 );
             }
+        }
+        "rmresc" => {
+            if args.len() < 2 {
+                bail!("usage: iadmin rmresc <name>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/resources/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed resource '{}'", args[1]);
+        }
+        "modresc" => {
+            if args.len() < 4 {
+                bail!("usage: iadmin modresc <name> <status|host|mover_url|path|vault_path|type|name|context> <value>");
+            }
+            let resp = check_resp(
+                client
+                    .patch(format!("{}/v1/resources/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .json(&ModifyResourceRequest {
+                        field: args[2].clone(),
+                        value: args[3].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let updated: ResourceInfo = resp.json().await?;
+            println!(
+                "Modified resource '{}' (kind={}, status={}, mover={}, path={})",
+                updated.name, updated.kind, updated.status, updated.mover_url, updated.vault_path
+            );
         }
         "addchildtoresc" => {
             if args.len() < 3 {

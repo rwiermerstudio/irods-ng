@@ -512,7 +512,7 @@ async fn handle_connection(
                 query::handle_mod_acl(&mut stream, &state, &conn, &req.main_msg).await?;
             }
             GENERAL_ADMIN_AN => {
-                query::handle_general_admin(&mut stream, &state, &conn, &req.main_msg).await?;
+                query::handle_general_admin(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             other => {
                 warn!(api_num = other, native = conn.native_prot, "unsupported iRODS API number");

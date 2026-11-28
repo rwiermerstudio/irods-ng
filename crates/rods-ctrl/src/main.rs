@@ -18,7 +18,7 @@ use argon2::{Argon2, PasswordHasher};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
 use clap::{Parser, Subcommand};
@@ -386,37 +386,15 @@ async fn create_resource(
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let kind = req.kind.trim().to_ascii_lowercase();
-    if !resc::is_leaf_kind(&kind) && !resc::is_coordinating_kind(&kind) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            format!("unsupported resource kind '{kind}'"),
-        ));
-    }
-    let id = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO resources (resource_id, name, kind, mover_url, vault_path, status) \
-         VALUES ($1, $2, $3, $4, $5, 'up')",
+    let created = resc::create_resource_inner(
+        &state,
+        &req.name,
+        &req.kind,
+        &req.mover_url,
+        &req.vault_path,
     )
-    .bind(id)
-    .bind(&req.name)
-    .bind(&kind)
-    .bind(&req.mover_url)
-    .bind(&req.vault_path)
-    .execute(&state.pool)
     .await?;
-    state.resc_cache.invalidate().await;
-
-    Ok(Json(ResourceInfo {
-        resource_id: id,
-        name: req.name,
-        kind: req.kind,
-        mover_url: req.mover_url,
-        vault_path: req.vault_path,
-        status: "up".into(),
-        parent_id: None,
-        parent_name: None,
-    }))
+    Ok(Json(created))
 }
 
 async fn list_resources(
@@ -1697,6 +1675,10 @@ async fn main() -> Result<()> {
                 .route(
                     "/v1/resources/children",
                     post(resc::add_child_to_resource).delete(resc::remove_child_from_resource),
+                )
+                .route(
+                    "/v1/resources/{name}",
+                    patch(resc::modify_resource).delete(resc::delete_resource),
                 )
                 .route("/v1/collections", post(create_collection))
                 .route("/v1/collections/list", get(list_collection))

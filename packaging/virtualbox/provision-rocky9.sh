@@ -68,7 +68,7 @@ fi
 
 # Install iCommands-compatible symlinks into /usr/local/bin
 ln -sf /opt/irods-ng/bin/rods-cli /usr/local/bin/rods-cli
-for cmd in iinit ils imkdir iput iget irm imeta ichmod iquest ipwd icd irepl itrim irestore; do
+for cmd in iinit ienv iadmin ils imkdir iput iget irm imeta ichmod iquest ipwd icd irepl itrim irestore; do
   ln -sf /opt/irods-ng/bin/rods-cli "/usr/local/bin/$cmd"
 done
 

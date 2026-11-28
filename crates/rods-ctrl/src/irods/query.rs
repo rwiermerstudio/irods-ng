@@ -563,29 +563,57 @@ pub(super) async fn handle_mod_acl(
     Ok(())
 }
 
+fn map_resc_api_err(err: &crate::ApiError) -> i32 {
+    use axum::http::StatusCode;
+    match err.0 {
+        StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+        StatusCode::NOT_FOUND => -78000,    // SYS_RESC_DOES_NOT_EXIST
+        StatusCode::CONFLICT => -809000,    // CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
+        StatusCode::FORBIDDEN => CAT_NO_ACCESS_PERMISSION,
+        _ => SYS_INTERNAL_ERR,
+    }
+}
+
+/// Decode `generalAdminInp_PI` (`arg0..arg9`) from either binary NATIVE_PROT
+/// (10 null-terminated C strings) or XML_PROT (`<arg0>...</arg0>`).
+fn decode_general_admin_args(native_prot: bool, xml: &str, raw: &[u8]) -> [String; 6] {
+    if native_prot {
+        let mut out: [String; 6] = Default::default();
+        for (idx, chunk) in raw.split(|&b| b == 0).take(6).enumerate() {
+            out[idx] = String::from_utf8_lossy(chunk).into_owned();
+        }
+        out
+    } else {
+        [
+            xml_tag(xml, "arg0").unwrap_or_default(),
+            xml_tag(xml, "arg1").unwrap_or_default(),
+            xml_tag(xml, "arg2").unwrap_or_default(),
+            xml_tag(xml, "arg3").unwrap_or_default(),
+            xml_tag(xml, "arg4").unwrap_or_default(),
+            xml_tag(xml, "arg5").unwrap_or_default(),
+        ]
+    }
+}
+
 pub(super) async fn handle_general_admin(
     stream: &mut IrodsStream,
     state: &AppState,
     conn: &ConnState,
     xml: &str,
+    raw: &[u8],
 ) -> Result<()> {
     let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
-            let err = build_rerror_xml(code, msg);
-            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            write_api_err(stream, conn, code, msg).await?;
             return Ok(());
         }
     };
     if !claims.is_admin {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
+        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "admin required").await?;
         return Ok(());
     }
-    let action = xml_tag(xml, "arg0").unwrap_or_default();
-    let target = xml_tag(xml, "arg1").unwrap_or_default();
-    let a2 = xml_tag(xml, "arg2").unwrap_or_default();
-    let a3 = xml_tag(xml, "arg3").unwrap_or_default();
-    let a4 = xml_tag(xml, "arg4").unwrap_or_default();
+    let [action, target, a2, a3, a4, a5] = decode_general_admin_args(conn.native_prot, xml, raw);
 
     let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1 LIMIT 1")
         .bind(&state.zone_name)
@@ -593,6 +621,39 @@ pub(super) async fn handle_general_admin(
         .await?;
 
     match (action.as_str(), target.as_str()) {
+        ("add", "resource") => {
+            let (mover_url, vault_path) = rods_core::parse_resc_location(&a4, &a5);
+            if let Err(e) =
+                crate::resc::create_resource_inner(state, &a2, &a3, &mover_url, &vault_path).await
+            {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
+        }
+        ("rm", "resource") => {
+            if let Err(e) = crate::resc::delete_resource_inner(state, &a2).await {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
+        }
+        ("modify", "resource") => {
+            if let Err(e) = crate::resc::modify_resource_inner(state, &a2, &a3, &a4).await {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
+        }
+        ("add", "childtoresc") => {
+            if let Err(e) = crate::resc::add_child_inner(state, &a2, &a3).await {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
+        }
+        ("rm", "childfromresc") => {
+            if let Err(e) = crate::resc::remove_child_inner(state, &a2, &a3).await {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
+        }
         ("add", "user") => {
             let kind = match a3.as_str() {
                 "rodsadmin" => "admin",
@@ -611,37 +672,47 @@ pub(super) async fn handle_general_admin(
             .await?;
         }
         ("modify", "group") if a3 == "add" => {
-            let g: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
-                .bind(&a2)
-                .fetch_optional(&state.pool)
-                .await?;
-            let u: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
-                .bind(a4.split('#').next().unwrap_or(&a4))
-                .fetch_optional(&state.pool)
-                .await?;
-            if let (Some(gid), Some(uid)) = (g, u) {
-                sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(gid)
-                    .bind(uid)
-                    .execute(&state.pool)
+            let g: Option<Uuid> = sqlx::query_scalar(
+                "SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'",
+            )
+            .bind(&a2)
+            .fetch_optional(&state.pool)
+            .await?;
+            let u: Option<Uuid> =
+                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
+                    .bind(a4.split('#').next().unwrap_or(&a4))
+                    .fetch_optional(&state.pool)
                     .await?;
+            if let (Some(gid), Some(uid)) = (g, u) {
+                sqlx::query(
+                    "INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+                )
+                .bind(gid)
+                .bind(uid)
+                .execute(&state.pool)
+                .await?;
             }
         }
         ("modify", "group") if a3 == "remove" => {
-            let g: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
-                .bind(&a2)
-                .fetch_optional(&state.pool)
-                .await?;
-            let u: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
-                .bind(a4.split('#').next().unwrap_or(&a4))
-                .fetch_optional(&state.pool)
-                .await?;
-            if let (Some(gid), Some(uid)) = (g, u) {
-                sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
-                    .bind(gid)
-                    .bind(uid)
-                    .execute(&state.pool)
+            let g: Option<Uuid> = sqlx::query_scalar(
+                "SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'",
+            )
+            .bind(&a2)
+            .fetch_optional(&state.pool)
+            .await?;
+            let u: Option<Uuid> =
+                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
+                    .bind(a4.split('#').next().unwrap_or(&a4))
+                    .fetch_optional(&state.pool)
                     .await?;
+            if let (Some(gid), Some(uid)) = (g, u) {
+                sqlx::query(
+                    "DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2",
+                )
+                .bind(gid)
+                .bind(uid)
+                .execute(&state.pool)
+                .await?;
             }
         }
         ("rm", "user") => {
@@ -653,7 +724,34 @@ pub(super) async fn handle_general_admin(
         _ => {}
     }
 
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    if conn.native_prot {
+        write_msg_bytes(stream, "RODS_API_REPLY", 0, &[], &[], &[]).await?;
+    } else {
+        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_native_and_xml_general_admin_mkresc() {
+        let native = b"add\0resource\0node2Resc\0unixfilesystem\0node2.cluster:/var/lib/irods-ng/vault\0\0\0\0\0\0";
+        let args = decode_general_admin_args(true, "", native);
+        assert_eq!(args[0], "add");
+        assert_eq!(args[1], "resource");
+        assert_eq!(args[2], "node2Resc");
+        assert_eq!(args[3], "unixfilesystem");
+        assert_eq!(args[4], "node2.cluster:/var/lib/irods-ng/vault");
+
+        let xml = "<generalAdminInp_PI><arg0>add</arg0><arg1>resource</arg1><arg2>replResc</arg2><arg3>replication</arg3><arg4></arg4><arg5></arg5></generalAdminInp_PI>";
+        let xml_args = decode_general_admin_args(false, xml, &[]);
+        assert_eq!(xml_args[0], "add");
+        assert_eq!(xml_args[1], "resource");
+        assert_eq!(xml_args[2], "replResc");
+        assert_eq!(xml_args[3], "replication");
+    }
 }
 

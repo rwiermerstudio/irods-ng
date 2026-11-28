@@ -1,10 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rand::seq::SliceRandom;
-use rods_core::ResourceChildRequest;
+use rods_core::{
+    normalize_mover_url, ModifyResourceRequest, ResourceChildRequest, ResourceInfo,
+};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
@@ -394,34 +396,316 @@ pub(crate) async fn find_replication_targets(
     Ok(find_replication_siblings(&nodes, committed_resource_id))
 }
 
-/// `POST /v1/resources/children` (admin-only) — attach a child resource to a coordinating parent.
-pub(crate) async fn add_child_to_resource(
+/// Shared resource creation logic used by both HTTP `POST /v1/resources` and iRODS `GENERAL_ADMIN_AN`.
+pub(crate) async fn create_resource_inner(
+    state: &AppState,
+    name: &str,
+    kind: &str,
+    mover_url: &str,
+    vault_path: &str,
+) -> Result<ResourceInfo, ApiError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "resource name must not be empty".into(),
+        ));
+    }
+    let kind = kind.trim().to_ascii_lowercase();
+    if !is_leaf_kind(&kind) && !is_coordinating_kind(&kind) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported resource kind '{kind}'"),
+        ));
+    }
+    let mover_url = if is_coordinating_kind(&kind) {
+        String::new()
+    } else {
+        normalize_mover_url(mover_url)
+    };
+    let vault_path = if is_coordinating_kind(&kind) {
+        String::new()
+    } else {
+        vault_path.trim().to_string()
+    };
+
+    let existing: Option<Uuid> =
+        sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+            .bind(name)
+            .fetch_optional(&state.pool)
+            .await?;
+    if existing.is_some() {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("resource '{name}' already exists"),
+        ));
+    }
+
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO resources (resource_id, name, kind, mover_url, vault_path, status) \
+         VALUES ($1, $2, $3, $4, $5, 'up')",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(&kind)
+    .bind(&mover_url)
+    .bind(&vault_path)
+    .execute(&state.pool)
+    .await?;
+    state.resc_cache.invalidate().await;
+
+    Ok(ResourceInfo {
+        resource_id: id,
+        name: name.to_string(),
+        kind,
+        mover_url,
+        vault_path,
+        status: "up".into(),
+        parent_id: None,
+        parent_name: None,
+    })
+}
+
+/// Shared resource modification logic (`iadmin modresc` / `PATCH /v1/resources/{name}`).
+pub(crate) async fn modify_resource_inner(
+    state: &AppState,
+    name: &str,
+    field: &str,
+    value: &str,
+) -> Result<ResourceInfo, ApiError> {
+    let name = name.trim();
+    let row = sqlx::query(
+        "SELECT r.resource_id, r.name, r.kind, r.mover_url, r.vault_path, r.status, \
+                r.parent_id, p.name AS parent_name \
+         FROM resources r \
+         LEFT JOIN resources p ON r.parent_id = p.resource_id \
+         WHERE r.name = $1",
+    )
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("resource not found: {name}")))?;
+
+    let resource_id: Uuid = row.get("resource_id");
+    let mut new_name: String = row.get("name");
+    let mut new_kind: String = row.get("kind");
+    let mut new_mover_url: String = row.get("mover_url");
+    let mut new_vault_path: String = row.get("vault_path");
+    let mut new_status: String = row.get("status");
+    let parent_id: Option<Uuid> = row.get("parent_id");
+    let parent_name: Option<String> = row.get("parent_name");
+
+    match field.trim().to_ascii_lowercase().as_str() {
+        "status" => {
+            let st = value.trim().to_ascii_lowercase();
+            if st != "up" && st != "down" {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid resource status '{st}' (expected 'up' or 'down')"),
+                ));
+            }
+            sqlx::query("UPDATE resources SET status = $1 WHERE resource_id = $2")
+                .bind(&st)
+                .bind(resource_id)
+                .execute(&state.pool)
+                .await?;
+            new_status = st;
+        }
+        "host" | "mover_url" => {
+            let normalized = normalize_mover_url(value);
+            sqlx::query("UPDATE resources SET mover_url = $1 WHERE resource_id = $2")
+                .bind(&normalized)
+                .bind(resource_id)
+                .execute(&state.pool)
+                .await?;
+            new_mover_url = normalized;
+        }
+        "path" | "vault_path" => {
+            let vp = value.trim().to_string();
+            sqlx::query("UPDATE resources SET vault_path = $1 WHERE resource_id = $2")
+                .bind(&vp)
+                .bind(resource_id)
+                .execute(&state.pool)
+                .await?;
+            new_vault_path = vp;
+        }
+        "type" | "kind" => {
+            let k = value.trim().to_ascii_lowercase();
+            if !is_leaf_kind(&k) && !is_coordinating_kind(&k) {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    format!("unsupported resource kind '{k}'"),
+                ));
+            }
+            sqlx::query("UPDATE resources SET kind = $1 WHERE resource_id = $2")
+                .bind(&k)
+                .bind(resource_id)
+                .execute(&state.pool)
+                .await?;
+            new_kind = k;
+        }
+        "name" => {
+            let candidate = value.trim();
+            if candidate.is_empty() {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "new resource name must not be empty".into(),
+                ));
+            }
+            let dup: Option<Uuid> = sqlx::query_scalar(
+                "SELECT resource_id FROM resources WHERE name = $1 AND resource_id <> $2",
+            )
+            .bind(candidate)
+            .bind(resource_id)
+            .fetch_optional(&state.pool)
+            .await?;
+            if dup.is_some() {
+                return Err(ApiError(
+                    StatusCode::CONFLICT,
+                    format!("resource '{candidate}' already exists"),
+                ));
+            }
+            sqlx::query("UPDATE resources SET name = $1 WHERE resource_id = $2")
+                .bind(candidate)
+                .bind(resource_id)
+                .execute(&state.pool)
+                .await?;
+            new_name = candidate.to_string();
+        }
+        "context" => {
+            // Support updating mover_url via iRODS context string (e.g. "mover_url=http://...")
+            for pair in value.split(';') {
+                if let Some((k, v)) = pair.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("mover_url") {
+                        let normalized = normalize_mover_url(v);
+                        sqlx::query("UPDATE resources SET mover_url = $1 WHERE resource_id = $2")
+                            .bind(&normalized)
+                            .bind(resource_id)
+                            .execute(&state.pool)
+                            .await?;
+                        new_mover_url = normalized;
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "unsupported resource field '{other}' (expected status|host|mover_url|path|vault_path|type|kind|name|context)"
+                ),
+            ));
+        }
+    }
+
+    state.resc_cache.invalidate().await;
+
+    Ok(ResourceInfo {
+        resource_id,
+        name: new_name,
+        kind: new_kind,
+        mover_url: new_mover_url,
+        vault_path: new_vault_path,
+        status: new_status,
+        parent_id,
+        parent_name,
+    })
+}
+
+/// Shared resource deletion logic (`iadmin rmresc` / `DELETE /v1/resources/{name}`).
+pub(crate) async fn delete_resource_inner(state: &AppState, name: &str) -> Result<(), ApiError> {
+    let name = name.trim();
+    let resource_id: Uuid = sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+        .bind(name)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("resource not found: {name}")))?;
+
+    let child_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE parent_id = $1")
+            .bind(resource_id)
+            .fetch_one(&state.pool)
+            .await?;
+    if child_count > 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("resource '{name}' still has {child_count} child resource(s)"),
+        ));
+    }
+
+    let replica_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM replicas WHERE resource_id = $1")
+            .bind(resource_id)
+            .fetch_one(&state.pool)
+            .await?;
+    if replica_count > 0 {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("resource '{name}' is not empty ({replica_count} replica(s) remain)"),
+        ));
+    }
+
+    sqlx::query("DELETE FROM resources WHERE resource_id = $1")
+        .bind(resource_id)
+        .execute(&state.pool)
+        .await?;
+    state.resc_cache.invalidate().await;
+    Ok(())
+}
+
+/// `PATCH /v1/resources/{name}` (admin-only) — modify a resource property.
+pub(crate) async fn modify_resource(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<ResourceChildRequest>,
+    Path(name): Path<String>,
+    Json(req): Json<ModifyResourceRequest>,
+) -> Result<Json<ResourceInfo>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let updated = modify_resource_inner(&state, &name, &req.field, &req.value).await?;
+    Ok(Json(updated))
+}
+
+/// `DELETE /v1/resources/{name}` (admin-only) — remove an empty, childless resource.
+pub(crate) async fn delete_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
+    delete_resource_inner(&state, &name).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
 
+/// Shared child-attachment logic used by HTTP `POST /v1/resources/children` and iRODS `GENERAL_ADMIN_AN`.
+pub(crate) async fn add_child_inner(
+    state: &AppState,
+    parent_name: &str,
+    child_name: &str,
+) -> Result<(), ApiError> {
     let nodes = load_all_resources(&state.pool).await?;
     let parent = nodes
         .values()
-        .find(|n| n.name == req.parent_name)
+        .find(|n| n.name == parent_name)
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
-                format!("parent resource not found: {}", req.parent_name),
+                format!("parent resource not found: {parent_name}"),
             )
         })?;
     let child = nodes
         .values()
-        .find(|n| n.name == req.child_name)
+        .find(|n| n.name == child_name)
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
-                format!("child resource not found: {}", req.child_name),
+                format!("child resource not found: {child_name}"),
             )
         })?;
 
@@ -474,38 +758,32 @@ pub(crate) async fn add_child_to_resource(
         .execute(&state.pool)
         .await?;
     state.resc_cache.invalidate().await;
-
-    Ok(StatusCode::OK)
+    Ok(())
 }
 
-/// `DELETE /v1/resources/children` (admin-only) — detach a child resource from its parent.
-pub(crate) async fn remove_child_from_resource(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<ResourceChildRequest>,
-) -> Result<StatusCode, ApiError> {
-    let claims = authenticate(&headers, &state)?;
-    if !claims.is_admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
-    }
-
+/// Shared child-detachment logic used by HTTP `DELETE /v1/resources/children` and iRODS `GENERAL_ADMIN_AN`.
+pub(crate) async fn remove_child_inner(
+    state: &AppState,
+    parent_name: &str,
+    child_name: &str,
+) -> Result<(), ApiError> {
     let nodes = load_all_resources(&state.pool).await?;
     let parent = nodes
         .values()
-        .find(|n| n.name == req.parent_name)
+        .find(|n| n.name == parent_name)
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
-                format!("parent resource not found: {}", req.parent_name),
+                format!("parent resource not found: {parent_name}"),
             )
         })?;
     let child = nodes
         .values()
-        .find(|n| n.name == req.child_name)
+        .find(|n| n.name == child_name)
         .ok_or_else(|| {
             ApiError(
                 StatusCode::NOT_FOUND,
-                format!("child resource not found: {}", req.child_name),
+                format!("child resource not found: {child_name}"),
             )
         })?;
 
@@ -524,7 +802,34 @@ pub(crate) async fn remove_child_from_resource(
         .execute(&state.pool)
         .await?;
     state.resc_cache.invalidate().await;
+    Ok(())
+}
 
+/// `POST /v1/resources/children` (admin-only) — attach a child resource to a coordinating parent.
+pub(crate) async fn add_child_to_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ResourceChildRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    add_child_inner(&state, &req.parent_name, &req.child_name).await?;
+    Ok(StatusCode::OK)
+}
+
+/// `DELETE /v1/resources/children` (admin-only) — detach a child resource from its parent.
+pub(crate) async fn remove_child_from_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ResourceChildRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    remove_child_inner(&state, &req.parent_name, &req.child_name).await?;
     Ok(StatusCode::OK)
 }
 

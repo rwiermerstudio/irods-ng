@@ -32,11 +32,17 @@ pub struct CreateUserRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateResourceRequest {
     pub name: String,
-    pub kind: String, // posix | s3 | replication | random | passthru
+    pub kind: String, // posix | unixfilesystem | s3 | replication | random | passthru | ...
     #[serde(default)]
     pub mover_url: String,
     #[serde(default)]
     pub vault_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifyResourceRequest {
+    pub field: String, // status | host | mover_url | path | vault_path | type | kind | name
+    pub value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,3 +265,135 @@ pub struct TrimResponse {
     pub trimmed_replicas: Vec<i32>,
     pub remaining_good_replicas: usize,
 }
+
+/// Default `rods-mover` HTTP port used when an iCommands `host:/vault/path`
+/// location omits an explicit port.
+pub const DEFAULT_MOVER_PORT: u16 = 8450;
+
+/// Normalize a mover endpoint or bare hostname into a full `http(s)://host:port` URL.
+/// Returns an empty string if `raw` is blank (e.g. for coordinating resources).
+pub fn normalize_mover_url(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return String::new();
+    }
+    if s.starts_with("http://") || s.starts_with("https://") {
+        return s.to_string();
+    }
+    // IPv6 literal: "[::1]" vs "[::1]:9000"
+    if let Some(after_bracket) = s.strip_prefix('[') {
+        if let Some(close) = after_bracket.find(']') {
+            let tail = &after_bracket[close + 1..];
+            if tail.starts_with(':') && tail.len() > 1 {
+                return format!("http://{s}");
+            }
+            return format!("http://{s}:{DEFAULT_MOVER_PORT}");
+        }
+    }
+    if s.contains(':') {
+        format!("http://{s}")
+    } else {
+        format!("http://{s}:{DEFAULT_MOVER_PORT}")
+    }
+}
+
+/// Parse an iRODS `iadmin mkresc` location (`host[:port]:/vault/path` or
+/// `http(s)://host:port:/vault/path`) and optional semicolon-delimited context
+/// string (supporting `mover_url=...`) into `(mover_url, vault_path)`.
+pub fn parse_resc_location(location: &str, context: &str) -> (String, String) {
+    let loc = location.trim();
+    let (mut mover_url, vault_path) = if loc.is_empty() {
+        (String::new(), String::new())
+    } else if let Some(scheme_idx) = loc.find("://") {
+        let after_scheme = &loc[scheme_idx + 3..];
+        if let Some(split) = after_scheme.find(":/") {
+            let host_end = scheme_idx + 3 + split;
+            (loc[..host_end].to_string(), loc[host_end + 1..].to_string())
+        } else {
+            (loc.to_string(), String::new())
+        }
+    } else if let Some(split) = loc.find(":/") {
+        (
+            normalize_mover_url(&loc[..split]),
+            loc[split + 1..].to_string(),
+        )
+    } else if let Some((host, path)) = loc.rsplit_once(':') {
+        // Distinguish "host:8450" (port, no vault path) from "host:relative/vault"
+        if !path.is_empty() && path.chars().all(|c| c.is_ascii_digit()) {
+            (normalize_mover_url(loc), String::new())
+        } else {
+            (normalize_mover_url(host), path.to_string())
+        }
+    } else {
+        (normalize_mover_url(loc), String::new())
+    };
+
+    for pair in context.split(';') {
+        let pair = pair.trim();
+        if let Some((k, v)) = pair.split_once('=') {
+            if k.trim().eq_ignore_ascii_case("mover_url") && !v.trim().is_empty() {
+                mover_url = normalize_mover_url(v);
+            }
+        }
+    }
+
+    (mover_url, vault_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standard_icommand_host_vault() {
+        assert_eq!(
+            parse_resc_location("node2.cluster:/var/lib/irods-ng/vault", ""),
+            (
+                "http://node2.cluster:8450".to_string(),
+                "/var/lib/irods-ng/vault".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn parses_host_port_vault_and_scheme() {
+        assert_eq!(
+            parse_resc_location("node2.cluster:9001:/data/vault", ""),
+            (
+                "http://node2.cluster:9001".to_string(),
+                "/data/vault".to_string()
+            )
+        );
+        assert_eq!(
+            parse_resc_location("https://node2.cluster:9443:/data/vault", ""),
+            (
+                "https://node2.cluster:9443".to_string(),
+                "/data/vault".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn parses_ipv6_and_context_override() {
+        assert_eq!(
+            parse_resc_location("[::1]:/vault", ""),
+            ("http://[::1]:8450".to_string(), "/vault".to_string())
+        );
+        assert_eq!(
+            parse_resc_location(
+                "node2.cluster:/vault",
+                "foo=bar;mover_url=https://mover2.internal:8451"
+            ),
+            (
+                "https://mover2.internal:8451".to_string(),
+                "/vault".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn empty_location_for_coordinating_resc() {
+        assert_eq!(parse_resc_location("", ""), (String::new(), String::new()));
+    }
+}
+

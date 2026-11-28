@@ -262,11 +262,13 @@ class Callback:
         elif target == "serverLog":
             self._last_log = str(text)
             sys.stderr.write(f"[yoda-rule] {text}\n")
+            sys.stderr.flush()
         return self._ok(target, text)
 
     def msiWriteRodsLog(self, msg: str, status: int = 0) -> Dict[str, Any]:
         self._last_log = str(msg)
         sys.stderr.write(f"[rodsLog] {msg}\n")
+        sys.stderr.flush()
         return self._ok(msg, status)
 
     def msiOprDisallowed(self) -> Dict[str, Any]:
@@ -732,12 +734,11 @@ class Callback:
             suffix = gname.split("-", 1)[1]
             home_coll = f"/{zone}/home/{gname}"
             self._msi_rpc("coll_create", {"path": home_coll, "recurse": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": home_coll, "access": "inherit", "principal": "", "recursive": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": home_coll, "access": "own", "principal": gname, "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": home_coll, "permission": "own", "principal": gname, "recursive": True}, as_admin=True)
 
             ro_group = f"read-{suffix}"
             self._msi_rpc("sudo_group_add", {"group_name": ro_group}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": home_coll, "access": "read", "principal": ro_group, "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": home_coll, "permission": "read", "principal": ro_group, "recursive": True}, as_admin=True)
 
             vault_group = f"vault-{suffix}"
             vault_coll = f"/{zone}/home/{vault_group}"
@@ -749,8 +750,8 @@ class Callback:
                     as_admin=True,
                 )
             self._msi_rpc("coll_create", {"path": vault_coll, "recurse": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": vault_coll, "access": "read", "principal": gname, "recursive": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": vault_coll, "access": "read", "principal": ro_group, "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": vault_coll, "permission": "read", "principal": gname, "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": vault_coll, "permission": "read", "principal": ro_group, "recursive": True}, as_admin=True)
 
         return self._ok(group_name, initial_attr, initial_val, initial_unit, policy_kvp)
 

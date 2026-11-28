@@ -290,7 +290,8 @@ class Parser:
             if self.peek(1).kind == "OP" and self.peek(1).val == "." and self.peek(3).val == "=":
                 var = self.next().val
                 self.next()  # .
-                key = self.next().val
+                key_tok = self.next()
+                key = _unescape_str(key_tok.val) if key_tok.kind in ("DSTR", "SSTR") else key_tok.val
                 self.next()  # =
                 val = self.parse_expr()
                 return ("assign_field", var, key, val)

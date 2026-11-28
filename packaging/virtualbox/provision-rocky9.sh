@@ -340,7 +340,7 @@ After=rods-ctrl.service
 User=rods
 Group=rods
 WorkingDirectory=/opt/irods-ng/yoda-portal
-ExecStart=/opt/irods-ng/venv/bin/gunicorn -w 2 -b 127.0.0.1:5000 app:app
+ExecStart=/opt/irods-ng/venv/bin/gunicorn -w 1 --threads 8 -b 127.0.0.1:5000 app:app
 Restart=always
 RestartSec=3
 

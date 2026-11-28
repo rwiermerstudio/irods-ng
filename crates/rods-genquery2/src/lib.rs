@@ -538,11 +538,11 @@ mod tests {
 
         // Finite float strings continue to work
         let q_ok = compile(
-            "SELECT DATA_NAME WHERE CAST(META_DATA_ATTR_VALUE AS DOUBLE PRECISION) = '3.14'",
+            "SELECT DATA_NAME WHERE CAST(META_DATA_ATTR_VALUE AS DOUBLE PRECISION) = '12.5'",
             &admin_ctx(),
         )
         .unwrap();
-        assert_eq!(q_ok.params, vec![SqlParam::Float64(3.14)]);
+        assert_eq!(q_ok.params, vec![SqlParam::Float64(12.5)]);
     }
 
     #[test]

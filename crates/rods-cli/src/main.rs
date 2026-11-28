@@ -20,7 +20,7 @@ use rods_core::{
 use sha2::{Digest, Sha256};
 
 use crate::session::{
-    check_resp, env_file_path, home_collection, irods_dir, load_session, resolve_logical_path,
+    check_resp, env_file_path, home_collection, load_session, resolve_logical_path,
     save_session, session_file_path, RodsEnv, SessionFile,
 };
 

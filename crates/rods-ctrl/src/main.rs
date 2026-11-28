@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 
 use anyhow::{Context, Result};
 use argon2::password_hash::SaltString;
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use argon2::{Argon2, PasswordHasher};
 use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -50,6 +50,7 @@ struct Cli {
 }
 
 #[derive(Subcommand, Debug)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Generate Ed25519 keypairs for rods-ctrl and rods-mover
     Keygen,
@@ -115,7 +116,6 @@ pub(crate) struct AppState {
     pub mover_vk: VerifyingKey,
     pub http: reqwest::Client,
     pub zone_name: String,
-    pub rule_engine_url: Option<String>,
     pub internal_secret: Option<std::sync::Arc<rods_core::Zeroizing<String>>>,
     pub query_timeout_ms: u64,
     pub query_default_limit: i64,
@@ -147,15 +147,6 @@ fn hash_password(password: &str) -> Result<String> {
         .map_err(|e| anyhow::anyhow!("argon2 hash failed: {e}"))?
         .to_string();
     Ok(hash)
-}
-
-fn verify_password(password: &str, hash: &str) -> bool {
-    let Ok(parsed) = PasswordHash::new(hash) else {
-        return false;
-    };
-    Argon2::default()
-        .verify_password(password.as_bytes(), &parsed)
-        .is_ok()
 }
 
 pub(crate) fn normalize_path(path: &str) -> Result<String, ApiError> {
@@ -1608,7 +1599,6 @@ async fn main() -> Result<()> {
                 mover_vk,
                 http: reqwest::Client::new(),
                 zone_name: zone_name.clone(),
-                rule_engine_url,
                 internal_secret,
                 query_timeout_ms,
                 query_default_limit,

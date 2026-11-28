@@ -119,7 +119,7 @@ pub(crate) fn would_create_cycle(
     false
 }
 
-fn children_sorted<'a>(nodes: &'a HashMap<Uuid, RescNode>, parent_id: Uuid) -> Vec<&'a RescNode> {
+fn children_sorted(nodes: &HashMap<Uuid, RescNode>, parent_id: Uuid) -> Vec<&RescNode> {
     let mut kids: Vec<&RescNode> = nodes
         .values()
         .filter(|n| n.parent_id == Some(parent_id))

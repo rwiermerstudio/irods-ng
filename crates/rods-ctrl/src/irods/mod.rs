@@ -74,7 +74,6 @@ const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
 
 pub(super) const MAX_OPEN_FILES: usize = 256;
 pub(super) const MAX_OPEN_COLLS: usize = 64;
-pub(super) const MAX_CURSORS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WireFormat {
@@ -539,8 +538,6 @@ async fn write_api_err(
         write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await
     }
 }
-
-/// Constant-time password check against Argon2 hash, optional dev password, or rods admin password.
 
 fn require_auth(conn: &ConnState) -> Result<&SessionClaims, (i32, &'static str)> {
     conn.claims

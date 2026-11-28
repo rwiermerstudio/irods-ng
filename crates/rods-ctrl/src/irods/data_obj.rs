@@ -1,5 +1,5 @@
 //! Data object stat, streaming open/read/write/lseek/close, unlink, rename, truncate, chksum, copy.
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
@@ -22,6 +22,7 @@ use crate::AppState;
 
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 async fn write_obj_stat_reply(
     stream: &mut IrodsStream,
     conn: &ConnState,

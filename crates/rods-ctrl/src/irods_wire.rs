@@ -371,7 +371,7 @@ pub fn xml_inx_ival_pair(xml: &str) -> Vec<(i32, i32)> {
         .into_iter()
         .filter_map(|s| s.trim().parse().ok())
         .collect();
-    inxs.into_iter().zip(vals.into_iter()).collect()
+    inxs.into_iter().zip(vals).collect()
 }
 
 /// Extract `<InxValPair_PI>` as `Vec<(i32, String)>`.
@@ -390,7 +390,7 @@ pub fn xml_inx_val_pair(xml: &str) -> Vec<(i32, String)> {
         .filter_map(|s| s.trim().parse().ok())
         .collect();
     let vals = xml_all_tags(slice, "svalue");
-    inxs.into_iter().zip(vals.into_iter()).collect()
+    inxs.into_iter().zip(vals).collect()
 }
 
 /// Build an iRODS `RError_PI` error payload.

@@ -742,7 +742,11 @@ class Callback:
             fn = self._py_rules[name]
 
             def _call_py(*args: Any) -> Dict[str, Any]:
-                rule_args = [str(a) if not isinstance(a, (irods_types.BytesBuf, irods_types.KeyValPair)) else a for a in args]
+                rule_args = [
+                    ("true" if a else "false") if isinstance(a, bool)
+                    else (str(a) if not isinstance(a, (irods_types.BytesBuf, irods_types.KeyValPair)) else a)
+                    for a in args
+                ]
                 fn(rule_args, self, self._rei)
                 return self._ok(*rule_args)
 

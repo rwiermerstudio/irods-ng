@@ -620,10 +620,35 @@ class IRLEngine:
             return self._eval_expr(node[1], env, callback, rei)
         return None
 
+    def _interpolate_str(self, s: str, env: Dict[str, Any], rei: Any) -> str:
+        if "*" not in s and "$" not in s:
+            return s
+
+        def _repl_var(m: re.Match[str]) -> str:
+            key = "*" + m.group(1)
+            if key in env:
+                v = env[key]
+                if isinstance(v, bool):
+                    return "true" if v else "false"
+                return str(v)
+            return m.group(0)
+
+        def _repl_svar(m: re.Match[str]) -> str:
+            key = "$" + m.group(1)
+            val = self._get_svar(key, rei)
+            return val if val != "" else m.group(0)
+
+        out = re.sub(r"\*([A-Za-z_][A-Za-z0-9_]*)", _repl_var, s)
+        out = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", _repl_svar, out)
+        return out
+
     def _eval_expr(self, node: Any, env: Dict[str, Any], callback: Any, rei: Any) -> Any:
         kind = node[0]
         if kind == "lit":
-            return node[1]
+            v = node[1]
+            if isinstance(v, str):
+                return self._interpolate_str(v, env, rei)
+            return v
         if kind == "var":
             return env.get(node[1], "")
         if kind == "svar":
@@ -732,7 +757,10 @@ class IRLEngine:
         if name == "split":
             return str(vals[0]).split(str(vals[1]))
         if name == "str":
-            return str(vals[0])
+            v = vals[0]
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            return str(v)
         if name == "int":
             return int(vals[0])
         if name == "double":

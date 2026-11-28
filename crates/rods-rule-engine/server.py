@@ -43,6 +43,22 @@ ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
+# Yoda ruleset imports sqlcipher3 at module load time (for token DB).
+# On architectures without sqlcipher3-binary wheels (e.g. aarch64), fall back to stdlib sqlite3.
+try:
+    import sqlcipher3  # type: ignore  # noqa: F401
+except ImportError:
+    import sqlite3 as _sqlite3
+    import types as _types
+
+    _shim = _types.ModuleType("sqlcipher3")
+    _shim.dbapi2 = _sqlite3  # type: ignore[attr-defined]
+    for _attr in dir(_sqlite3):
+        if not _attr.startswith("__"):
+            setattr(_shim, _attr, getattr(_sqlite3, _attr))
+    sys.modules["sqlcipher3"] = _shim
+    sys.modules["sqlcipher3.dbapi2"] = _sqlite3
+
 import irods_types  # noqa: E402
 from irl import IRLEngine, IRLFail  # noqa: E402
 from pep_proxies import PepDenied, build_pep_rule_args  # noqa: E402

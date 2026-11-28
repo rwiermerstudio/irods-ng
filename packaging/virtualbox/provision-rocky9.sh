@@ -275,6 +275,12 @@ RestartSec=2
 WantedBy=multi-user.target
 UNIT
 
+# Manage /run/irods-ng via tmpfiles.d so restarting either service never wipes the other's socket
+cat >/etc/tmpfiles.d/irods-ng.conf <<'TMPFILES'
+d /run/irods-ng 0750 rods rods -
+TMPFILES
+systemd-tmpfiles --create /etc/tmpfiles.d/irods-ng.conf
+
 cat >/etc/systemd/system/rods-rule-engine.service <<'UNIT'
 [Unit]
 Description=irods-ng Stock Yoda Rule Engine (4-worker UDS pool)
@@ -283,9 +289,6 @@ After=network.target
 [Service]
 User=rods
 Group=rods
-RuntimeDirectory=irods-ng
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 ExecStart=/opt/irods-ng/venv/bin/python /opt/irods-ng/rule-engine/server.py \
   --bind unix:///run/irods-ng/rule-engine.sock \
   --ctrl-url unix:///run/irods-ng/ctrl-internal.sock \
@@ -307,9 +310,6 @@ Requires=postgresql.service
 [Service]
 User=rods
 Group=rods
-RuntimeDirectory=irods-ng
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
 LoadCredential=ctrl_private_key:/etc/irods-ng/secrets/ctrl_private_key
 LoadCredential=database_url:/etc/irods-ng/secrets/database_url
 Environment=RODS_CTRL_BIND=0.0.0.0:8080

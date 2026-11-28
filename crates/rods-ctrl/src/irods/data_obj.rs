@@ -942,7 +942,7 @@ pub(super) async fn handle_data_obj_truncate(
             return Ok(());
         }
     }
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
     Ok(())
 }
 

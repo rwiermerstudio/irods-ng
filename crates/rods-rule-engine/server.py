@@ -557,6 +557,7 @@ class Callback:
             return -130000
         except Exception as e:
             sys.stderr.write(f"[rods-rule-engine] pre-AVU PEP error ({attr} on {target}): {e}\n")
+            traceback.print_exc()
             return -1097000
         finally:
             self._pep_depth -= 1
@@ -574,6 +575,7 @@ class Callback:
             fn([str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei)
         except Exception as e:
             sys.stderr.write(f"[rods-rule-engine] post-AVU PEP error ({attr} on {target}): {e}\n")
+            traceback.print_exc()
         finally:
             self._pep_depth -= 1
 

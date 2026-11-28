@@ -161,9 +161,8 @@ class Callback:
 
     def _headers(self) -> Dict[str, str]:
         hdrs = {"Authorization": f"Bearer {self._token}"}
-        secret = os.environ.get("RODS_INTERNAL_SECRET", "")
-        if secret:
-            hdrs["X-Rods-Internal-Secret"] = secret
+        if _INTERNAL_SECRET:
+            hdrs["X-Rods-Internal-Secret"] = _INTERNAL_SECRET
         if self._pep_depth > 0:
             hdrs["X-Rods-Pep-Depth"] = str(self._pep_depth)
         return hdrs
@@ -797,11 +796,52 @@ def _discover_peps(py_rules: Dict[str, Any], irl_engine: IRLEngine) -> Tuple[Lis
     return sorted_names, digest
 
 
+_INTERNAL_SECRET: str = ""
+
+
+def _load_secret_file(path: str) -> str:
+    st = os.stat(path)
+    mode = st.st_mode & 0o777
+    if (mode & 0o077) != 0:
+        raise RuntimeError(
+            f"secret file {path} has insecure permissions {mode:04o}; expected 0600 or 0400"
+        )
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read().rstrip("\r\n")
+
+
+def _resolve_internal_secret(file_arg: Optional[str]) -> str:
+    # 1. Explicit --internal-secret-file / RODS_INTERNAL_SECRET_FILE
+    if file_arg:
+        return _load_secret_file(file_arg)
+    # 2. systemd LoadCredential= ($CREDENTIALS_DIRECTORY/internal_secret)
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY", "")
+    if cred_dir:
+        cand = os.path.join(cred_dir, "internal_secret")
+        if os.path.isfile(cand):
+            return _load_secret_file(cand)
+    # 3. Docker / K8s secret volume
+    if os.path.isfile("/run/secrets/internal_secret"):
+        return _load_secret_file("/run/secrets/internal_secret")
+    # 4. Strict env check (only when RODS_ALLOW_ENV_SECRETS=1); always scrub from os.environ
+    env_val = os.environ.pop("RODS_INTERNAL_SECRET", "")
+    if env_val:
+        if os.environ.get("RODS_ALLOW_ENV_SECRETS", "").lower() not in ("1", "true"):
+            raise RuntimeError(
+                "refusing to load RODS_INTERNAL_SECRET from env in strict mode; "
+                "use --internal-secret-file, UDS SO_PEERCRED, or RODS_ALLOW_ENV_SECRETS=1"
+            )
+        return env_val
+    return ""
+
+
 def main() -> int:
+    global _INTERNAL_SECRET
     ap = argparse.ArgumentParser(description="Stock Yoda Rule Engine daemon for rods-ng")
     ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
     ap.add_argument("--ctrl-url", default=os.environ.get("RODS_CTRL_URL", "http://127.0.0.1:8080"))
     ap.add_argument("--ruleset-dir", default=os.environ.get("YODA_RULESET_DIR", "/etc/irods/yoda-ruleset"))
+    ap.add_argument("--internal-secret-file", default=os.environ.get("RODS_INTERNAL_SECRET_FILE"))
     ap.add_argument(
         "--workers",
         type=int,
@@ -809,6 +849,10 @@ def main() -> int:
         help="Number of pre-forked worker processes (default: 1; >1 scales across CPU cores)",
     )
     args = ap.parse_args()
+
+    # Load and scrub internal secret BEFORE importing any ruleset modules
+    _INTERNAL_SECRET = _resolve_internal_secret(args.internal_secret_file)
+    os.environ.pop("RODS_INTERNAL_SECRET", None)
 
     ctrl_url_effective = args.ctrl_url
     if ctrl_url_effective.startswith("unix://"):

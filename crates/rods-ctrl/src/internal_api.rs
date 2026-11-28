@@ -52,11 +52,23 @@ fn resolve_col(v: &serde_json::Value) -> Result<i32, ApiError> {
     Err(ApiError(StatusCode::BAD_REQUEST, "invalid column specifier".into()))
 }
 
-fn is_internal_privileged(headers: &HeaderMap, claims: &SessionClaims) -> bool {
+/// Set exclusively by the `internal_uds` listener after verifying Linux `SO_PEERCRED` UID.
+#[derive(Debug, Clone, Copy)]
+pub struct UdsPeerTrusted(pub bool);
+
+fn is_internal_privileged(
+    state: &AppState,
+    headers: &HeaderMap,
+    claims: &SessionClaims,
+    uds_trusted: Option<axum::Extension<UdsPeerTrusted>>,
+) -> bool {
     if claims.is_admin {
         return true;
     }
-    let Ok(expected) = std::env::var("RODS_INTERNAL_SECRET") else {
+    if uds_trusted.map(|axum::Extension(t)| t.0).unwrap_or(false) {
+        return true;
+    }
+    let Some(ref expected) = state.internal_secret else {
         return false;
     };
     if expected.is_empty() {
@@ -71,6 +83,7 @@ fn is_internal_privileged(headers: &HeaderMap, claims: &SessionClaims) -> bool {
 
 pub async fn internal_genquery1(
     State(state): State<AppState>,
+    uds_trusted: Option<axum::Extension<UdsPeerTrusted>>,
     headers: HeaderMap,
     Json(req): Json<InternalGenQueryReq>,
 ) -> Result<Json<GenQuery1Resp>, ApiError> {
@@ -90,8 +103,8 @@ pub async fn internal_genquery1(
         row_offset: req.row_offset,
         options: req.options,
     };
-    let effective_admin =
-        claims.is_admin || (req.as_admin && is_internal_privileged(&headers, &claims));
+    let effective_admin = claims.is_admin
+        || (req.as_admin && is_internal_privileged(&state, &headers, &claims, uds_trusted));
     let resp = genquery1::execute_genquery1(
         &state.pool,
         claims.principal_id,
@@ -199,11 +212,12 @@ async fn resolve_target_id(
 
 pub async fn internal_msi(
     State(state): State<AppState>,
+    uds_trusted: Option<axum::Extension<UdsPeerTrusted>>,
     headers: HeaderMap,
     Json(req): Json<InternalMsiReq>,
 ) -> Result<Json<InternalMsiResp>, ApiError> {
     let mut claims = authenticate(&headers, &state)?;
-    let privileged = is_internal_privileged(&headers, &claims);
+    let privileged = is_internal_privileged(&state, &headers, &claims, uds_trusted);
     if req.op.starts_with("sudo_") && !privileged {
         return Err(ApiError(
             StatusCode::FORBIDDEN,

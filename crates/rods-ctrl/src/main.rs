@@ -55,14 +55,14 @@ enum Command {
     Keygen,
     /// Run PostgreSQL migrations and idempotently bootstrap default zone & admin user
     Migrate {
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
+        #[arg(long, env = "RODS_DATABASE_URL_FILE")]
+        database_url_file: Option<String>,
         #[arg(long, env = "RODS_ZONE_NAME", default_value = "tempZone")]
         zone_name: String,
         #[arg(long, env = "RODS_ADMIN_USER", default_value = "rods")]
         admin_user: String,
-        #[arg(long, env = "RODS_ADMIN_PASSWORD", default_value = "rods")]
-        admin_password: String,
+        #[arg(long, env = "RODS_ADMIN_PASSWORD_FILE")]
+        admin_password_file: Option<String>,
     },
     /// Run the stateless async Control Plane HTTP/2 API server (+ optional native iRODS port 1247)
     Serve {
@@ -78,20 +78,24 @@ enum Command {
         rule_engine_url: Option<String>,
         #[arg(long, env = "RODS_INTERNAL_UDS")]
         internal_uds: Option<String>,
-        #[arg(long, env = "DATABASE_URL")]
-        database_url: String,
+        #[arg(long, env = "RODS_INTERNAL_SECRET_FILE")]
+        internal_secret_file: Option<String>,
+        #[arg(long, env = "RODS_DATABASE_URL_FILE")]
+        database_url_file: Option<String>,
         #[arg(long, env = "RODS_DB_MAX_CONNS", default_value_t = 50)]
         db_max_conns: u32,
-        #[arg(long, env = "RODS_CTRL_PRIVATE_KEY")]
-        ctrl_private_key: String,
+        #[arg(long, env = "RODS_CTRL_PRIVATE_KEY_FILE")]
+        ctrl_private_key_file: Option<String>,
         #[arg(long, env = "RODS_MOVER_PUBLIC_KEY")]
-        mover_public_key: String,
+        mover_public_key: Option<String>,
+        #[arg(long, env = "RODS_MOVER_PUBLIC_KEY_FILE")]
+        mover_public_key_file: Option<String>,
         #[arg(long, env = "RODS_ZONE_NAME", default_value = "tempZone")]
         zone_name: String,
         #[arg(long, env = "RODS_ADMIN_USER", default_value = "rods")]
         admin_user: String,
-        #[arg(long, env = "RODS_ADMIN_PASSWORD", default_value = "rods")]
-        admin_password: String,
+        #[arg(long, env = "RODS_ADMIN_PASSWORD_FILE")]
+        admin_password_file: Option<String>,
         #[arg(long, env = "RODS_AUTO_MIGRATE", default_value_t = false)]
         auto_migrate: bool,
         #[arg(long, env = "RODS_QUERY_TIMEOUT_MS", default_value_t = 5000)]
@@ -112,6 +116,7 @@ pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub zone_name: String,
     pub rule_engine_url: Option<String>,
+    pub internal_secret: Option<std::sync::Arc<rods_core::Zeroizing<String>>>,
     pub query_timeout_ms: u64,
     pub query_default_limit: i64,
     pub query_max_limit: i64,
@@ -1481,11 +1486,21 @@ async fn main() -> Result<()> {
             );
         }
         Command::Migrate {
-            database_url,
+            database_url_file,
             zone_name,
             admin_user,
-            admin_password,
+            admin_password_file,
         } => {
+            let database_url = rods_core::require_secret(rods_core::SecretSpec {
+                cred_name: "database_url",
+                file_path: database_url_file.as_deref(),
+                env_name: "DATABASE_URL",
+            })?;
+            let admin_password = rods_core::require_secret(rods_core::SecretSpec {
+                cred_name: "admin_password",
+                file_path: admin_password_file.as_deref(),
+                env_name: "RODS_ADMIN_PASSWORD",
+            })?;
             let pool = PgPoolOptions::new()
                 .max_connections(5)
                 .connect(&database_url)
@@ -1500,18 +1515,47 @@ async fn main() -> Result<()> {
             irods_tls_key,
             rule_engine_url,
             internal_uds,
-            database_url,
+            internal_secret_file,
+            database_url_file,
             db_max_conns,
-            ctrl_private_key,
+            ctrl_private_key_file,
             mover_public_key,
+            mover_public_key_file,
             zone_name,
             admin_user,
-            admin_password,
+            admin_password_file,
             auto_migrate,
             query_timeout_ms,
             query_default_limit,
             query_max_limit,
         } => {
+            let database_url = rods_core::require_secret(rods_core::SecretSpec {
+                cred_name: "database_url",
+                file_path: database_url_file.as_deref(),
+                env_name: "DATABASE_URL",
+            })?;
+            let ctrl_private_key = rods_core::require_secret(rods_core::SecretSpec {
+                cred_name: "ctrl_private_key",
+                file_path: ctrl_private_key_file.as_deref(),
+                env_name: "RODS_CTRL_PRIVATE_KEY",
+            })?;
+            let mover_public_key_str = if let Some(ref p) = mover_public_key_file {
+                std::fs::read_to_string(p)
+                    .with_context(|| format!("read mover public key file {p}"))?
+                    .trim()
+                    .to_string()
+            } else if let Some(k) = mover_public_key {
+                k
+            } else {
+                anyhow::bail!("missing mover public key: pass --mover-public-key or --mover-public-key-file");
+            };
+            let internal_secret = rods_core::resolve_secret(rods_core::SecretSpec {
+                cred_name: "internal_secret",
+                file_path: internal_secret_file.as_deref(),
+                env_name: "RODS_INTERNAL_SECRET",
+            })?
+            .map(std::sync::Arc::new);
+
             let pool = PgPoolOptions::new()
                 .max_connections(db_max_conns)
                 .connect(&database_url)
@@ -1519,13 +1563,18 @@ async fn main() -> Result<()> {
                 .context("connect to PostgreSQL")?;
 
             if auto_migrate {
+                let admin_password = rods_core::require_secret(rods_core::SecretSpec {
+                    cred_name: "admin_password",
+                    file_path: admin_password_file.as_deref(),
+                    env_name: "RODS_ADMIN_PASSWORD",
+                })?;
                 run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password)
                     .await?;
             }
 
             let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
             let ctrl_vk = ctrl_sk.verifying_key();
-            let mover_vk = verifying_key_from_b64(&mover_public_key)?;
+            let mover_vk = verifying_key_from_b64(&mover_public_key_str)?;
 
             let peps_enabled = std::env::var("RODS_PEPS_ENABLED")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
@@ -1560,6 +1609,7 @@ async fn main() -> Result<()> {
                 http: reqwest::Client::new(),
                 zone_name: zone_name.clone(),
                 rule_engine_url,
+                internal_secret,
                 query_timeout_ms,
                 query_default_limit,
                 query_max_limit,
@@ -1593,22 +1643,44 @@ async fn main() -> Result<()> {
                 let uds_listener = tokio::net::UnixListener::bind(&uds_path)
                     .with_context(|| format!("bind internal UDS at {uds_path}"))?;
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
+                let allowed_uid: u32 = {
+                    use std::os::unix::fs::{MetadataExt, PermissionsExt};
                     let _ = std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600));
-                }
+                    let self_uid = std::fs::metadata(&uds_path).map(|m| m.uid()).unwrap_or(0);
+                    std::env::var("RODS_RULE_ENGINE_UID")
+                        .ok()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .unwrap_or(self_uid)
+                };
                 let uds_app = Router::new()
                     .route("/healthz", get(healthz))
                     .route("/v1/query", post(query::execute_query))
                     .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                     .route("/v1/internal/msi", post(internal_api::internal_msi))
+                    .layer(axum::Extension(internal_api::UdsPeerTrusted(true)))
                     .with_state(state.clone());
-                info!(uds = %uds_path, "starting rods-ctrl internal UDS listener");
+                info!(uds = %uds_path, allowed_uid, "starting rods-ctrl internal UDS listener (SO_PEERCRED auth)");
                 tokio::spawn(async move {
                     loop {
                         let Ok((stream, _)) = uds_listener.accept().await else {
                             continue;
                         };
+                        #[cfg(unix)]
+                        match stream.peer_cred() {
+                            Ok(cred) if cred.uid() == allowed_uid => {}
+                            Ok(cred) => {
+                                tracing::warn!(
+                                    peer_uid = cred.uid(),
+                                    allowed_uid,
+                                    "rejected internal UDS connection from unauthorized UID"
+                                );
+                                continue;
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "failed to read SO_PEERCRED on internal UDS");
+                                continue;
+                            }
+                        }
                         let svc = hyper_util::service::TowerToHyperService::new(uds_app.clone());
                         tokio::spawn(async move {
                             let io = hyper_util::rt::TokioIo::new(stream);

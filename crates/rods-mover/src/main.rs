@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
@@ -51,11 +51,15 @@ struct Args {
 
     /// Base64url-encoded Ed25519 public key of rods-ctrl (for local ticket verification)
     #[arg(long, env = "RODS_CTRL_PUBLIC_KEY")]
-    ctrl_public_key: String,
+    ctrl_public_key: Option<String>,
 
-    /// Base64url-encoded Ed25519 private key of this mover (for signing commit receipts)
-    #[arg(long, env = "RODS_MOVER_PRIVATE_KEY")]
-    mover_private_key: String,
+    /// Path to file containing rods-ctrl Ed25519 public key
+    #[arg(long, env = "RODS_CTRL_PUBLIC_KEY_FILE")]
+    ctrl_public_key_file: Option<String>,
+
+    /// Path to 0600 file containing this mover's Ed25519 private key (also checks $CREDENTIALS_DIRECTORY/mover_private_key)
+    #[arg(long, env = "RODS_MOVER_PRIVATE_KEY_FILE")]
+    mover_private_key_file: Option<String>,
 
     // --- Common cloud / remote backend convenience options ---
     /// Bucket (S3, GCS, OSS, B2) or container (Azure Blob, Swift)
@@ -74,21 +78,21 @@ struct Args {
     #[arg(long, env = "RODS_BACKEND_ROOT")]
     root: Option<String>,
 
-    /// Access key ID (S3, OSS, B2) or account name (Azure)
-    #[arg(long, env = "RODS_BACKEND_ACCESS_KEY")]
-    access_key: Option<String>,
+    /// Path to 0600 file containing backend access key ID (S3, OSS, B2) or account name (Azure)
+    #[arg(long, env = "RODS_BACKEND_ACCESS_KEY_FILE")]
+    access_key_file: Option<String>,
 
-    /// Secret access key (S3, OSS, B2) or account key (Azure)
-    #[arg(long, env = "RODS_BACKEND_SECRET_KEY")]
-    secret_key: Option<String>,
+    /// Path to 0600 file containing backend secret access key (S3, OSS, B2) or account key (Azure)
+    #[arg(long, env = "RODS_BACKEND_SECRET_KEY_FILE")]
+    secret_key_file: Option<String>,
 
     /// Username (WebDAV, SFTP, FTP, WebHDFS)
     #[arg(long, env = "RODS_BACKEND_USERNAME")]
     username: Option<String>,
 
-    /// Password or auth token (WebDAV, FTP, Swift)
-    #[arg(long, env = "RODS_BACKEND_PASSWORD")]
-    password: Option<String>,
+    /// Path to 0600 file containing backend password or auth token (WebDAV, FTP, Swift)
+    #[arg(long, env = "RODS_BACKEND_PASSWORD_FILE")]
+    password_file: Option<String>,
 
     /// Credential file path (GCS service account JSON, SFTP private key)
     #[arg(long, env = "RODS_BACKEND_CREDENTIAL_PATH")]
@@ -145,29 +149,37 @@ impl Args {
         if let Some(ref root) = self.root {
             opts.insert("root".into(), root.clone());
         }
-        if let Some(ref ak) = self.access_key {
+        if let Some(ak) = rods_core::resolve_secret(rods_core::SecretSpec {
+            cred_name: "backend_access_key",
+            file_path: self.access_key_file.as_deref(),
+            env_name: "RODS_BACKEND_ACCESS_KEY",
+        })? {
             match kind.as_str() {
                 "azblob" | "azdls" | "azfile" => {
-                    opts.insert("account_name".into(), ak.clone());
+                    opts.insert("account_name".into(), ak.to_string());
                 }
                 "b2" => {
-                    opts.insert("application_key_id".into(), ak.clone());
+                    opts.insert("application_key_id".into(), ak.to_string());
                 }
                 _ => {
-                    opts.insert("access_key_id".into(), ak.clone());
+                    opts.insert("access_key_id".into(), ak.to_string());
                 }
             }
         }
-        if let Some(ref sk) = self.secret_key {
+        if let Some(sk) = rods_core::resolve_secret(rods_core::SecretSpec {
+            cred_name: "backend_secret_key",
+            file_path: self.secret_key_file.as_deref(),
+            env_name: "RODS_BACKEND_SECRET_KEY",
+        })? {
             match kind.as_str() {
                 "azblob" | "azdls" | "azfile" => {
-                    opts.insert("account_key".into(), sk.clone());
+                    opts.insert("account_key".into(), sk.to_string());
                 }
                 "b2" => {
-                    opts.insert("application_key".into(), sk.clone());
+                    opts.insert("application_key".into(), sk.to_string());
                 }
                 _ => {
-                    opts.insert("secret_access_key".into(), sk.clone());
+                    opts.insert("secret_access_key".into(), sk.to_string());
                 }
             }
         }
@@ -181,13 +193,17 @@ impl Args {
                 }
             }
         }
-        if let Some(ref p) = self.password {
+        if let Some(p) = rods_core::resolve_secret(rods_core::SecretSpec {
+            cred_name: "backend_password",
+            file_path: self.password_file.as_deref(),
+            env_name: "RODS_BACKEND_PASSWORD",
+        })? {
             match kind.as_str() {
                 "swift" => {
-                    opts.insert("token".into(), p.clone());
+                    opts.insert("token".into(), p.to_string());
                 }
                 _ => {
-                    opts.insert("password".into(), p.clone());
+                    opts.insert("password".into(), p.to_string());
                 }
             }
         }
@@ -565,8 +581,24 @@ async fn main() -> Result<()> {
     let storage = build_storage_backend(&args.backend, &args.vault_root, &args.staging_dir, opts)?;
     let binfo = storage.info();
 
-    let ctrl_vk = verifying_key_from_b64(&args.ctrl_public_key)?;
-    let mover_sk = signing_key_from_b64(&args.mover_private_key)?;
+    let ctrl_pub_str = if let Some(ref p) = args.ctrl_public_key_file {
+        std::fs::read_to_string(p)
+            .with_context(|| format!("read ctrl public key file {p}"))?
+            .trim()
+            .to_string()
+    } else if let Some(ref k) = args.ctrl_public_key {
+        k.clone()
+    } else {
+        anyhow::bail!("missing ctrl public key: pass --ctrl-public-key or --ctrl-public-key-file");
+    };
+    let mover_priv = rods_core::require_secret(rods_core::SecretSpec {
+        cred_name: "mover_private_key",
+        file_path: args.mover_private_key_file.as_deref(),
+        env_name: "RODS_MOVER_PRIVATE_KEY",
+    })?;
+
+    let ctrl_vk = verifying_key_from_b64(&ctrl_pub_str)?;
+    let mover_sk = signing_key_from_b64(&mover_priv)?;
 
     let state = AppState {
         storage,

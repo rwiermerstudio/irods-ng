@@ -93,7 +93,40 @@ pub fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
     }
 }
 
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const IRODS_COMPAT_VERSION: &str = "5.1.0";
+
+/// Returns `true` if `client_ver` and `server_ver` share the same `major.minor` version.
+pub fn versions_compatible(client_ver: &str, server_ver: &str) -> bool {
+    let parse_mm = |v: &str| -> Option<(u32, u32)> {
+        let mut it = v.trim().trim_start_matches('v').split('.');
+        let maj = it.next()?.parse().ok()?;
+        let min = it.next()?.parse().ok()?;
+        Some((maj, min))
+    };
+    match (parse_mm(client_ver), parse_mm(server_ver)) {
+        (Some(c), Some(s)) => c == s,
+        _ => false,
+    }
+}
+
 pub async fn check_resp(resp: reqwest::Response) -> Result<reqwest::Response> {
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    if let Some(sv) = resp
+        .headers()
+        .get("x-rods-server-version")
+        .and_then(|v| v.to_str().ok())
+    {
+        if !versions_compatible(CLIENT_VERSION, sv) {
+            let sv_owned = sv.to_string();
+            WARNED.call_once(|| {
+                eprintln!(
+                    "WARNING: rods-cli client version ({CLIENT_VERSION}) may be incompatible with \
+                     rods-ctrl server version ({sv_owned}); consider upgrading to matching major.minor versions."
+                );
+            });
+        }
+    }
     if resp.status().is_success() {
         Ok(resp)
     } else {
@@ -135,5 +168,13 @@ mod tests {
             resolve_logical_path("/tempZone/home/public", &s),
             "/tempZone/home/public"
         );
+    }
+
+    #[test]
+    fn checks_major_minor_version_compatibility() {
+        assert!(versions_compatible("0.1.0", "0.1.4"));
+        assert!(versions_compatible("5.1.0", "5.1.1"));
+        assert!(!versions_compatible("0.1.0", "0.2.0"));
+        assert!(!versions_compatible("5.0.2", "5.1.0"));
     }
 }

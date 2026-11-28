@@ -19,7 +19,8 @@ use anyhow::{Context, Result};
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
 use axum::extract::{Query, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -34,7 +35,8 @@ use rods_core::{
     CompleteUploadRequest, CreateCollectionRequest, CreateResourceRequest, CreateUserRequest,
     DataObjectInfo, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
     InitiateUploadResponse, ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse,
-    MovePathRequest, PermissionLevel, ReplicaInfo, ResourceInfo, SessionClaims, TicketOp,
+    ModifySysMetaRequest, MovePathRequest, PermissionLevel, RegisterObjectRequest, ReplicaInfo,
+    ResourceInfo, ServerVersionInfo, SessionClaims, SysMetaInfo, TicketOp,
 };
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
@@ -680,6 +682,8 @@ struct DeleteObjectQuery {
     path: String,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    unregister: bool,
 }
 
 async fn require_object_unlocked(pool: &PgPool, object_id: Uuid) -> Result<(), ApiError> {
@@ -786,9 +790,12 @@ async fn delete_object(
     .fetch_one(&state.pool)
     .await?;
 
-    // Soft-delete to /<zone>/trash/home/<user> unless force=true or already in trash
+    // Soft-delete to /<zone>/trash/home/<user> unless force=true, unregister=true, or already in trash
     let trash_prefix = format!("/{}/trash", claims.zone_name);
-    if !q.force && coll_path != trash_prefix && !coll_path.starts_with(&format!("{trash_prefix}/"))
+    if !q.force
+        && !q.unregister
+        && coll_path != trash_prefix
+        && !coll_path.starts_with(&format!("{trash_prefix}/"))
     {
         let trash_coll_id = ensure_trash_collection(
             &state.pool,
@@ -848,15 +855,262 @@ async fn delete_object(
 
     quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
 
-    for r in rep_rows {
-        let replica_id: Uuid = r.get("replica_id");
-        let physical_path: String = r.get("physical_path");
-        let mover_url: String = r.get("mover_url");
-        repl::delete_mover_replica_best_effort(&state, replica_id, &physical_path, &mover_url)
-            .await;
+    if !q.unregister {
+        for r in rep_rows {
+            let replica_id: Uuid = r.get("replica_id");
+            let physical_path: String = r.get("physical_path");
+            let mover_url: String = r.get("mover_url");
+            repl::delete_mover_replica_best_effort(&state, replica_id, &physical_path, &mover_url)
+                .await;
+        }
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn version_header_middleware(req: axum::extract::Request, next: Next) -> Response {
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        HeaderName::from_static("x-rods-server-version"),
+        HeaderValue::from_static(env!("CARGO_PKG_VERSION")),
+    );
+    headers.insert(
+        HeaderName::from_static("x-rods-compat-version"),
+        HeaderValue::from_static("5.1.0"),
+    );
+    resp
+}
+
+async fn server_version(State(state): State<AppState>) -> Json<ServerVersionInfo> {
+    Json(ServerVersionInfo {
+        server_version: env!("CARGO_PKG_VERSION").to_string(),
+        irods_compat_version: "5.1.0".to_string(),
+        api_version: "1".to_string(),
+        zone_name: state.zone_name.clone(),
+    })
+}
+
+/// `POST /v1/objects/register` (admin-only, `ireg`) — register an existing physical vault file
+/// into the catalog without copying bytes (honoring logical locking and parent ACL inheritance).
+async fn register_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterObjectRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
+    let coll_id: Uuid =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(&coll_path)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("collection not found: {coll_path}"),
+                )
+            })?;
+
+    let leaf = resc::resolve_upload_leaf(&state, req.resource_name.as_deref()).await?;
+
+    let existing_obj: Option<Uuid> = sqlx::query_scalar(
+        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
+    )
+    .bind(coll_id)
+    .bind(&obj_name)
+    .fetch_optional(&state.pool)
+    .await?;
+
+    let is_new = existing_obj.is_none();
+    if let Some(oid) = existing_obj {
+        require_object_unlocked(&state.pool, oid).await?;
+    }
+
+    quota::check_logical_quota_for_write(
+        &state.pool,
+        &coll_path,
+        if is_new { 1 } else { 0 },
+        req.size_bytes.max(0),
+    )
+    .await?;
+
+    let mut tx = state.pool.begin().await?;
+    let object_id = match existing_obj {
+        Some(id) => id,
+        None => {
+            let id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO data_objects (object_id, collection_id, name, owner_id) \
+                 VALUES ($1, $2, $3, $4)",
+            )
+            .bind(id)
+            .bind(coll_id)
+            .bind(&obj_name)
+            .bind(claims.principal_id)
+            .execute(&mut *tx)
+            .await?;
+            id
+        }
+    };
+
+    let replica_num: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1",
+    )
+    .bind(object_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO replicas \
+         (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, checksum, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'good')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(object_id)
+    .bind(leaf.resource_id)
+    .bind(replica_num)
+    .bind(req.physical_path.trim())
+    .bind(req.size_bytes.max(0))
+    .bind(req.checksum.as_deref())
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    if is_new {
+        acl::inherit_parent_acls(&state.pool, coll_id, "object", object_id).await;
+    }
+    quota::record_logical_quota_delta(
+        &state.pool,
+        &coll_path,
+        if is_new { 1 } else { 0 },
+        req.size_bytes.max(0),
+    )
+    .await;
+
+    Ok(StatusCode::CREATED)
+}
+
+/// `GET /v1/objects/sysmeta?path=...` (`isysmeta ls`) — inspect system metadata for a data object.
+async fn get_sysmeta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<PathQuery>,
+) -> Result<Json<SysMetaInfo>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (coll_path, obj_name) = split_logical_path(&q.path)?;
+    let row = sqlx::query(
+        "SELECT d.object_id, d.data_type_name, d.comment, d.created_at, d.modified_at, \
+                COALESCE((SELECT r.expiry_ts FROM replicas r WHERE r.object_id = d.object_id ORDER BY r.replica_num LIMIT 1), '') AS expiry_ts \
+         FROM data_objects d \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2",
+    )
+    .bind(&coll_path)
+    .bind(&obj_name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("data object not found: {}", q.path),
+        )
+    })?;
+
+    let object_id: Uuid = row.get("object_id");
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "object",
+        object_id,
+        PermissionLevel::ReadMetadata,
+    )
+    .await?;
+
+    Ok(Json(SysMetaInfo {
+        logical_path: format!("{coll_path}/{obj_name}"),
+        object_id,
+        data_type_name: row.get("data_type_name"),
+        comment: row.get("comment"),
+        expiry_ts: row.get("expiry_ts"),
+        created_at: row.get("created_at"),
+        modified_at: row.get("modified_at"),
+    }))
+}
+
+/// `PATCH /v1/objects/sysmeta` (`isysmeta mod`) — modify data_type_name, comment, or expiry_ts.
+async fn modify_sysmeta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ModifySysMetaRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
+    let object_id: Uuid = sqlx::query_scalar(
+        "SELECT d.object_id FROM data_objects d \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2",
+    )
+    .bind(&coll_path)
+    .bind(&obj_name)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("data object not found: {}", req.logical_path),
+        )
+    })?;
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "object",
+        object_id,
+        PermissionLevel::ModifyMetadata,
+    )
+    .await?;
+
+    match req.field.trim().to_ascii_lowercase().as_str() {
+        "datatype" | "data_type_name" => {
+            sqlx::query(
+                "UPDATE data_objects SET data_type_name = $1, modified_at = NOW() WHERE object_id = $2",
+            )
+            .bind(req.value.trim())
+            .bind(object_id)
+            .execute(&state.pool)
+            .await?;
+        }
+        "comment" => {
+            sqlx::query(
+                "UPDATE data_objects SET comment = $1, modified_at = NOW() WHERE object_id = $2",
+            )
+            .bind(&req.value)
+            .bind(object_id)
+            .execute(&state.pool)
+            .await?;
+        }
+        "expiry" | "expiry_ts" => {
+            sqlx::query(
+                "UPDATE replicas SET expiry_ts = $1, modified_at = NOW() WHERE object_id = $2",
+            )
+            .bind(req.value.trim())
+            .bind(object_id)
+            .execute(&state.pool)
+            .await?;
+        }
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported sysmeta field '{other}' (expected datatype|comment|expiry)"),
+            ));
+        }
+    }
+
+    Ok(StatusCode::OK)
 }
 
 async fn move_path(
@@ -1975,6 +2229,7 @@ async fn main() -> Result<()> {
             let app = Router::new()
                 .route("/healthz", get(healthz))
                 .route("/readyz", get(readyz))
+                .route("/v1/version", get(server_version))
                 .route("/v1/auth/login", post(login))
                 .route("/v1/users", post(create_user).get(acl::list_users))
                 .route(
@@ -2004,6 +2259,11 @@ async fn main() -> Result<()> {
                 .route("/v1/collections/list", get(list_collection))
                 .route("/v1/objects", delete(delete_object))
                 .route("/v1/objects/move", post(move_path))
+                .route("/v1/objects/register", post(register_object))
+                .route(
+                    "/v1/objects/sysmeta",
+                    get(get_sysmeta).patch(modify_sysmeta),
+                )
                 .route("/v1/objects/replicate", post(repl::replicate_object))
                 .route("/v1/objects/trim", post(repl::trim_object))
                 .route(
@@ -2042,6 +2302,7 @@ async fn main() -> Result<()> {
                 .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
                 .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                 .route("/v1/internal/msi", post(internal_api::internal_msi))
+                .layer(middleware::from_fn(version_header_middleware))
                 .layer(TraceLayer::new_for_http())
                 .with_state(state);
 

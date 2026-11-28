@@ -411,6 +411,48 @@ pub struct RebalanceResponse {
     pub errors: Vec<String>,
 }
 
+// --- Server Version & Compatibility ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerVersionInfo {
+    pub server_version: String,
+    pub irods_compat_version: String,
+    pub api_version: String,
+    pub zone_name: String,
+}
+
+// --- Registration (ireg) & System Metadata (isysmeta) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegisterObjectRequest {
+    pub physical_path: String,
+    pub logical_path: String,
+    #[serde(default)]
+    pub resource_name: Option<String>,
+    #[serde(default)]
+    pub size_bytes: i64,
+    #[serde(default)]
+    pub checksum: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SysMetaInfo {
+    pub logical_path: String,
+    pub object_id: Uuid,
+    pub data_type_name: String,
+    pub comment: String,
+    pub expiry_ts: String,
+    pub created_at: DateTime<Utc>,
+    pub modified_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifySysMetaRequest {
+    pub logical_path: String,
+    pub field: String, // datatype | comment | expiry
+    pub value: String,
+}
+
 /// Default `rods-mover` HTTP port used when an iCommands `host:/vault/path`
 /// location omits an explicit port.
 pub const DEFAULT_MOVER_PORT: u16 = 8450;

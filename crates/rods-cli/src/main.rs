@@ -16,16 +16,18 @@ use rods_core::{
     GroupInfo, GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse,
     InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse, ListAvusResponse,
     ListCollectionResponse, LogicalQuotaInfo, LoginRequest, LoginResponse, ModifyDelayRuleRequest,
-    ModifyResourceRequest, ModifyTicketRequest, ModifyUserRequest, MovePathRequest, QueryRequest,
-    QueryResponse, RebalanceResponse, ReplicateRequest, ReplicateResponse, ResourceChildRequest,
-    ResourceInfo, ScheduleDelayRuleRequest, SetAclRequest, SetLogicalQuotaRequest, TicketInfo,
-    TrimRequest, TrimResponse, UserInfo,
+    ModifyResourceRequest, ModifySysMetaRequest, ModifyTicketRequest, ModifyUserRequest,
+    MovePathRequest, QueryRequest, QueryResponse, RebalanceResponse, RegisterObjectRequest,
+    ReplicateRequest, ReplicateResponse, ResourceChildRequest, ResourceInfo,
+    ScheduleDelayRuleRequest, ServerVersionInfo, SetAclRequest, SetLogicalQuotaRequest,
+    SysMetaInfo, TicketInfo, TrimRequest, TrimResponse, UserInfo,
 };
 use sha2::{Digest, Sha256};
 
 use crate::session::{
     check_resp, current_collection, env_file_path, home_collection, load_session,
-    resolve_logical_path, save_session, session_file_path, RodsEnv, SessionFile,
+    resolve_logical_path, save_session, session_file_path, versions_compatible, RodsEnv,
+    SessionFile, CLIENT_VERSION, IRODS_COMPAT_VERSION,
 };
 
 const CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB parallel chunks
@@ -996,16 +998,19 @@ async fn cmd_irm(args: &[String]) -> Result<()> {
     let sess = load_session()?;
     let client = Client::new();
     let mut force = false;
+    let mut unregister = false;
     let mut targets = Vec::new();
     for a in args {
         if a == "-f" || a == "--force" {
             force = true;
+        } else if a == "-U" || a == "--unregister" {
+            unregister = true;
         } else if !a.starts_with('-') {
             targets.push(a.as_str());
         }
     }
     if targets.is_empty() {
-        bail!("usage: irm [-f] <logical_path>...");
+        bail!("usage: irm [-f] [-U] <logical_path>...");
     }
     for a in targets {
         let logical = resolve_logical_path(a, &sess);
@@ -1015,6 +1020,7 @@ async fn cmd_irm(args: &[String]) -> Result<()> {
                 .query(&[
                     ("path", logical.as_str()),
                     ("force", if force { "true" } else { "false" }),
+                    ("unregister", if unregister { "true" } else { "false" }),
                 ])
                 .bearer_auth(&sess.token)
                 .send()
@@ -2153,6 +2159,430 @@ async fn cmd_irsync(args: &[String]) -> Result<()> {
     }
 }
 
+async fn print_tree_recursive(
+    client: &Client,
+    sess: &SessionFile,
+    path: &str,
+    prefix: &str,
+    depth: usize,
+    max_depth: Option<usize>,
+    collections_only: bool,
+) -> Result<(usize, usize)> {
+    if max_depth.is_some_and(|m| depth >= m) {
+        return Ok((0, 0));
+    }
+    let listing: ListCollectionResponse = check_resp(
+        client
+            .get(format!("{}/v1/collections/list", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .query(&[("path", path)])
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    let mut entries: Vec<(bool, String, String)> = Vec::new();
+    for c in listing.subcollections {
+        let label = c.rsplit('/').next().unwrap_or(&c).to_string();
+        entries.push((true, label, c));
+    }
+    if !collections_only {
+        for o in listing.objects {
+            entries.push((false, o.name, String::new()));
+        }
+    }
+
+    let mut coll_cnt = 0usize;
+    let mut obj_cnt = 0usize;
+    let total = entries.len();
+    for (idx, (is_coll, label, full_path)) in entries.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let branch = if is_last { "└── " } else { "├── " };
+        let child_prefix = if is_last {
+            format!("{prefix}    ")
+        } else {
+            format!("{prefix}│   ")
+        };
+        if is_coll {
+            coll_cnt += 1;
+            println!("{prefix}{branch}{label}/");
+            let (sc, so) = Box::pin(print_tree_recursive(
+                client,
+                sess,
+                &full_path,
+                &child_prefix,
+                depth + 1,
+                max_depth,
+                collections_only,
+            ))
+            .await?;
+            coll_cnt += sc;
+            obj_cnt += so;
+        } else {
+            obj_cnt += 1;
+            println!("{prefix}{branch}{label}");
+        }
+    }
+    Ok((coll_cnt, obj_cnt))
+}
+
+async fn cmd_itree(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut max_depth: Option<usize> = None;
+    let mut collections_only = false;
+    let mut target: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-L" if i + 1 < args.len() => {
+                max_depth = Some(args[i + 1].parse().context("invalid -L depth")?);
+                i += 2;
+            }
+            "-c" => {
+                collections_only = true;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            other => {
+                target = Some(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let root = target
+        .map(|t| resolve_logical_path(&t, &sess))
+        .unwrap_or_else(|| current_collection(&sess));
+    println!("{root}");
+    let client = Client::new();
+    let (colls, objs) =
+        print_tree_recursive(&client, &sess, &root, "", 0, max_depth, collections_only).await?;
+    println!("\n{colls} collections, {objs} data objects");
+    Ok(())
+}
+
+async fn cmd_isysmeta(args: &[String]) -> Result<()> {
+    if args.len() < 2 {
+        bail!("usage: isysmeta <ls <path> | mod <path> <datatype|comment|expiry> <value>>");
+    }
+    let sess = load_session()?;
+    let client = Client::new();
+    match args[0].as_str() {
+        "ls" => {
+            let logical = resolve_logical_path(&args[1], &sess);
+            let info: SysMetaInfo = check_resp(
+                client
+                    .get(format!("{}/v1/objects/sysmeta", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .query(&[("path", logical.as_str())])
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            println!("object_id: {}", info.object_id);
+            println!("logical_path: {}", info.logical_path);
+            println!("data_type_name: {}", info.data_type_name);
+            println!("comment: {}", info.comment);
+            println!("expiry_ts: {}", info.expiry_ts);
+            println!("created_at: {}", info.created_at.to_rfc3339());
+            println!("modified_at: {}", info.modified_at.to_rfc3339());
+        }
+        "mod" => {
+            if args.len() < 4 {
+                bail!("usage: isysmeta mod <path> <datatype|comment|expiry> <value>");
+            }
+            let logical = resolve_logical_path(&args[1], &sess);
+            check_resp(
+                client
+                    .patch(format!("{}/v1/objects/sysmeta", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&ModifySysMetaRequest {
+                        logical_path: logical.clone(),
+                        field: args[2].clone(),
+                        value: args[3].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Updated sysmeta '{}' on {logical}", args[2]);
+        }
+        other => bail!("unsupported isysmeta subcommand: {other} (use ls or mod)"),
+    }
+    Ok(())
+}
+
+async fn cmd_ireg(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut resource: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 2 {
+        bail!("usage: ireg [-R resource] <physical_path> <logical_path>");
+    }
+    let phys = Path::new(&pos[0]);
+    let (size_bytes, checksum) = if phys.is_file() {
+        let len = fs::metadata(phys)?.len() as i64;
+        let hash = sha256_file(phys).ok();
+        (len, hash)
+    } else {
+        (0, None)
+    };
+    let logical = resolve_logical_path(&pos[1], &sess);
+    let client = Client::new();
+    check_resp(
+        client
+            .post(format!("{}/v1/objects/register", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&RegisterObjectRequest {
+                physical_path: pos[0].clone(),
+                logical_path: logical.clone(),
+                resource_name: resource,
+                size_bytes,
+                checksum,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+    println!("Registered {} -> {logical}", pos[0]);
+    Ok(())
+}
+
+async fn cmd_irmtrash() -> Result<()> {
+    let sess = load_session()?;
+    let trash_coll = format!("/{}/trash/home/{}", sess.zone_name, sess.username);
+    let client = Client::new();
+    let resp = client
+        .get(format!("{}/v1/collections/list", sess.endpoint))
+        .bearer_auth(&sess.token)
+        .query(&[("path", trash_coll.as_str())])
+        .send()
+        .await?;
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        println!("Trash is already empty.");
+        return Ok(());
+    }
+    let listing: ListCollectionResponse = check_resp(resp).await?.json().await?;
+    let mut removed = 0usize;
+    for obj in listing.objects {
+        let full = format!("{trash_coll}/{}", obj.name);
+        check_resp(
+            client
+                .delete(format!("{}/v1/objects", sess.endpoint))
+                .query(&[("path", full.as_str()), ("force", "true")])
+                .bearer_auth(&sess.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        removed += 1;
+    }
+    println!("Removed {removed} object(s) from {trash_coll}");
+    Ok(())
+}
+
+async fn cmd_imiscsvrinfo() -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    let info: ServerVersionInfo = check_resp(
+        client
+            .get(format!("{}/v1/version", sess.endpoint))
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    let compat = versions_compatible(CLIENT_VERSION, &info.server_version);
+    println!("rodsZone={}", info.zone_name);
+    println!("relVersion=rods{}", info.irods_compat_version);
+    println!("apiVersion={}", info.api_version);
+    println!("serverVersion={}", info.server_version);
+    println!("clientVersion={CLIENT_VERSION}");
+    println!("clientCompatTarget=rods{IRODS_COMPAT_VERSION}");
+    println!(
+        "versionCompatible={}",
+        if compat { "yes" } else { "NO (major.minor mismatch)" }
+    );
+    Ok(())
+}
+
+async fn cmd_ibun(args: &[String]) -> Result<()> {
+    let mut create = false;
+    let mut extract = false;
+    let mut resource: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-c" => {
+                create = true;
+                i += 1;
+            }
+            "-x" => {
+                extract = true;
+                i += 1;
+            }
+            "-D" if i + 1 < args.len() => {
+                i += 2; // tar / gzip / zip data type hint
+            }
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if (!create && !extract) || pos.len() < 2 {
+        bail!("usage: ibun <-c|-x> [-D tar] [-R resource] <bundle_logical_path> <collection_logical_path>");
+    }
+
+    let sess = load_session()?;
+    let client = Client::new();
+    let bundle_path = resolve_logical_path(&pos[0], &sess);
+    let coll_path = resolve_logical_path(&pos[1], &sess);
+    let work = std::env::temp_dir().join(format!(
+        "rods_ibun_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    fs::create_dir_all(&work)?;
+    let archive_file = work.join("bundle.tar.gz");
+    let stage_dir = work.join("files");
+    fs::create_dir_all(&stage_dir)?;
+
+    let res: Result<()> = async {
+        if create {
+            let listing: ListCollectionResponse = check_resp(
+                client
+                    .get(format!("{}/v1/collections/list", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .query(&[("path", coll_path.as_str())])
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            for obj in &listing.objects {
+                let src = format!("{coll_path}/{}", obj.name);
+                let dst = stage_dir.join(&obj.name);
+                cmd_iget(&[src, dst.to_string_lossy().into_owned()]).await?;
+            }
+            let status = std::process::Command::new("tar")
+                .args([
+                    "-czf",
+                    &archive_file.to_string_lossy(),
+                    "-C",
+                    &stage_dir.to_string_lossy(),
+                    ".",
+                ])
+                .status()
+                .context("failed to invoke system 'tar'")?;
+            if !status.success() {
+                bail!("tar -czf exited with status {status}");
+            }
+            let mut put_args = vec!["-f".to_string()];
+            if let Some(r) = resource {
+                put_args.push("-R".into());
+                put_args.push(r);
+            }
+            put_args.push(archive_file.to_string_lossy().into_owned());
+            put_args.push(bundle_path.clone());
+            cmd_iput(&put_args).await?;
+            println!(
+                "Bundled {} object(s) from {coll_path} -> {bundle_path}",
+                listing.objects.len()
+            );
+        } else {
+            cmd_iget(&[bundle_path.clone(), archive_file.to_string_lossy().into_owned()]).await?;
+            let status = std::process::Command::new("tar")
+                .args([
+                    "-xzf",
+                    &archive_file.to_string_lossy(),
+                    "-C",
+                    &stage_dir.to_string_lossy(),
+                ])
+                .status()
+                .context("failed to invoke system 'tar'")?;
+            if !status.success() {
+                bail!("tar -xzf exited with status {status}");
+            }
+            let _ = cmd_imkdir(&["-p".into(), coll_path.clone()]).await;
+            let mut count = 0usize;
+            for entry in fs::read_dir(&stage_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let mut put_args = vec!["-f".to_string()];
+                    if let Some(r) = &resource {
+                        put_args.push("-R".into());
+                        put_args.push(r.clone());
+                    }
+                    put_args.push(entry.path().to_string_lossy().into_owned());
+                    put_args.push(format!("{coll_path}/{fname}"));
+                    cmd_iput(&put_args).await?;
+                    count += 1;
+                }
+            }
+            println!("Extracted {count} object(s) from {bundle_path} -> {coll_path}");
+        }
+        Ok(())
+    }
+    .await;
+
+    let _ = fs::remove_dir_all(&work);
+    res
+}
+
+fn cmd_ihelp() {
+    println!(
+        "irods-ng native iCommands (rods-cli {CLIENT_VERSION}, iRODS {IRODS_COMPAT_VERSION} compat):\n\
+         \n  Session & Server:\n\
+         \n    iinit, ienv, iexit, ipasswd, ipwd, icd, imiscsvrinfo, ihelp\n\
+         \n  Data & Collections:\n\
+         \n    ils, itree, imkdir, iput, iget, irm [-f|-U], irmtrash, imv, icp, irsync, ichksum, itouch, ireg, ibun, iphybun\n\
+         \n  Metadata, ACLs & Queries:\n\
+         \n    imeta, isysmeta, ichmod [inherit|noinherit], iquest, iquery\n\
+         \n  Replication, Archive & Quotas:\n\
+         \n    irepl, itrim, irestore, iquota, iticket\n\
+         \n  Rules & Delay Queue:\n\
+         \n    irule [-d], iqstat, iqmod, iqdel\n\
+         \n  Administration:\n\
+         \n    iadmin, igroupadmin, ilsresc, iuserinfo"
+    );
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
@@ -2163,10 +2593,8 @@ async fn main() -> Result<()> {
 
     let (cmd, rest): (&str, &[String]) = if invoked == "rods-cli" {
         if raw_args.len() < 2 {
-            bail!(
-                "usage: rods-cli <iinit|ienv|iexit|ipasswd|ipwd|icd|iadmin|igroupadmin|ilsresc|iuserinfo|imkdir|ils|iput|iget|irm|imv|icp|irsync|ichksum|itouch|imeta|iquery|iquest|ichmod|irepl|itrim|irestore|irule|iqstat|iqmod|iqdel|iticket|iquota> [args...]\n\
-                 (or invoke via BusyBox-style symlinks named ils, iput, iget, iadmin, etc.)"
-            );
+            cmd_ihelp();
+            return Ok(());
         }
         (&raw_args[1], &raw_args[2..])
     } else {
@@ -2180,6 +2608,11 @@ async fn main() -> Result<()> {
         "ipasswd" => cmd_ipasswd(rest).await,
         "ipwd" => cmd_ipwd(),
         "icd" => cmd_icd(rest).await,
+        "imiscsvrinfo" => cmd_imiscsvrinfo().await,
+        "ihelp" | "--help" | "-h" => {
+            cmd_ihelp();
+            Ok(())
+        }
         "iadmin" | "igroupadmin" => cmd_iadmin(rest).await,
         "ilsresc" => {
             let mut lr_args = vec!["lr".to_string()];
@@ -2189,15 +2622,20 @@ async fn main() -> Result<()> {
         "iuserinfo" => cmd_iuserinfo(rest).await,
         "imkdir" => cmd_imkdir(rest).await,
         "ils" => cmd_ils(rest).await,
+        "itree" => cmd_itree(rest).await,
         "iput" => cmd_iput(rest).await,
         "iget" => cmd_iget(rest).await,
         "irm" => cmd_irm(rest).await,
+        "irmtrash" => cmd_irmtrash().await,
         "imv" => cmd_imv(rest).await,
         "icp" => cmd_icp(rest).await,
         "irsync" => cmd_irsync(rest).await,
         "ichksum" => cmd_ichksum(rest).await,
         "itouch" => cmd_itouch(rest).await,
+        "ireg" => cmd_ireg(rest).await,
+        "ibun" | "iphybun" => cmd_ibun(rest).await,
         "imeta" => cmd_imeta(rest).await,
+        "isysmeta" => cmd_isysmeta(rest).await,
         "iquery" | "iquest" => cmd_iquery(rest).await,
         "ichmod" => cmd_ichmod(rest).await,
         "irepl" => cmd_irepl(rest).await,
@@ -2209,6 +2647,6 @@ async fn main() -> Result<()> {
         "iqdel" => cmd_iqdel(rest).await,
         "iticket" => cmd_iticket(rest).await,
         "iquota" => cmd_iquota(rest).await,
-        other => bail!("unknown command: {other}"),
+        other => bail!("unknown command: {other} (run 'ihelp' for available commands)"),
     }
 }

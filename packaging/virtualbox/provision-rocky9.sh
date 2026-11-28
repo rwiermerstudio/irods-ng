@@ -222,6 +222,10 @@ MONITOR_OUTPUT_DIR  = "/var/lib/irods-ng/monitor"
 MONITOR_SIGNAL_FILE = "/var/lib/irods-ng/monitor/signal"
 CFG
 chown -R rods:rods /opt/irods-ng /var/lib/irods-ng
+# Yoda Portal util.py hardcodes /var/www/yoda/static and /var/www/yoda/<module>/static
+mkdir -p /var/www
+ln -sfn /opt/irods-ng/yoda-portal /var/www/yoda
+chmod o+rx /opt/irods-ng /opt/irods-ng/yoda-portal
 
 # 8. Hardened systemd units (LoadCredential= + bidirectional UDS SO_PEERCRED)
 cat >/etc/systemd/system/rods-mover.service <<'UNIT'
@@ -368,12 +372,27 @@ cat >/etc/httpd/conf.d/00-yoda-portal.conf <<'APACHE'
     SSLCertificateFile /etc/pki/tls/certs/yoda-portal.crt
     SSLCertificateKeyFile /etc/pki/tls/private/yoda-portal.key
 
+    Alias "/static/" "/var/www/yoda/static/"
+    <Directory "/var/www/yoda/static/">
+        Options FollowSymLinks
+        Require all granted
+    </Directory>
+
+    AliasMatch "(?i)^/([^/]+)/static/(.*)$" "/var/www/yoda/$1/static/$1/$2"
+    <Directory ~ "/var/www/yoda/[^/]+/static/.*">
+        Options FollowSymLinks
+        Require all granted
+    </Directory>
+
     ProxyPreserveHost On
     RequestHeader set X-Forwarded-Proto "https"
+    ProxyPass /static/ !
+    ProxyPassMatch "(?i)^/[^/]+/static/" !
     ProxyPass / http://127.0.0.1:5000/
     ProxyPassReverse / http://127.0.0.1:5000/
 </VirtualHost>
 APACHE
+chcon -R -t httpd_sys_content_t /opt/irods-ng/yoda-portal/static 2>/dev/null || true
 
 # Firewalld rules
 systemctl enable --now firewalld || true

@@ -441,10 +441,17 @@ sleep 3
 /usr/local/bin/iadmin mkresc irodsResc unixfilesystem 127.0.0.1:8450:/var/lib/irods-ng/vault || true
 /usr/local/bin/iadmin mkgroup public || true
 /usr/local/bin/iadmin mkgroup rodsadmin || true
-/usr/local/bin/iadmin mkgroup priv-admin || true
-/usr/local/bin/iadmin mkgroup priv-category-add || true
-/usr/local/bin/iadmin mkgroup priv-group-add || true
+for pgrp in priv-admin priv-category-add priv-group-add; do
+  /usr/local/bin/iadmin mkgroup "$pgrp" || true
+  /usr/local/bin/imeta add -u "$pgrp" manager "rods#tempZone" "" || true
+  /usr/local/bin/imeta add -u "$pgrp" category "System" "" || true
+  /usr/local/bin/imeta add -u "$pgrp" subcategory "Privileges" "" || true
+  /usr/local/bin/imeta add -u "$pgrp" description "." "" || true
+done
 /usr/local/bin/iadmin mkgroup datamanager-test-automation || true
+/usr/local/bin/imeta add -u datamanager-test-automation category "test-automation" "" || true
+/usr/local/bin/imeta add -u datamanager-test-automation subcategory "Datamanager" "" || true
+/usr/local/bin/imeta add -u datamanager-test-automation description "." "" || true
 /usr/local/bin/iadmin atg rodsadmin rods || true
 /usr/local/bin/iadmin atg priv-admin rods || true
 /usr/local/bin/iadmin atg priv-category-add rods || true

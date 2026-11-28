@@ -44,7 +44,7 @@ pub fn load_secret_file(path: &Path) -> Result<Zeroizing<String>> {
     }
     let raw = std::fs::read_to_string(path)
         .with_context(|| format!("read secret file {}", path.display()))?;
-    let trimmed = raw.trim_end_matches(|c| c == '\r' || c == '\n').to_string();
+    let trimmed = raw.trim_end_matches(['\r', '\n']).to_string();
     drop(raw);
     Ok(Zeroizing::new(trimmed))
 }

@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  lint:
+    name: Lint (Rust clippy + Python syntax)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo clippy
+        run: cargo clippy --workspace --all-targets --locked
+
+      - name: Check Python syntax (rods-rule-engine & scripts)
+        run: python3 -m py_compile crates/rods-rule-engine/*.py scripts/*.py
+
+  build-and-test:
+    name: Build & Test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            run_tests: true
+          - name: Linux ARM64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            run_tests: true
+          - name: macOS Apple Silicon (ARM64)
+            os: macos-15
+            target: aarch64-apple-darwin
+            run_tests: true
+          - name: macOS Intel (x86_64 cross-compile)
+            os: macos-15
+            target: x86_64-apple-darwin
+            run_tests: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Run workspace unit tests
+        if: matrix.run_tests
+        run: cargo test --workspace --locked --target ${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked --target ${{ matrix.target }}
+
+      - name: Smoke-test rods-ctrl keygen
+        if: matrix.run_tests
+        run: ./target/${{ matrix.target }}/release/rods-ctrl keygen >/dev/null
+
+  integration-postgres:
+    name: Integration (PostgreSQL 16 + Strict Secrets + UDS SO_PEERCRED)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rods
+          POSTGRES_PASSWORD: rods_ci_password
+          POSTGRES_DB: rods_ng_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rods -d rods_ng_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Verify strict env-var secret rejection
+        run: |
+          if DATABASE_URL="postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_ci" \
+             ./target/release/rods-ctrl serve 2>&1 | grep -q "refusing to load secret from env var"; then
+            echo "PASS: strict mode rejected env-var secret"
+          else
+            echo "FAIL: rods-ctrl did not reject env-var secret in strict mode"
+            exit 1
+          fi
+
+      - name: Run end-to-end migrate + UDS SO_PEERCRED + CLI lifecycle test
+        run: |
+          set -euo pipefail
+          CREDDIR="$(mktemp -d)"
+          SOCKDIR="$(mktemp -d)"
+          VAULTDIR="$(mktemp -d)"
+          chmod 0700 "$CREDDIR"
+
+          KEYGEN_OUT="$(./target/release/rods-ctrl keygen)"
+          CTRL_PUB="$(echo "$KEYGEN_OUT" | awk -F= '/^RODS_CTRL_PUBLIC_KEY=/{print $2}')"
+          MOVER_PUB="$(echo "$KEYGEN_OUT" | awk -F= '/^RODS_MOVER_PUBLIC_KEY=/{print $2}')"
+          (
+            umask 0177
+            echo "$KEYGEN_OUT" | awk -F= '/^RODS_CTRL_PRIVATE_KEY=/{print $2}' >"$CREDDIR/ctrl_private_key"
+            echo "$KEYGEN_OUT" | awk -F= '/^RODS_MOVER_PRIVATE_KEY=/{print $2}' >"$CREDDIR/mover_private_key"
+            printf '%s\n' "postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_ci" >"$CREDDIR/database_url"
+            printf '%s\n' "ci_admin_pass_123" >"$CREDDIR/admin_password"
+          )
+
+          export CREDENTIALS_DIRECTORY="$CREDDIR"
+          ./target/release/rods-ctrl migrate --zone-name tempZone --admin-user rods
+
+          RODS_MOVER_BIND=127.0.0.1:18450 \
+          RODS_VAULT_ROOT="$VAULTDIR" \
+          RODS_CTRL_PUBLIC_KEY="$CTRL_PUB" \
+            ./target/release/rods-mover &
+          MOVER_PID=$!
+
+          RODS_CTRL_BIND=127.0.0.1:18088 \
+          RODS_MOVER_PUBLIC_KEY="$MOVER_PUB" \
+          RODS_INTERNAL_UDS="$SOCKDIR/ctrl-internal.sock" \
+          RODS_ZONE_NAME=tempZone \
+            ./target/release/rods-ctrl serve &
+          CTRL_PID=$!
+
+          trap 'kill $CTRL_PID $MOVER_PID 2>/dev/null || true' EXIT
+
+          for _ in $(seq 1 50); do
+            curl -sf http://127.0.0.1:18088/healthz >/dev/null && [ -S "$SOCKDIR/ctrl-internal.sock" ] && break
+            sleep 0.2
+          done
+
+          # Verify healthz over both TCP and UDS
+          curl -sf http://127.0.0.1:18088/healthz
+          curl -sf --unix-socket "$SOCKDIR/ctrl-internal.sock" http://localhost/healthz
+
+          # Verify zero secret env leaks in /proc/<pid>/environ
+          for p in $CTRL_PID $MOVER_PID; do
+            if tr '\0' '\n' < "/proc/$p/environ" | grep -qE '^(DATABASE_URL|RODS_CTRL_PRIVATE_KEY|RODS_MOVER_PRIVATE_KEY|RODS_INTERNAL_SECRET)='; then
+              echo "FAIL: secret leaked into /proc/$p/environ"
+              exit 1
+            fi
+          done
+
+          # End-to-end CLI smoke test: login -> register resource -> mkdir -> put -> ls -> get -> rm
+          TOKEN="$(curl -sf -X POST http://127.0.0.1:18088/v1/auth/login \
+            -H 'Content-Type: application/json' \
+            -d '{"username":"rods","password":"ci_admin_pass_123","zone_name":"tempZone"}' \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin)["token"])')"
+
+          curl -sf -X POST http://127.0.0.1:18088/v1/resources \
+            -H "Authorization: Bearer $TOKEN" \
+            -H 'Content-Type: application/json' \
+            -d "{\"name\":\"demoResc\",\"kind\":\"unixfilesystem\",\"mover_url\":\"http://127.0.0.1:18450\",\"vault_path\":\"$VAULTDIR\"}"
+
+          printf 'hello irods-ng ci\n' > /tmp/ci_sample.txt
+          ./target/release/rods-cli iinit --endpoint http://127.0.0.1:18088 --zone tempZone --user rods --password ci_admin_pass_123
+          ./target/release/rods-cli imkdir /tempZone/home/rods/ci_test
+          ./target/release/rods-cli iput -R demoResc /tmp/ci_sample.txt /tempZone/home/rods/ci_test/sample.txt
+          ./target/release/rods-cli iget /tempZone/home/rods/ci_test/sample.txt /tmp/ci_out.txt
+          diff -u /tmp/ci_sample.txt /tmp/ci_out.txt
+          ./target/release/rods-cli irm /tempZone/home/rods/ci_test/sample.txt
+          echo "PASS: full integration test succeeded!"
+
+  security-audit:
+    name: Security Audit (cargo-audit)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}

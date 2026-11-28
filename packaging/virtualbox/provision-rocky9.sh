@@ -443,18 +443,22 @@ sleep 3
 /usr/local/bin/iadmin mkgroup rodsadmin || true
 /usr/local/bin/iadmin mkgroup priv-admin || true
 /usr/local/bin/iadmin mkgroup priv-category-add || true
+/usr/local/bin/iadmin mkgroup priv-group-add || true
 /usr/local/bin/iadmin mkgroup datamanager-test-automation || true
 /usr/local/bin/iadmin atg rodsadmin rods || true
 /usr/local/bin/iadmin atg priv-admin rods || true
 /usr/local/bin/iadmin atg priv-category-add rods || true
+/usr/local/bin/iadmin atg priv-group-add rods || true
 /usr/local/bin/iadmin mkuser technicaladmin test admin || true
 /usr/local/bin/iadmin atg public technicaladmin || true
 /usr/local/bin/iadmin atg rodsadmin technicaladmin || true
 /usr/local/bin/iadmin atg priv-admin technicaladmin || true
 /usr/local/bin/iadmin atg priv-category-add technicaladmin || true
+/usr/local/bin/iadmin atg priv-group-add technicaladmin || true
 /usr/local/bin/iadmin mkuser datamanager test groupadmin || true
 /usr/local/bin/iadmin atg public datamanager || true
 /usr/local/bin/iadmin atg priv-category-add datamanager || true
+/usr/local/bin/iadmin atg priv-group-add datamanager || true
 /usr/local/bin/iadmin atg datamanager-test-automation datamanager || true
 /usr/local/bin/iadmin mkuser researcher test user || true
 /usr/local/bin/iadmin atg public rods || true

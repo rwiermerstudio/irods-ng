@@ -666,6 +666,22 @@ pub async fn execute_genquery1(
                   JOIN zones cauz ON cauz.zone_id = cau.zone_id",
             );
         }
+        if has_user {
+            let join_pid = if tables.contains(&DataAcl) {
+                "da.principal_id"
+            } else if tables.contains(&CollAcl) {
+                "ca.principal_id"
+            } else {
+                "d.owner_id"
+            };
+            from_sql.push_str(&format!(
+                " JOIN principals u ON u.principal_id = {join_pid} \
+                  JOIN zones uz ON uz.zone_id = u.zone_id"
+            ));
+            if tables.contains(&MetaUser) {
+                from_sql.push_str(" JOIN avus mu ON mu.target_kind = 'principal' AND mu.target_id = u.principal_id");
+            }
+        }
         if !is_admin {
             params.push(principal_id.to_string());
             let pidx = params.len();
@@ -696,6 +712,20 @@ pub async fn execute_genquery1(
                   JOIN principals cau ON cau.principal_id = ca.principal_id \
                   JOIN zones cauz ON cauz.zone_id = cau.zone_id",
             );
+        }
+        if has_user {
+            let join_pid = if tables.contains(&CollAcl) {
+                "ca.principal_id"
+            } else {
+                "c.owner_id"
+            };
+            from_sql.push_str(&format!(
+                " JOIN principals u ON u.principal_id = {join_pid} \
+                  JOIN zones uz ON uz.zone_id = u.zone_id"
+            ));
+            if tables.contains(&MetaUser) {
+                from_sql.push_str(" JOIN avus mu ON mu.target_kind = 'principal' AND mu.target_id = u.principal_id");
+            }
         }
         if !is_admin {
             params.push(principal_id.to_string());

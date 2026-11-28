@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob
 import os
 import re
+import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -39,6 +40,7 @@ _TOKEN_RE = re.compile(
     r"""
     (?P<WS>[ \t\r\n]+)
     |(?P<COMMENT>\#[^\n]*)
+    |(?P<RSTR>``(?:[^`]|`(?!`))*``)
     |(?P<DSTR>"(?:\\.|[^"\\])*")
     |(?P<SSTR>'(?:\\.|[^'\\])*')
     |(?P<VAR>\*[A-Za-z_][A-Za-z0-9_]*)
@@ -173,7 +175,7 @@ class Parser:
                         break
                     self.expect("OP", ",")
         cond_expr = None
-        if self.peek().kind == "IDENT" and self.peek().val == "on":
+        if self.peek().kind == "IDENT" and self.peek().val.lower() == "on":
             self.next()
             self.expect("OP", "(")
             cond_expr = self.parse_expr()
@@ -182,6 +184,7 @@ class Parser:
             body = self.parse_block()
         elif self.match("OP", "="):
             expr = self.parse_expr()
+            self.match("OP", ";")
             body = ("return_expr", expr)
         else:
             raise SyntaxError(f"Expected rule body for {name}")
@@ -237,6 +240,17 @@ class Parser:
             self.expect("OP", ")")
             body = self.parse_stmt()
             return ("while", cond, body)
+        if t.kind == "IDENT" and t.val == "for":
+            self.next()
+            self.expect("OP", "(")
+            init = self.parse_stmt()
+            self.expect("OP", ";")
+            cond = self.parse_expr()
+            self.expect("OP", ";")
+            step = self.parse_stmt()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ("for", init, cond, step, body)
         if t.kind == "IDENT" and t.val == "foreach":
             self.next()
             self.expect("OP", "(")
@@ -272,13 +286,34 @@ class Parser:
                 self.expect("OP", ")")
                 return ("fail", arg)
             return ("fail", ("lit", -1))
-        if t.kind == "IDENT" and t.val == "on":
+        if t.kind == "IDENT" and t.val.lower() == "on":
             self.next()
             self.expect("OP", "(")
             cond = self.parse_expr()
             self.expect("OP", ")")
             body = self.parse_stmt()
             return ("on", cond, body)
+
+        # Tuple unpacking assignment: (*a, *b, ...) = expr
+        if t.kind == "OP" and t.val == "(" and self.peek(1).kind == "VAR":
+            saved = self.i
+            self.next()  # (
+            vars_list: List[str] = []
+            ok_tuple = True
+            while True:
+                if self.peek().kind != "VAR":
+                    ok_tuple = False
+                    break
+                vars_list.append(self.next().val)
+                if self.match("OP", ")"):
+                    break
+                if not self.match("OP", ","):
+                    ok_tuple = False
+                    break
+            if ok_tuple and len(vars_list) >= 2 and self.match("OP", "="):
+                val = self.parse_expr()
+                return ("assign_tuple", vars_list, val)
+            self.i = saved
 
         # Assignment: *x = expr  or  *x.*k = expr
         if t.kind == "VAR":
@@ -365,13 +400,23 @@ class Parser:
                 left = ("binop", op, left, right)
             elif t.kind == "IDENT" and t.val.lower() == "like":
                 self.next()
-                right = self.parse_concat()
-                left = ("binop", "like", left, right)
+                if self.peek().kind == "IDENT" and self.peek().val.lower() == "regex":
+                    self.next()
+                    right = self.parse_concat()
+                    left = ("binop", "like_regex", left, right)
+                else:
+                    right = self.parse_concat()
+                    left = ("binop", "like", left, right)
             elif t.kind == "IDENT" and t.val.lower() == "not" and self.peek(1).val.lower() == "like":
                 self.next()
                 self.next()
-                right = self.parse_concat()
-                left = ("binop", "not_like", left, right)
+                if self.peek().kind == "IDENT" and self.peek().val.lower() == "regex":
+                    self.next()
+                    right = self.parse_concat()
+                    left = ("binop", "not_like_regex", left, right)
+                else:
+                    right = self.parse_concat()
+                    left = ("binop", "not_like", left, right)
             else:
                 break
         return left
@@ -417,6 +462,9 @@ class Parser:
 
     def parse_primary(self) -> Any:
         t = self.peek()
+        if t.kind == "RSTR":
+            self.next()
+            return ("raw_lit", t.val[2:-2])
         if t.kind in ("DSTR", "SSTR"):
             self.next()
             return ("lit", _unescape_str(t.val))
@@ -431,15 +479,30 @@ class Parser:
             return ("svar", t.val)
         if t.kind == "OP" and t.val == "(":
             self.next()
-            expr = self.parse_expr()
+            first = self.parse_expr()
+            if self.match("OP", ","):
+                items = [first]
+                while True:
+                    items.append(self.parse_expr())
+                    if self.match("OP", ")"):
+                        break
+                    self.expect("OP", ",")
+                return ("tuple", items)
             self.expect("OP", ")")
-            return expr
+            return first
         if t.kind == "IDENT":
             name = self.next().val
             if name == "true":
                 return ("lit", True)
             if name == "false":
                 return ("lit", False)
+            if name == "if":
+                cond = self.parse_expr()
+                self.expect("IDENT", "then")
+                then_e = self.parse_expr()
+                self.expect("IDENT", "else")
+                else_e = self.parse_expr()
+                return ("ternary", cond, then_e, else_e)
             if self.match("OP", "("):
                 args = []
                 if not self.match("OP", ")"):
@@ -487,10 +550,12 @@ class IRLEngine:
         except IRLFail as f:
             return f.code
 
-    def call_rule(self, name: str, args: List[Any], callback: Any, rei: Any) -> Tuple[bool, List[Any]]:
+    def _call_rule_internal(
+        self, name: str, args: List[Any], callback: Any, rei: Any
+    ) -> Tuple[bool, List[Any], Any]:
         defs = self.rules.get(name)
         if not defs:
-            return (False, args)
+            return (False, args, None)
         exact = [d for d in defs if len(d.params) == len(args)]
         candidates = exact if exact else defs
         for rdef in candidates:
@@ -504,16 +569,20 @@ class IRLEngine:
                 if isinstance(rdef.body, tuple) and rdef.body[0] == "return_expr":
                     val = self._eval_expr(rdef.body[1], env, callback, rei)
                     out = [env.get(p, a) for p, a in zip(rdef.params, args)]
-                    return (True, [val] if not out else out)
-                self._eval_stmt(rdef.body, env, callback, rei)
+                    return (True, [val] if not out else out, val)
+                val = self._eval_stmt(rdef.body, env, callback, rei)
                 out = [env.get(p, a) for p, a in zip(rdef.params, args)]
-                return (True, out)
+                return (True, out, val)
             except IRLSucceed:
                 out = [env.get(p, a) for p, a in zip(rdef.params, args)]
-                return (True, out)
+                return (True, out, None)
             except IRLFail:
                 continue
         raise IRLFail(-1, f"All rule branches failed for {name}")
+
+    def call_rule(self, name: str, args: List[Any], callback: Any, rei: Any) -> Tuple[bool, List[Any]]:
+        ok, out, _ = self._call_rule_internal(name, args, callback, rei)
+        return (ok, out)
 
     def _truthy(self, v: Any) -> bool:
         if isinstance(v, bool):
@@ -563,6 +632,13 @@ class IRLEngine:
             elif op == "-=":
                 env[var] = (env.get(var, 0) or 0) - val
             return val
+        if kind == "assign_tuple":
+            _, vars_list, val_node = node
+            val = self._eval_expr(val_node, env, callback, rei)
+            seq = list(val) if isinstance(val, (tuple, list)) else [val]
+            for idx, vname in enumerate(vars_list):
+                env[vname] = seq[idx] if idx < len(seq) else ""
+            return val
         if kind == "assign_field":
             _, var, key, val_node = node
             val = self._eval_expr(val_node, env, callback, rei)
@@ -591,6 +667,18 @@ class IRLEngine:
                     self._eval_stmt(body, env, callback, rei)
                 except IRLBreak:
                     break
+            return None
+        if kind == "for":
+            _, init, cond, step, body = node
+            self._eval_stmt(init, env, callback, rei)
+            guard = 0
+            while self._truthy(self._eval_expr(cond, env, callback, rei)) and guard < 100000:
+                guard += 1
+                try:
+                    self._eval_stmt(body, env, callback, rei)
+                except IRLBreak:
+                    break
+                self._eval_stmt(step, env, callback, rei)
             return None
         if kind == "foreach_iter":
             _, var, iter_node, body = node
@@ -647,11 +735,19 @@ class IRLEngine:
 
     def _eval_expr(self, node: Any, env: Dict[str, Any], callback: Any, rei: Any) -> Any:
         kind = node[0]
+        if kind == "raw_lit":
+            return node[1]
         if kind == "lit":
             v = node[1]
             if isinstance(v, str):
                 return self._interpolate_str(v, env, rei)
             return v
+        if kind == "tuple":
+            return tuple(self._eval_expr(x, env, callback, rei) for x in node[1])
+        if kind == "ternary":
+            if self._truthy(self._eval_expr(node[1], env, callback, rei)):
+                return self._eval_expr(node[2], env, callback, rei)
+            return self._eval_expr(node[3], env, callback, rei)
         if kind == "var":
             return env.get(node[1], "")
         if kind == "svar":
@@ -696,6 +792,10 @@ class IRLEngine:
                 return bool(_glob_to_regex(str(r)).match(str(l)))
             if op == "not_like":
                 return not bool(_glob_to_regex(str(r)).match(str(l)))
+            if op == "like_regex":
+                return bool(re.fullmatch(str(r), str(l)))
+            if op == "not_like_regex":
+                return not bool(re.fullmatch(str(r), str(l)))
             if op in ("<", ">", "<=", ">="):
                 try:
                     lf, rf = float(l), float(r)
@@ -725,6 +825,20 @@ class IRLEngine:
             except IRLFail as f:
                 return f.code
             except Exception:
+                return -1
+        if name == "errormsg":
+            try:
+                self._eval_expr(arg_nodes[0], env, callback, rei)
+                if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
+                    env[arg_nodes[1][1]] = ""
+                return 0
+            except IRLFail as f:
+                if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
+                    env[arg_nodes[1][1]] = f.msg or str(f)
+                return f.code
+            except Exception as exc:
+                if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
+                    env[arg_nodes[1][1]] = str(exc)
                 return -1
         if name == "failmsg":
             code = int(self._eval_expr(arg_nodes[0], env, callback, rei))
@@ -764,10 +878,16 @@ class IRLEngine:
             if isinstance(v, bool):
                 return "true" if v else "false"
             return str(v)
+        if name == "bool":
+            return self._truthy(vals[0]) if vals else False
         if name == "int":
             return int(vals[0])
         if name == "double":
             return float(vals[0])
+        if name == "timestrf":
+            ts = int(float(vals[0])) if vals else 0
+            fmt = str(vals[1]) if len(vals) > 1 else "%Y-%m-%d.%H:%M:%S"
+            return time.strftime(fmt, time.gmtime(ts))
         if name == "writeLine":
             callback.writeLine(str(vals[0]), str(vals[1]) if len(vals) > 1 else "")
             return 0
@@ -775,7 +895,19 @@ class IRLEngine:
             callback.writeString(str(vals[0]), str(vals[1]) if len(vals) > 1 else "")
             return 0
 
-        # Dispatch to callback (handles Python rules, other .r rules, and microservices!)
+        # Direct IRL-to-IRL call (preserves return value for expression/block rules like uuGroupNameIsValid)
+        if (
+            self.has_rule(name)
+            and name not in getattr(callback, "_py_rules", {})
+            and not hasattr(type(callback), name)
+        ):
+            _, out_args, ret_val = self._call_rule_internal(name, list(vals), callback, rei)
+            for a_node, new_val in zip(arg_nodes, out_args):
+                if isinstance(a_node, tuple) and a_node[0] == "var":
+                    env[a_node[1]] = new_val
+            return ret_val if ret_val is not None else (out_args[0] if out_args else "")
+
+        # Dispatch to callback (handles Python rules and microservices!)
         fn = getattr(callback, name, None)
         if fn is None:
             raise IRLFail(-1, f"unknown rule or microservice: {name}")

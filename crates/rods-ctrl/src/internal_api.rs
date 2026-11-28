@@ -902,6 +902,58 @@ pub async fn internal_msi(
             let data: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
             Ok(Json(InternalMsiResp { status: 0, data }))
         }
+        "delay_exec" => {
+            let delay_spec = s("delay_spec");
+            let rule_body = s("rule_body");
+            let mut delay_secs: i64 = 1;
+            let mut frequency = String::new();
+            if let Some(start) = delay_spec.find("<PLUSET>") {
+                if let Some(end) = delay_spec[start + 8..].find("</PLUSET>") {
+                    let raw = delay_spec[start + 8..start + 8 + end].trim();
+                    if let Ok(Some(parsed)) = crate::delay::parse_frequency(raw) {
+                        delay_secs = parsed.interval_secs;
+                    }
+                }
+            }
+            if let Some(start) = delay_spec.find("<EF>") {
+                if let Some(end) = delay_spec[start + 4..].find("</EF>") {
+                    frequency = delay_spec[start + 4..start + 4 + end].trim().to_string();
+                }
+            }
+            let repeat_remaining = crate::delay::parse_frequency(&frequency)
+                .ok()
+                .flatten()
+                .and_then(|f| f.repeat_remaining);
+            let next_run_at = Utc::now() + chrono::Duration::seconds(delay_secs.max(0));
+            let rule_name = rule_body
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("delayed_rule")
+                .trim()
+                .chars()
+                .take(120)
+                .collect::<String>();
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO rule_exec \
+                 (rule_name, rule_body, user_name, exe_time, exe_frequency, priority, exe_status, next_run_at, repeat_remaining) \
+                 VALUES ($1, $2, $3, $4, $5, '5', 'pending', $6, $7) \
+                 RETURNING rule_exec_id",
+            )
+            .bind(&rule_name)
+            .bind(&rule_body)
+            .bind(&claims.username)
+            .bind(next_run_at.timestamp().to_string())
+            .bind(&frequency)
+            .bind(next_run_at)
+            .bind(repeat_remaining)
+            .fetch_one(&state.pool)
+            .await
+            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({ "rule_exec_id": id }),
+            }))
+        }
         _ => Ok(Json(InternalMsiResp {
             status: 0,
             data: serde_json::json!({}),

@@ -677,18 +677,52 @@ class Callback:
         self._fire_post_avu_pep("set", obj_type, target, attr, val, unit)
         return self._ok(target, obj_type, attr, val, unit, policy_kvp)
 
-    def msiSudoObjMetaRemove(
-        self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
-    ) -> Dict[str, Any]:
+    def msiSudoObjMetaRemove(self, *args: Any) -> Dict[str, Any]:
+        # Supports both 6-arg (target, obj_type, attr, val, unit, policy_kvp)
+        # and 7-arg (target, obj_type, extra, attr, val, unit, policy_kvp) used in uuGroup.r
+        if len(args) >= 7:
+            target, obj_type, _extra, attr, val, unit = args[0], args[1], args[2], args[3], args[4], args[5]
+        else:
+            target = args[0] if len(args) > 0 else ""
+            obj_type = args[1] if len(args) > 1 else ""
+            attr = args[2] if len(args) > 2 else ""
+            val = args[3] if len(args) > 3 else ""
+            unit = args[4] if len(args) > 4 else ""
         r = self._msi_rpc(
             "mod_avu",
             {"action": "rm", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
             as_admin=True,
         )
         if r["status"] != 0:
-            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+            return self._err(r["status"], *args)
         self._fire_post_avu_pep("rm", obj_type, target, attr, val, unit)
-        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+        return self._ok(*args)
+
+    def delayExec(self, delay_spec: str, rule_body: str, recovery: str = "") -> Dict[str, Any]:
+        r = self._msi_rpc(
+            "delay_exec",
+            {"delay_spec": str(delay_spec), "rule_body": str(rule_body)},
+            as_admin=False,
+        )
+        if r["status"] != 0:
+            return self._err(r["status"], delay_spec, rule_body, recovery)
+        return self._ok(delay_spec, rule_body, recovery)
+
+    def msiGetValByKey(self, kvp: Any, key: str, out_val: str = "") -> Dict[str, Any]:
+        k = str(key)
+        val = ""
+        if isinstance(kvp, irods_types.KeyValPair):
+            val = str(kvp.as_dict().get(k, ""))
+        elif isinstance(kvp, dict):
+            val = str(kvp.get(k, ""))
+        return self._ok(kvp, key, val)
+
+    def applyAllRules(self, rule_text: str, *rest: Any) -> Dict[str, Any]:
+        try:
+            self._irl.exec_text(str(rule_text), self, self._rei)
+        except Exception:
+            pass
+        return self._ok(rule_text, *rest)
 
     def msiSudoGroupAdd(
         self,
@@ -717,7 +751,7 @@ class Callback:
         # Attach group metadata from policy_kvp (category, subcategory, schema_id, description, etc.)
         kv_dict: Dict[str, str] = {}
         if isinstance(policy_kvp, irods_types.KeyValPair):
-            kv_dict = dict(policy_kvp._items)
+            kv_dict = policy_kvp.as_dict()
         elif isinstance(policy_kvp, dict):
             kv_dict = {str(k): str(v) for k, v in policy_kvp.items()}
         for k, v in kv_dict.items():

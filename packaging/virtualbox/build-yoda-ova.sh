@@ -74,24 +74,25 @@ resolve_vbox_ostype() {
     return 0
   fi
   local available
-  available="$(VBoxManage list ostypes 2>/dev/null | awk '/^ID:/{print $2}')"
+  # VirtualBox 7.2+ prints "ID / Description: <ID> -- <Desc>"; <= 7.1 prints "ID: <ID>"
+  available="$(VBoxManage list ostypes 2>/dev/null | awk '/^ID \/ Description:/{print $4} /^ID:/{print $2}')"
   for cand in $OSTYPE_CANDIDATES; do
     if echo "$available" | grep -qx "$cand"; then
       echo "$cand"
       return 0
     fi
   done
-  # Fallback: first matching Linux/RedHat/Oracle ostype for the target arch
+  # Fallback: first matching Linux/RedHat/Oracle/Fedora/Debian/Ubuntu ostype for the target arch
   local pat="_64$"
   [ "$ROCKY_ARCH" = "aarch64" ] && pat="arm64|ARM64"
   local match
-  match="$(echo "$available" | grep -E "$pat" | grep -iE 'redhat|oracle|rocky|linux' | head -n 1 || true)"
+  match="$(echo "$available" | grep -E "$pat" | grep -iE 'redhat|oracle|rocky|fedora|linux|debian|ubuntu' | head -n 1 || true)"
   if [ -n "$match" ]; then
     echo "$match"
     return 0
   fi
   echo "Error: could not find a compatible VirtualBox guest OS type for $ARCH." >&2
-  echo "Run 'VBoxManage list ostypes | grep -i -B1 -A2 arm' and pass --ostype <ID>." >&2
+  echo "Run 'VBoxManage list ostypes | grep -i arm' and pass --ostype <ID>." >&2
   exit 1
 }
 
@@ -193,7 +194,11 @@ echo "[4/6] Creating VirtualBox VM '$VM_NAME' (ostype=$VBOX_OSTYPE)..."
 VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
 VBoxManage unregistervm "$VM_NAME" --delete 2>/dev/null || true
 
-VBoxManage createvm --name "$VM_NAME" --ostype "$VBOX_OSTYPE" --default --register
+CREATEVM_ARGS=(--name "$VM_NAME" --ostype "$VBOX_OSTYPE" --default --register)
+if [ "$ROCKY_ARCH" = "aarch64" ]; then
+  CREATEVM_ARGS+=(--platform-architecture=arm)
+fi
+VBoxManage createvm "${CREATEVM_ARGS[@]}"
 VBoxManage modifyvm "$VM_NAME" \
   --memory "$RAM_MB" \
   --cpus "$CPUS" \

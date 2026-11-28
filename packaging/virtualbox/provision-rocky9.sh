@@ -53,6 +53,7 @@ if curl -fsSL "$TARBALL_URL" -o /tmp/irods-ng.tar.gz 2>/dev/null; then
   rm -rf /tmp/irods-ng.tar.gz "$STAGE"
 else
   echo "[irods-ng] No release tarball found; building from source ($IRODS_NG_REPO @ $IRODS_NG_REF)"
+  rm -rf /root/.rustup /root/.cargo /tmp/irods-ng-src
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
   export PATH="/root/.cargo/bin:$PATH"
   git clone --depth 1 --branch "$IRODS_NG_REF" "$IRODS_NG_REPO" /tmp/irods-ng-src
@@ -120,12 +121,14 @@ CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets \
   /opt/irods-ng/bin/rods-ctrl migrate --zone-name tempZone --admin-user rods
 
 # 6. Install stock unmodified Yoda ruleset + Python 3.12 virtualenv
+rm -rf /opt/irods-ng/yoda-ruleset
 git clone --depth 1 "$YODA_RULESET_REPO" /opt/irods-ng/yoda-ruleset
 python3.12 -m venv /opt/irods-ng/venv
 /opt/irods-ng/venv/bin/pip install --upgrade pip
 /opt/irods-ng/venv/bin/pip install requests orjson jsonschema lxml python-irodsclient flask gunicorn
 
 # 7. Install stock Yoda Portal (Flask app served via Gunicorn behind Apache HTTPS :443)
+rm -rf /opt/irods-ng/yoda-portal
 git clone --depth 1 "$YODA_PORTAL_REPO" /opt/irods-ng/yoda-portal
 if [ -f /opt/irods-ng/yoda-portal/requirements.txt ]; then
   grep -vE '^(mod-wsgi|mod_wsgi)' /opt/irods-ng/yoda-portal/requirements.txt >/tmp/yoda-portal-req.txt

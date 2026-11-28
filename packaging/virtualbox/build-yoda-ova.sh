@@ -28,12 +28,14 @@ DISK_MB=20480
 SSH_PORT=2222
 SSH_USER="yoda"
 SSH_PASS="yoda"
+OSTYPE_OVERRIDE=""
 DRY_RUN=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --arch)     ARCH="$2"; shift 2 ;;
     --name)     VM_NAME="$2"; shift 2 ;;
+    --ostype)   OSTYPE_OVERRIDE="$2"; shift 2 ;;
     --ram)      RAM_MB="$2"; shift 2 ;;
     --cpus)     CPUS="$2"; shift 2 ;;
     --disk-mb)  DISK_MB="$2"; shift 2 ;;
@@ -50,13 +52,13 @@ done
 case "$ARCH" in
   arm64|aarch64)
     ROCKY_ARCH="aarch64"
-    VBOX_OSTYPE="RedHat_arm64"
-    VBOX_GFX="qemu"
+    OSTYPE_CANDIDATES="RedHat9_arm64 Oracle9_arm64 RedHat_arm64 Oracle_arm64 Linux_arm64 Fedora_arm64 Debian_arm64 Ubuntu_arm64"
+    VBOX_GFX="vmsvga"
     OVA_FILE="$OUTDIR/${VM_NAME}-arm64.ova"
     ;;
   x86_64|amd64)
     ROCKY_ARCH="x86_64"
-    VBOX_OSTYPE="RedHat_64"
+    OSTYPE_CANDIDATES="RedHat9_64 RedHat_64 Oracle9_64 Linux_64"
     VBOX_GFX="vmsvga"
     OVA_FILE="$OUTDIR/${VM_NAME}-x86_64.ova"
     ;;
@@ -65,6 +67,33 @@ case "$ARCH" in
     exit 1
     ;;
 esac
+
+resolve_vbox_ostype() {
+  if [ -n "$OSTYPE_OVERRIDE" ]; then
+    echo "$OSTYPE_OVERRIDE"
+    return 0
+  fi
+  local available
+  available="$(VBoxManage list ostypes 2>/dev/null | awk '/^ID:/{print $2}')"
+  for cand in $OSTYPE_CANDIDATES; do
+    if echo "$available" | grep -qx "$cand"; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  # Fallback: first matching Linux/RedHat/Oracle ostype for the target arch
+  local pat="_64$"
+  [ "$ROCKY_ARCH" = "aarch64" ] && pat="arm64|ARM64"
+  local match
+  match="$(echo "$available" | grep -E "$pat" | grep -iE 'redhat|oracle|rocky|linux' | head -n 1 || true)"
+  if [ -n "$match" ]; then
+    echo "$match"
+    return 0
+  fi
+  echo "Error: could not find a compatible VirtualBox guest OS type for $ARCH." >&2
+  echo "Run 'VBoxManage list ostypes | grep -i -B1 -A2 arm' and pass --ostype <ID>." >&2
+  exit 1
+}
 
 ROCKY_URL="https://dl.rockylinux.org/pub/rocky/9/images/${ROCKY_ARCH}/Rocky-9-GenericCloud-Base.latest.${ROCKY_ARCH}.qcow2"
 QCOW2_PATH="$WORKDIR/rocky9-${ROCKY_ARCH}.qcow2"
@@ -75,7 +104,7 @@ SEED_ISO="$WORKDIR/cidata.iso"
 
 mkdir -p "$WORKDIR" "$OUTDIR" "$SEED_DIR"
 
-echo "=== Building VirtualBox OVA for macOS ($ARCH / $VBOX_OSTYPE) ==="
+echo "=== Building VirtualBox OVA for macOS ($ARCH) ==="
 echo "  VM Name:  $VM_NAME"
 echo "  Output:   $OVA_FILE"
 echo "  Image:    $ROCKY_URL"
@@ -142,6 +171,8 @@ for tool in VBoxManage curl qemu-img; do
   fi
 done
 
+VBOX_OSTYPE="$(resolve_vbox_ostype)"
+
 # 2. Download Rocky Linux 9 GenericCloud qcow2 & convert to VDI
 if [ ! -f "$QCOW2_PATH" ]; then
   echo "[2/6] Downloading Rocky Linux 9 (${ROCKY_ARCH}) cloud image..."
@@ -158,11 +189,11 @@ rm -f "$RAW_PATH"
 VBoxManage modifymedium disk "$VDI_PATH" --resize "$DISK_MB"
 
 # 3. Create & configure VirtualBox VM (macOS Apple Silicon & Intel compatible)
-echo "[4/6] Creating VirtualBox VM '$VM_NAME' ($VBOX_OSTYPE)..."
+echo "[4/6] Creating VirtualBox VM '$VM_NAME' (ostype=$VBOX_OSTYPE)..."
 VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
 VBoxManage unregistervm "$VM_NAME" --delete 2>/dev/null || true
 
-VBoxManage createvm --name "$VM_NAME" --ostype "$VBOX_OSTYPE" --register
+VBoxManage createvm --name "$VM_NAME" --ostype "$VBOX_OSTYPE" --default --register
 VBoxManage modifyvm "$VM_NAME" \
   --memory "$RAM_MB" \
   --cpus "$CPUS" \
@@ -170,7 +201,6 @@ VBoxManage modifyvm "$VM_NAME" \
   --graphicscontroller "$VBOX_GFX" \
   --vram 32 \
   --audio-enabled off \
-  --usb off \
   --rtcuseutc on \
   --nic1 nat \
   --natpf1 "ssh,tcp,127.0.0.1,${SSH_PORT},,22" \
@@ -179,9 +209,20 @@ VBoxManage modifyvm "$VM_NAME" \
   --natpf1 "irods,tcp,127.0.0.1,1247,,1247" \
   --natpf1 "rods-ctrl,tcp,127.0.0.1,8080,,8080"
 
-VBoxManage storagectl "$VM_NAME" --name "SATA" --add sata --controller IntelAhci --portcount 2
-VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$VDI_PATH"
-VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 1 --device 0 --type dvddrive --medium "$SEED_ISO"
+# Reuse default storage controller created by --default (prefer VirtioSCSI or SATA), or create one
+STORAGE_CTL="$(VBoxManage showvminfo "$VM_NAME" --machinereadable \
+  | awk -F= '/^storagecontrollername[0-9]+=/{gsub(/"/, "", $2); print $2}' \
+  | grep -iE 'virtio|sata' | head -n 1 || true)"
+if [ -z "$STORAGE_CTL" ]; then
+  STORAGE_CTL="$(VBoxManage showvminfo "$VM_NAME" --machinereadable \
+    | awk -F= '/^storagecontrollername0=/{gsub(/"/, "", $2); print $2}')"
+fi
+if [ -z "$STORAGE_CTL" ]; then
+  STORAGE_CTL="SATA"
+  VBoxManage storagectl "$VM_NAME" --name "$STORAGE_CTL" --add sata --controller IntelAhci --portcount 2
+fi
+VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 0 --device 0 --type hdd --medium "$VDI_PATH"
+VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 1 --device 0 --type dvddrive --medium "$SEED_ISO"
 
 # 4. Boot VM headless & wait for cloud-init provisioning to finish
 echo "[5/6] Booting VM headless and waiting for Rocky Linux 9 provisioning..."
@@ -219,7 +260,7 @@ for _ in $(seq 1 60); do
   VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -q 'VMState="poweroff"' && break
   sleep 2
 done
-VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 1 --device 0 --type dvddrive --medium emptydrive
+VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 1 --device 0 --type dvddrive --medium emptydrive
 
 rm -f "$OVA_FILE"
 VBoxManage export "$VM_NAME" --ovf20 -o "$OVA_FILE" \

@@ -688,27 +688,97 @@ class Callback:
         self._fire_post_avu_pep("rm", obj_type, target, attr, val, unit)
         return self._ok(target, obj_type, attr, val, unit, policy_kvp)
 
-    def msiSudoGroupAdd(self, group_name: str, initial_user: str = "", policy_kvp: Any = "") -> Dict[str, Any]:
-        self._msi_rpc("sudo_group_add", {"group_name": str(group_name)}, as_admin=True)
-        if initial_user:
-            self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": str(initial_user)}, as_admin=True)
-        return self._ok(group_name, initial_user, policy_kvp)
+    def msiSudoGroupAdd(
+        self,
+        group_name: str,
+        initial_attr: str = "",
+        initial_val: str = "",
+        initial_unit: str = "",
+        policy_kvp: Any = "",
+    ) -> Dict[str, Any]:
+        gname = str(group_name)
+        r = self._msi_rpc("sudo_group_add", {"group_name": gname}, as_admin=True)
+        if r["status"] != 0:
+            return self._err(r["status"], group_name, initial_attr, initial_val, initial_unit, policy_kvp)
+
+        # Attach initial AVU (e.g. manager = user#zone) and add manager as group member
+        if initial_attr and initial_val:
+            self._msi_rpc(
+                "mod_avu",
+                {"action": "add", "obj_type": "-u", "target": gname, "attr": str(initial_attr), "val": str(initial_val), "unit": str(initial_unit)},
+                as_admin=True,
+            )
+            if str(initial_attr) == "manager":
+                mgr_user = str(initial_val).split("#", 1)[0]
+                self._msi_rpc("sudo_group_member_add", {"group_name": gname, "user_name": mgr_user}, as_admin=True)
+
+        # Attach group metadata from policy_kvp (category, subcategory, schema_id, description, etc.)
+        kv_dict: Dict[str, str] = {}
+        if isinstance(policy_kvp, irods_types.KeyValPair):
+            kv_dict = dict(policy_kvp._items)
+        elif isinstance(policy_kvp, dict):
+            kv_dict = {str(k): str(v) for k, v in policy_kvp.items()}
+        for k, v in kv_dict.items():
+            if v:
+                self._msi_rpc(
+                    "mod_avu",
+                    {"action": "set", "obj_type": "-u", "target": gname, "attr": str(k), "val": str(v), "unit": ""},
+                    as_admin=True,
+                )
+
+        # Provision Yoda research / deposit workspace + matching read-* and vault-* groups & collections
+        zone = getattr(getattr(getattr(self._rei, "rsComm", None), "clientUser", None), "rodsZone", "tempZone") or "tempZone"
+        if gname.startswith(("research-", "deposit-")):
+            suffix = gname.split("-", 1)[1]
+            home_coll = f"/{zone}/home/{gname}"
+            self._msi_rpc("coll_create", {"path": home_coll, "recurse": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": home_coll, "access": "inherit", "principal": "", "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": home_coll, "access": "own", "principal": gname, "recursive": True}, as_admin=True)
+
+            ro_group = f"read-{suffix}"
+            self._msi_rpc("sudo_group_add", {"group_name": ro_group}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": home_coll, "access": "read", "principal": ro_group, "recursive": True}, as_admin=True)
+
+            vault_group = f"vault-{suffix}"
+            vault_coll = f"/{zone}/home/{vault_group}"
+            self._msi_rpc("sudo_group_add", {"group_name": vault_group}, as_admin=True)
+            if kv_dict.get("category"):
+                self._msi_rpc(
+                    "mod_avu",
+                    {"action": "set", "obj_type": "-u", "target": vault_group, "attr": "category", "val": kv_dict["category"], "unit": ""},
+                    as_admin=True,
+                )
+            self._msi_rpc("coll_create", {"path": vault_coll, "recurse": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": vault_coll, "access": "read", "principal": gname, "recursive": True}, as_admin=True)
+            self._msi_rpc("set_acl", {"path": vault_coll, "access": "read", "principal": ro_group, "recursive": True}, as_admin=True)
+
+        return self._ok(group_name, initial_attr, initial_val, initial_unit, policy_kvp)
 
     def msiSudoGroupRemove(self, group_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
         self._msi_rpc("sudo_group_remove", {"group_name": str(group_name)}, as_admin=True)
         return self._ok(group_name, policy_kvp)
 
     def msiSudoGroupMemberAdd(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
-        self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": str(user_name)}, as_admin=True)
+        uname = str(user_name).split("#", 1)[0]
+        self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": uname}, as_admin=True)
         return self._ok(group_name, user_name, policy_kvp)
 
     def msiSudoGroupMemberRemove(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
-        self._msi_rpc("sudo_group_member_remove", {"group_name": str(group_name), "user_name": str(user_name)}, as_admin=True)
+        uname = str(user_name).split("#", 1)[0]
+        self._msi_rpc("sudo_group_member_remove", {"group_name": str(group_name), "user_name": uname}, as_admin=True)
         return self._ok(group_name, user_name, policy_kvp)
 
-    def msiSudoUserAdd(self, user_name: str, initial_pass: str = "", zone: str = "", policy_kvp: Any = "") -> Dict[str, Any]:
-        self._msi_rpc("sudo_user_add", {"user_name": str(user_name)}, as_admin=True)
-        return self._ok(user_name, initial_pass, zone, policy_kvp)
+    def msiSudoUserAdd(
+        self,
+        user_name: str,
+        initial_attr: str = "",
+        initial_val: str = "",
+        initial_unit: str = "",
+        policy_kvp: Any = "",
+    ) -> Dict[str, Any]:
+        uname = str(user_name).split("#", 1)[0]
+        self._msi_rpc("sudo_user_add", {"user_name": uname}, as_admin=True)
+        return self._ok(user_name, initial_attr, initial_val, initial_unit, policy_kvp)
 
     # --- UU Vault Microservices (delegated to rods-mover via rods-ctrl) ---
     def msi_stat_vault(self, resc_id: str, path: str, out_type: str = "", out_size: str = "") -> Dict[str, Any]:

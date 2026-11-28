@@ -302,6 +302,23 @@ class Callback:
             par, base = "/", p
         return self._ok(path, par, base)
 
+    def uuGetBaseGroup(self, group_name: str, base_group: str = "") -> Dict[str, Any]:
+        g = str(group_name)
+        resolved = g
+        if g.startswith("vault-"):
+            suffix = g[len("vault-"):]
+            for prefix in ("research-", "deposit-", "intake-"):
+                cand = f"{prefix}{suffix}"
+                rows, _ = self._exec_genquery1(
+                    [(901, 0)],
+                    [(901, f"= '{cand}'")],
+                    max_rows=1,
+                )
+                if rows:
+                    resolved = cand
+                    break
+        return self._ok(group_name, resolved)
+
     def iiFolderLockChange(self, root_coll: str, lock_it: str, status: str = "") -> Dict[str, Any]:
         """Fast native implementation of Yoda's iiFolderLockChange (sets/removes org_lock
         on root_coll, all descendant collections & data objects, and ancestor collections).

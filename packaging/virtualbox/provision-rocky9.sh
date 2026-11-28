@@ -20,7 +20,10 @@ IRODS_NG_REPO="${IRODS_NG_REPO:-https://github.com/rwiermerstudio/irods-ng.git}"
 IRODS_NG_REF="${IRODS_NG_REF:-main}"
 YODA_RULESET_REPO="${YODA_RULESET_REPO:-https://github.com/UtrechtUniversity/yoda-ruleset.git}"
 YODA_PORTAL_REPO="${YODA_PORTAL_REPO:-https://github.com/UtrechtUniversity/yoda-portal.git}"
-DAVRODS_IMAGE="${DAVRODS_IMAGE:-ghcr.io/utrechtuniversity/yoda-davrods:development}"
+DAVRODS_IMAGE="${DAVRODS_IMAGE:-ghcr.io/utrechtuniversity/davrods:development}"
+
+# Stop any running services from a previous provisioning run so binaries/secrets can be replaced cleanly
+systemctl stop rods-ctrl rods-mover rods-rule-engine yoda-portal yoda-davrods httpd 2>/dev/null || true
 
 # 1. Base OS packages: PostgreSQL 16, Python 3.12, Apache httpd, Podman (for DavRODS), build tools
 dnf -y install epel-release
@@ -121,7 +124,7 @@ CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets \
   /opt/irods-ng/bin/rods-ctrl migrate --zone-name tempZone --admin-user rods
 
 # 6. Install stock unmodified Yoda ruleset + Python 3.12 virtualenv
-rm -rf /opt/irods-ng/yoda-ruleset
+rm -rf /opt/irods-ng/yoda-ruleset /opt/irods-ng/venv
 git clone --depth 1 "$YODA_RULESET_REPO" /opt/irods-ng/yoda-ruleset
 python3.12 -m venv /opt/irods-ng/venv
 /opt/irods-ng/venv/bin/pip install --upgrade pip
@@ -379,10 +382,11 @@ for p in 22/tcp 443/tcp 1247/tcp 8080/tcp 8446/tcp; do
 done
 firewall-cmd --reload || true
 
-# Enable & start all services
+# Enable & restart all services so newly rotated credentials/configs are loaded
 systemctl daemon-reload
-systemctl enable --now rods-mover rods-rule-engine rods-ctrl yoda-portal httpd
-systemctl enable yoda-davrods
+systemctl enable rods-mover rods-rule-engine rods-ctrl yoda-portal httpd yoda-davrods
+systemctl restart rods-mover rods-rule-engine rods-ctrl yoda-portal httpd
+systemctl restart yoda-davrods || true
 
 # 11. Bootstrap default irodsResc + Yoda demo users (researcher/test, datamanager/test)
 sleep 3

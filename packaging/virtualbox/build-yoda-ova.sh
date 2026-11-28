@@ -1,0 +1,237 @@
+#!/usr/bin/env bash
+# Build a portable VirtualBox (.ova) appliance running Rocky Linux 9 + Yoda + DavRODS + irods-ng.
+# Designed to run on macOS VirtualBox (both Apple Silicon arm64 via VirtualBox 7.1+ and Intel x86_64)
+# as well as Linux hosts with VirtualBox installed.
+#
+# Usage:
+#   ./packaging/virtualbox/build-yoda-ova.sh [--arch arm64|x86_64] [--ram 4096] [--cpus 2] [--dry-run]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+WORKDIR="${WORKDIR:-$REPO_ROOT/dist/vbox-build}"
+OUTDIR="${OUTDIR:-$REPO_ROOT/dist}"
+
+HOST_OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in
+  arm64|aarch64) DEFAULT_ARCH="arm64" ;;
+  x86_64|amd64)  DEFAULT_ARCH="x86_64" ;;
+  *) echo "Unsupported host arch: $HOST_ARCH"; exit 1 ;;
+esac
+
+ARCH="$DEFAULT_ARCH"
+VM_NAME="yoda-irods-ng-rocky9"
+RAM_MB=4096
+CPUS=2
+DISK_MB=20480
+SSH_PORT=2222
+SSH_USER="yoda"
+SSH_PASS="yoda"
+DRY_RUN=0
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --arch)     ARCH="$2"; shift 2 ;;
+    --name)     VM_NAME="$2"; shift 2 ;;
+    --ram)      RAM_MB="$2"; shift 2 ;;
+    --cpus)     CPUS="$2"; shift 2 ;;
+    --disk-mb)  DISK_MB="$2"; shift 2 ;;
+    --ssh-port) SSH_PORT="$2"; shift 2 ;;
+    --dry-run)  DRY_RUN=1; shift ;;
+    -h|--help)
+      sed -n '2,9p' "$0"
+      exit 0
+      ;;
+    *) echo "Unknown flag: $1"; exit 1 ;;
+  esac
+done
+
+case "$ARCH" in
+  arm64|aarch64)
+    ROCKY_ARCH="aarch64"
+    VBOX_OSTYPE="RedHat_arm64"
+    VBOX_GFX="qemu"
+    OVA_FILE="$OUTDIR/${VM_NAME}-arm64.ova"
+    ;;
+  x86_64|amd64)
+    ROCKY_ARCH="x86_64"
+    VBOX_OSTYPE="RedHat_64"
+    VBOX_GFX="vmsvga"
+    OVA_FILE="$OUTDIR/${VM_NAME}-x86_64.ova"
+    ;;
+  *)
+    echo "Error: --arch must be arm64 or x86_64 (got '$ARCH')"
+    exit 1
+    ;;
+esac
+
+ROCKY_URL="https://dl.rockylinux.org/pub/rocky/9/images/${ROCKY_ARCH}/Rocky-9-GenericCloud-Base.latest.${ROCKY_ARCH}.qcow2"
+QCOW2_PATH="$WORKDIR/rocky9-${ROCKY_ARCH}.qcow2"
+RAW_PATH="$WORKDIR/rocky9-${ROCKY_ARCH}.raw"
+VDI_PATH="$WORKDIR/${VM_NAME}-${ROCKY_ARCH}.vdi"
+SEED_DIR="$WORKDIR/seed"
+SEED_ISO="$WORKDIR/cidata.iso"
+
+mkdir -p "$WORKDIR" "$OUTDIR" "$SEED_DIR"
+
+echo "=== Building VirtualBox OVA for macOS ($ARCH / $VBOX_OSTYPE) ==="
+echo "  VM Name:  $VM_NAME"
+echo "  Output:   $OVA_FILE"
+echo "  Image:    $ROCKY_URL"
+
+# 1. Generate cloud-init NoCloud seed (meta-data + user-data embedding provision-rocky9.sh)
+PROVISION_B64="$(base64 < "$SCRIPT_DIR/provision-rocky9.sh" | tr -d '\n')"
+
+cat >"$SEED_DIR/meta-data" <<EOF
+instance-id: ${VM_NAME}-${ROCKY_ARCH}
+local-hostname: yoda-irods-ng
+EOF
+
+cat >"$SEED_DIR/user-data" <<EOF
+#cloud-config
+hostname: yoda-irods-ng
+ssh_pwauth: true
+disable_root: false
+users:
+  - name: ${SSH_USER}
+    gecos: Yoda Appliance Admin
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    groups: wheel
+    shell: /bin/bash
+    lock_passwd: false
+    plain_text_passwd: ${SSH_PASS}
+write_files:
+  - path: /usr/local/sbin/provision-rocky9.sh
+    permissions: '0755'
+    encoding: b64
+    content: ${PROVISION_B64}
+runcmd:
+  - [ /usr/local/sbin/provision-rocky9.sh ]
+EOF
+
+echo "[1/6] Creating cloud-init seed ISO ($SEED_ISO)..."
+rm -f "$SEED_ISO"
+if [ "$HOST_OS" = "Darwin" ]; then
+  hdiutil makehybrid -o "$SEED_ISO" -hfs -joliet -iso -default-volume-name cidata "$SEED_DIR" >/dev/null
+elif command -v genisoimage >/dev/null 2>&1; then
+  genisoimage -output "$SEED_ISO" -volid cidata -joliet -rock "$SEED_DIR/user-data" "$SEED_DIR/meta-data" >/dev/null 2>&1
+elif command -v mkisofs >/dev/null 2>&1; then
+  mkisofs -output "$SEED_ISO" -volid cidata -joliet -rock "$SEED_DIR/user-data" "$SEED_DIR/meta-data" >/dev/null 2>&1
+elif command -v xorriso >/dev/null 2>&1; then
+  xorriso -as mkisofs -o "$SEED_ISO" -V cidata -J -R "$SEED_DIR/user-data" "$SEED_DIR/meta-data" >/dev/null 2>&1
+else
+  echo "Error: need hdiutil (macOS), genisoimage, mkisofs, or xorriso to create cidata.iso"
+  exit 1
+fi
+
+if [ "$DRY_RUN" = "1" ]; then
+  echo "[DRY-RUN] Generated $SEED_DIR/user-data, $SEED_DIR/meta-data, and $SEED_ISO"
+  echo "[DRY-RUN] Skipping Rocky Linux download, VBoxManage VM creation, and OVA export."
+  exit 0
+fi
+
+# Check required host tools
+for tool in VBoxManage curl qemu-img; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "Error: '$tool' not found on PATH."
+    if [ "$HOST_OS" = "Darwin" ]; then
+      echo "  Install on macOS: brew install --cask virtualbox && brew install qemu"
+    fi
+    exit 1
+  fi
+done
+
+# 2. Download Rocky Linux 9 GenericCloud qcow2 & convert to VDI
+if [ ! -f "$QCOW2_PATH" ]; then
+  echo "[2/6] Downloading Rocky Linux 9 (${ROCKY_ARCH}) cloud image..."
+  curl -fL --progress-bar "$ROCKY_URL" -o "$QCOW2_PATH"
+else
+  echo "[2/6] Reusing cached $QCOW2_PATH"
+fi
+
+echo "[3/6] Converting qcow2 -> VDI (${DISK_MB} MiB)..."
+rm -f "$RAW_PATH" "$VDI_PATH"
+qemu-img convert -f qcow2 -O raw "$QCOW2_PATH" "$RAW_PATH"
+VBoxManage convertfromraw "$RAW_PATH" "$VDI_PATH" --format VDI
+rm -f "$RAW_PATH"
+VBoxManage modifymedium disk "$VDI_PATH" --resize "$DISK_MB"
+
+# 3. Create & configure VirtualBox VM (macOS Apple Silicon & Intel compatible)
+echo "[4/6] Creating VirtualBox VM '$VM_NAME' ($VBOX_OSTYPE)..."
+VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
+VBoxManage unregistervm "$VM_NAME" --delete 2>/dev/null || true
+
+VBoxManage createvm --name "$VM_NAME" --ostype "$VBOX_OSTYPE" --register
+VBoxManage modifyvm "$VM_NAME" \
+  --memory "$RAM_MB" \
+  --cpus "$CPUS" \
+  --firmware efi \
+  --graphicscontroller "$VBOX_GFX" \
+  --vram 32 \
+  --audio-enabled off \
+  --usb off \
+  --rtcuseutc on \
+  --nic1 nat \
+  --natpf1 "ssh,tcp,127.0.0.1,${SSH_PORT},,22" \
+  --natpf1 "yoda-portal,tcp,127.0.0.1,8443,,443" \
+  --natpf1 "davrods,tcp,127.0.0.1,8446,,8446" \
+  --natpf1 "irods,tcp,127.0.0.1,1247,,1247" \
+  --natpf1 "rods-ctrl,tcp,127.0.0.1,8080,,8080"
+
+VBoxManage storagectl "$VM_NAME" --name "SATA" --add sata --controller IntelAhci --portcount 2
+VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 0 --device 0 --type hdd --medium "$VDI_PATH"
+VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 1 --device 0 --type dvddrive --medium "$SEED_ISO"
+
+# 4. Boot VM headless & wait for cloud-init provisioning to finish
+echo "[5/6] Booting VM headless and waiting for Rocky Linux 9 provisioning..."
+VBoxManage startvm "$VM_NAME" --type headless
+
+echo "      Waiting for SSH on 127.0.0.1:${SSH_PORT} and /var/lib/irods-ng/provisioned..."
+DEADLINE=$(( $(date +%s) + 1800 ))
+while true; do
+  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+    echo "Error: timed out waiting for guest provisioning (30 min)."
+    exit 1
+  fi
+  if command -v sshpass >/dev/null 2>&1; then
+    if sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+         -o ConnectTimeout=5 -p "$SSH_PORT" "${SSH_USER}@127.0.0.1" \
+         "test -f /var/lib/irods-ng/provisioned" 2>/dev/null; then
+      echo "      Guest provisioning complete!"
+      break
+    fi
+  else
+    # Fallback without sshpass: check rods-ctrl /healthz on forwarded port 8080
+    if curl -sf http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
+      echo "      rods-ctrl /healthz is UP — waiting 15s for final cloud-init flush..."
+      sleep 15
+      break
+    fi
+  fi
+  sleep 10
+done
+
+# 5. Clean shutdown, detach cloud-init ISO, and export portable OVA
+echo "[6/6] Shutting down VM and exporting OVA -> $OVA_FILE ..."
+VBoxManage controlvm "$VM_NAME" acpipowerbutton
+for _ in $(seq 1 60); do
+  VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -q 'VMState="poweroff"' && break
+  sleep 2
+done
+VBoxManage storageattach "$VM_NAME" --storagectl "SATA" --port 1 --device 0 --type dvddrive --medium emptydrive
+
+rm -f "$OVA_FILE"
+VBoxManage export "$VM_NAME" --ovf20 -o "$OVA_FILE" \
+  --vsys 0 \
+  --product "Yoda + DavRODS + irods-ng (Rocky Linux 9)" \
+  --vendor "irods-ng" \
+  --description "Rocky Linux 9 VirtualBox appliance running Yoda Portal, DavRODS WebDAV, and irods-ng."
+
+shasum -a 256 "$OVA_FILE" > "${OVA_FILE}.sha256"
+echo "=== DONE ==="
+echo "  OVA:      $OVA_FILE"
+echo "  SHA-256:  $(cat "${OVA_FILE}.sha256")"
+echo ""
+echo "Import into macOS VirtualBox:"
+echo "  File -> Import Appliance -> $OVA_FILE"

@@ -202,7 +202,8 @@ pub(super) async fn handle_exec_rule(
     let rule_text = xml_tag(xml, "myRule").unwrap_or_default();
     let session_token = sign_payload(&claims, &state.ctrl_sk).unwrap_or_default();
 
-    let Some(ref engine_url) = state.rule_engine_url else {
+    let (engine_client, engine_base) = state.pep.engine_http();
+    let Some(engine_base) = engine_base else {
         let err = build_rerror_xml(SYS_INTERNAL_ERR, "rule engine not configured");
         write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", &err, &[]).await?;
         return Ok(());
@@ -219,9 +220,8 @@ pub(super) async fn handle_exec_rule(
         session_token,
     };
 
-    let resp = state
-        .http
-        .post(format!("{}/v1/exec_rule", engine_url.trim_end_matches('/')))
+    let resp = engine_client
+        .post(format!("{engine_base}/v1/exec_rule"))
         .json(&payload)
         .send()
         .await;
@@ -413,6 +413,20 @@ pub(super) async fn handle_mod_avu(
             .await?;
         }
         _ => {}
+    }
+
+    if attr == "org_lock" {
+        match op.as_str() {
+            "add" | "adda" | "set" => state.pep.lock_cache.add_lock(&val),
+            "rm" | "rmi" => {
+                if !val.is_empty() {
+                    state.pep.lock_cache.remove_lock(&val);
+                } else {
+                    let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                }
+            }
+            _ => {}
+        }
     }
 
     state

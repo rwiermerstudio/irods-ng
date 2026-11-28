@@ -48,8 +48,53 @@ from irl import IRLEngine, IRLFail  # noqa: E402
 from pep_proxies import PepDenied, build_pep_rule_args  # noqa: E402
 
 
+import signal
+import socket
+import urllib3.connection
+import urllib3.connectionpool
+
+
+class _UnixHTTPConnection(urllib3.connection.HTTPConnection):
+    def __init__(self, socket_path: str, timeout: float = 30.0) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = socket_path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        sock.connect(self._socket_path)
+        self.sock = sock
+
+
+class _UnixHTTPConnectionPool(urllib3.connectionpool.HTTPConnectionPool):
+    def __init__(self, socket_path: str, maxsize: int = 32, timeout: float = 30.0) -> None:
+        self._socket_path = socket_path
+        super().__init__("localhost", maxsize=maxsize, timeout=timeout)
+
+    def _new_conn(self) -> _UnixHTTPConnection:
+        return _UnixHTTPConnection(self._socket_path, timeout=self.timeout.connect_timeout or 30.0)
+
+
+class _UnixSocketHTTPAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, socket_path: str, pool_maxsize: int = 32) -> None:
+        self._socket_path = socket_path
+        self._uds_pool = _UnixHTTPConnectionPool(socket_path, maxsize=pool_maxsize)
+        super().__init__(pool_connections=1, pool_maxsize=pool_maxsize)
+
+    def get_connection(self, url: str, proxies: Any = None) -> Any:
+        return self._uds_pool
+
+    def get_connection_with_tls_context(self, request: Any, verify: Any, proxies: Any = None, cert: Any = None) -> Any:
+        return self._uds_pool
+
+
 class _ThreadLocalHTTP:
     def __init__(self) -> None:
+        self._local = threading.local()
+        self._uds_path: Optional[str] = None
+
+    def configure_uds(self, sock_path: str) -> None:
+        self._uds_path = sock_path
         self._local = threading.local()
 
     def session(self) -> requests.Session:
@@ -59,6 +104,8 @@ class _ThreadLocalHTTP:
             adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
             s.mount("http://", adapter)
             s.mount("https://", adapter)
+            if self._uds_path:
+                s.mount("http+unix://", _UnixSocketHTTPAdapter(self._uds_path, pool_maxsize=32))
             self._local.session = s
         return s
 
@@ -755,7 +802,19 @@ def main() -> int:
     ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
     ap.add_argument("--ctrl-url", default=os.environ.get("RODS_CTRL_URL", "http://127.0.0.1:8080"))
     ap.add_argument("--ruleset-dir", default=os.environ.get("YODA_RULESET_DIR", "/etc/irods/yoda-ruleset"))
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("RODS_RULE_ENGINE_WORKERS", "1")),
+        help="Number of pre-forked worker processes (default: 1; >1 scales across CPU cores)",
+    )
     args = ap.parse_args()
+
+    ctrl_url_effective = args.ctrl_url
+    if ctrl_url_effective.startswith("unix://"):
+        _HTTP.configure_uds(ctrl_url_effective[len("unix://"):])
+        ctrl_url_effective = "http+unix://localhost"
+    args.ctrl_url = ctrl_url_effective
 
     py_rules, irl_engine = load_stock_yoda_ruleset(args.ruleset_dir)
     registered_peps, pep_version = _discover_peps(py_rules, irl_engine)
@@ -889,8 +948,10 @@ def main() -> int:
                     },
                 )
 
+    sock_path_to_clean: Optional[str] = None
     if args.bind.startswith("unix://"):
         sock_path = args.bind[len("unix://"):]
+        sock_path_to_clean = sock_path
         if os.path.exists(sock_path):
             os.unlink(sock_path)
         os.makedirs(os.path.dirname(sock_path) or ".", exist_ok=True)
@@ -904,13 +965,59 @@ def main() -> int:
                 self.server_port = 0
 
         srv = _ThreadingUnixHTTPServer(sock_path, Handler)
-        print(f"[rods-rule-engine] Listening on unix://{sock_path} -> ctrl {args.ctrl_url}", flush=True)
+        os.chmod(sock_path, 0o600)
+        print(
+            f"[rods-rule-engine] Listening on unix://{sock_path} (workers={args.workers}) -> ctrl {args.ctrl_url}",
+            flush=True,
+        )
     else:
         host, port_s = args.bind.rsplit(":", 1)
         port = int(port_s)
         srv = http.server.ThreadingHTTPServer((host, port), Handler)
-        print(f"[rods-rule-engine] Listening on {host}:{port} -> ctrl {args.ctrl_url}", flush=True)
-    srv.serve_forever()
+        print(
+            f"[rods-rule-engine] Listening on {host}:{port} (workers={args.workers}) -> ctrl {args.ctrl_url}",
+            flush=True,
+        )
+
+    workers = max(1, int(args.workers))
+    if workers > 1 and hasattr(os, "fork"):
+        child_pids: List[int] = []
+        for _ in range(workers):
+            pid = os.fork()
+            if pid == 0:
+                _HTTP._local = threading.local()
+                try:
+                    srv.serve_forever()
+                except KeyboardInterrupt:
+                    pass
+                os._exit(0)
+            child_pids.append(pid)
+
+        def _shutdown(_sig: int, _frame: Any) -> None:
+            for cpid in child_pids:
+                try:
+                    os.kill(cpid, signal.SIGTERM)
+                except OSError:
+                    pass
+            if sock_path_to_clean and os.path.exists(sock_path_to_clean):
+                try:
+                    os.unlink(sock_path_to_clean)
+                except OSError:
+                    pass
+            sys.exit(0)
+
+        signal.signal(signal.SIGTERM, _shutdown)
+        signal.signal(signal.SIGINT, _shutdown)
+        for cpid in child_pids:
+            try:
+                os.waitpid(cpid, 0)
+            except InterruptedError:
+                pass
+    else:
+        try:
+            srv.serve_forever()
+        except KeyboardInterrupt:
+            pass
     return 0
 
 

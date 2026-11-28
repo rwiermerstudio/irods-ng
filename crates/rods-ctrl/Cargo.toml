@@ -12,6 +12,8 @@ chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 md-5.workspace = true
 quick-xml.workspace = true
 rand.workspace = true

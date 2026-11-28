@@ -76,6 +76,8 @@ enum Command {
         irods_tls_key: Option<String>,
         #[arg(long, env = "RODS_RULE_ENGINE_URL")]
         rule_engine_url: Option<String>,
+        #[arg(long, env = "RODS_INTERNAL_UDS")]
+        internal_uds: Option<String>,
         #[arg(long, env = "DATABASE_URL")]
         database_url: String,
         #[arg(long, env = "RODS_DB_MAX_CONNS", default_value_t = 50)]
@@ -1497,6 +1499,7 @@ async fn main() -> Result<()> {
             irods_tls_cert,
             irods_tls_key,
             rule_engine_url,
+            internal_uds,
             database_url,
             db_max_conns,
             ctrl_private_key,
@@ -1528,6 +1531,9 @@ async fn main() -> Result<()> {
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
             let pep = pep::PepDispatcher::new(rule_engine_url.clone(), peps_enabled);
+            if let Ok(locks_loaded) = pep.lock_cache.refresh_from_db(&pool).await {
+                info!(locks_loaded, "Hydrated Yoda org_lock fast-path cache");
+            }
             if rule_engine_url.is_some() && peps_enabled {
                 match pep.reload_from_engine().await {
                     Ok(_) => {}
@@ -1574,6 +1580,43 @@ async fn main() -> Result<()> {
                             .await
                     {
                         tracing::error!(error = %e, "native iRODS protocol listener failed");
+                    }
+                });
+            }
+
+            if let Some(uds_path) = internal_uds {
+                let uds_path = uds_path.trim_start_matches("unix://").to_string();
+                let _ = std::fs::remove_file(&uds_path);
+                if let Some(parent) = std::path::Path::new(&uds_path).parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let uds_listener = tokio::net::UnixListener::bind(&uds_path)
+                    .with_context(|| format!("bind internal UDS at {uds_path}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600));
+                }
+                let uds_app = Router::new()
+                    .route("/healthz", get(healthz))
+                    .route("/v1/query", post(query::execute_query))
+                    .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
+                    .route("/v1/internal/msi", post(internal_api::internal_msi))
+                    .with_state(state.clone());
+                info!(uds = %uds_path, "starting rods-ctrl internal UDS listener");
+                tokio::spawn(async move {
+                    loop {
+                        let Ok((stream, _)) = uds_listener.accept().await else {
+                            continue;
+                        };
+                        let svc = hyper_util::service::TowerToHyperService::new(uds_app.clone());
+                        tokio::spawn(async move {
+                            let io = hyper_util::rt::TokioIo::new(stream);
+                            let _ = hyper::server::conn::http1::Builder::new()
+                                .keep_alive(true)
+                                .serve_connection(io, svc)
+                                .await;
+                        });
                     }
                 });
             }

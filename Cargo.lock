@@ -2986,6 +2986,8 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "hex",
+ "hyper",
+ "hyper-util",
  "md-5 0.10.6",
  "quick-xml 0.36.2",
  "rand 0.8.8",

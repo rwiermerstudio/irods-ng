@@ -452,6 +452,19 @@ pub async fn internal_msi(
                 }
                 _ => {}
             }
+            if attr == "org_lock" {
+                match action.as_str() {
+                    "add" | "adda" | "set" => state.pep.lock_cache.add_lock(&val),
+                    "rm" | "rmi" => {
+                        if !val.is_empty() {
+                            state.pep.lock_cache.remove_lock(&val);
+                        } else {
+                            let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             Ok(Json(InternalMsiResp {
                 status: 0,
                 data: serde_json::json!({}),

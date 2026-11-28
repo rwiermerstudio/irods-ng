@@ -85,6 +85,8 @@ pub(super) enum WireFormat {
 pub(super) struct OpenFile {
     pub object_id: Uuid,
     pub replica_id: Uuid,
+    pub logical_path: String,
+    pub resc_name: String,
     pub physical_path: String,
     pub mover_url: String,
     pub offset: u64,
@@ -142,6 +144,39 @@ impl ConnState {
             WireFormat::Native
         } else {
             WireFormat::Xml
+        }
+    }
+
+    /// Build a base `PepContext` with a freshly signed short-lived session token.
+    /// Only called inside `PepDispatcher::check_pre` / `fire_post` closures, so
+    /// unregistered PEPs never pay the cost of signing a token or allocating strings.
+    pub(super) fn base_pep_ctx(&self, state: &AppState) -> crate::pep::PepContext {
+        let is_admin = self.claims.as_ref().map(|c| c.is_admin).unwrap_or(false);
+        let session_token = self
+            .claims
+            .as_ref()
+            .and_then(|c| rods_core::sign_payload(c, &state.ctrl_sk).ok())
+            .unwrap_or_default();
+        crate::pep::PepContext {
+            client_user: self.client_user.clone(),
+            client_zone: if self.client_zone.is_empty() {
+                state.zone_name.clone()
+            } else {
+                self.client_zone.clone()
+            },
+            proxy_user: if self.proxy_user.is_empty() {
+                self.client_user.clone()
+            } else {
+                self.proxy_user.clone()
+            },
+            proxy_zone: if self.proxy_zone.is_empty() {
+                state.zone_name.clone()
+            } else {
+                self.proxy_zone.clone()
+            },
+            is_admin,
+            session_token,
+            ..Default::default()
         }
     }
 }

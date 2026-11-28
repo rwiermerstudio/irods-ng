@@ -5,6 +5,7 @@ mod internal_api;
 mod irods;
 mod irods_native;
 mod irods_wire;
+mod pep;
 mod query;
 mod repl;
 mod resc;
@@ -114,6 +115,7 @@ pub(crate) struct AppState {
     pub query_max_limit: i64,
     pub auth: std::sync::Arc<dyn auth::AuthProvider>,
     pub resc_cache: resc::RescCache,
+    pub pep: std::sync::Arc<pep::PepDispatcher>,
 }
 
 #[derive(Debug)]
@@ -1522,6 +1524,28 @@ async fn main() -> Result<()> {
             let ctrl_vk = ctrl_sk.verifying_key();
             let mover_vk = verifying_key_from_b64(&mover_public_key)?;
 
+            let peps_enabled = std::env::var("RODS_PEPS_ENABLED")
+                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+                .unwrap_or(true);
+            let pep = pep::PepDispatcher::new(rule_engine_url.clone(), peps_enabled);
+            if rule_engine_url.is_some() && peps_enabled {
+                match pep.reload_from_engine().await {
+                    Ok(_) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "initial PEP manifest fetch failed; will retry in background");
+                        let pep_bg = pep.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..10 {
+                                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                                if pep_bg.reload_from_engine().await.is_ok() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+
             let state = AppState {
                 pool,
                 ctrl_sk,
@@ -1535,6 +1559,7 @@ async fn main() -> Result<()> {
                 query_max_limit,
                 auth: std::sync::Arc::new(auth::DefaultAuthProvider),
                 resc_cache: resc::RescCache::new(),
+                pep,
             };
 
             if let Some(irods_addr) = irods_bind {
@@ -1583,6 +1608,7 @@ async fn main() -> Result<()> {
                 .route("/v1/avus", post(add_avu).get(list_avus).delete(delete_avu))
                 .route("/v1/acls", post(acl::set_acl).get(acl::list_acls))
                 .route("/v1/query", post(query::execute_query))
+                .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
                 .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                 .route("/v1/internal/msi", post(internal_api::internal_msi))
                 .layer(TraceLayer::new_for_http())
@@ -1595,4 +1621,23 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn reload_peps_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let count = state
+        .pep
+        .reload_from_engine()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    Ok(Json(serde_json::json!({
+        "registered_peps": count,
+        "version": state.pep.manifest_version(),
+    })))
 }

@@ -37,6 +37,20 @@ pub(super) async fn handle_coll_create(
     let path = raw_path.trim_end_matches('/').to_string();
     let recursive = kvp.contains_key("recursiveOpr");
 
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::AcPreprocForCollCreate, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.coll_path = path.clone();
+            ctx.obj_path = path.clone();
+            ctx
+        })
+        .await
+    {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
+
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     let mut cur = String::new();
     let mut parent_id: Option<Uuid> = None;
@@ -130,6 +144,19 @@ pub(super) async fn handle_rm_coll(
         xml_tag(xml, "collName").unwrap_or_default()
     };
     let path = raw_path.trim_end_matches('/');
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::AcPreprocForRmColl, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.coll_path = path.to_string();
+            ctx.obj_path = path.to_string();
+            ctx
+        })
+        .await
+    {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
     let Some(cid) = sqlx::query_scalar::<_, Uuid>(
         "SELECT collection_id FROM collections WHERE path = $1",
     )

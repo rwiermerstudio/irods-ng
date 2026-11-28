@@ -301,6 +301,25 @@ pub(super) async fn handle_mod_avu(
     let val = xml_tag(xml, "arg4").unwrap_or_default();
     let unit = xml_tag(xml, "arg5").unwrap_or_default();
 
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::AcPreProcForModifyAVUMetadata, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.option = op.clone();
+            ctx.target_type = obj_type.clone();
+            ctx.obj_path = target.clone();
+            ctx.attr = attr.clone();
+            ctx.val = val.clone();
+            ctx.unit = unit.clone();
+            ctx
+        })
+        .await
+    {
+        let err = build_rerror_xml(code, &reason);
+        write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+        return Ok(());
+    }
+
     let (tkind, tid) = match obj_type.as_str() {
         "-d" | "-D" => {
             let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
@@ -396,6 +415,20 @@ pub(super) async fn handle_mod_avu(
         _ => {}
     }
 
+    state
+        .pep
+        .fire_post(crate::pep::PepId::AcPostProcForModifyAVUMetadata, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.option = op.clone();
+            ctx.target_type = obj_type.clone();
+            ctx.obj_path = target.clone();
+            ctx.attr = attr.clone();
+            ctx.val = val.clone();
+            ctx.unit = unit.clone();
+            ctx
+        })
+        .await;
+
     write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())
 }
@@ -416,8 +449,29 @@ pub(super) async fn handle_mod_acl(
     };
     let access_level = xml_tag(xml, "accessLevel").unwrap_or_default();
     let user_name = xml_tag(xml, "userName").unwrap_or_default();
+    let zone = xml_tag(xml, "zone").unwrap_or_default();
+    let recursive = xml_tag(xml, "recursiveFlag").as_deref() == Some("1");
     let path = xml_tag(xml, "path").unwrap_or_default();
     let path = path.trim_end_matches('/');
+
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::ApiModAccessControlPre, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.access_level = access_level.clone();
+            ctx.target_user = user_name.clone();
+            ctx.target_zone = zone.clone();
+            ctx.recursive = recursive;
+            ctx.path = path.to_string();
+            ctx.obj_path = path.to_string();
+            ctx
+        })
+        .await
+    {
+        let err = build_rerror_xml(code, &reason);
+        write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+        return Ok(());
+    }
 
     // Strip optional "admin:" prefix
     let perm_str = access_level.strip_prefix("admin:").unwrap_or(&access_level);

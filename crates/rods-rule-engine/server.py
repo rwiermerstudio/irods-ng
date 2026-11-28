@@ -14,6 +14,7 @@ import http.server
 import importlib
 import json
 import os
+import socketserver
 import sys
 import threading
 import time
@@ -23,12 +24,28 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
+try:
+    import orjson as _orjson
+
+    def _json_loads(raw: bytes) -> Any:
+        return _orjson.loads(raw)
+
+    def _json_dumps(obj: Any) -> bytes:
+        return _orjson.dumps(obj)
+except ImportError:
+    def _json_loads(raw: bytes) -> Any:
+        return json.loads(raw)
+
+    def _json_dumps(obj: Any) -> bytes:
+        return json.dumps(obj).encode("utf-8")
+
 ENGINE_DIR = os.path.dirname(os.path.abspath(__file__))
 if ENGINE_DIR not in sys.path:
     sys.path.insert(0, ENGINE_DIR)
 
 import irods_types  # noqa: E402
 from irl import IRLEngine, IRLFail  # noqa: E402
+from pep_proxies import PepDenied, build_pep_rule_args  # noqa: E402
 
 
 class _ThreadLocalHTTP:
@@ -81,12 +98,15 @@ class Callback:
         rei: Any,
         py_rules: Dict[str, Any],
         irl_engine: IRLEngine,
+        pep_depth: int = 0,
     ) -> None:
         self._ctrl_url = ctrl_url.rstrip("/")
         self._token = session_token
         self._rei = rei
         self._py_rules = py_rules
         self._irl = irl_engine
+        self._pep_depth = pep_depth
+        self._last_log: str = ""
         self.stdout_parts: List[str] = []
         self.stderr_parts: List[str] = []
         self._open_fds: Dict[int, Dict[str, Any]] = {}
@@ -97,6 +117,8 @@ class Callback:
         secret = os.environ.get("RODS_INTERNAL_SECRET", "")
         if secret:
             hdrs["X-Rods-Internal-Secret"] = secret
+        if self._pep_depth > 0:
+            hdrs["X-Rods-Pep-Depth"] = str(self._pep_depth)
         return hdrs
 
     def _exec_genquery1(
@@ -176,12 +198,20 @@ class Callback:
         elif target == "stderr":
             self.stderr_parts.append(s)
         elif target == "serverLog":
+            self._last_log = str(text)
             sys.stderr.write(f"[yoda-rule] {text}\n")
         return self._ok(target, text)
 
     def msiWriteRodsLog(self, msg: str, status: int = 0) -> Dict[str, Any]:
+        self._last_log = str(msg)
         sys.stderr.write(f"[rodsLog] {msg}\n")
         return self._ok(msg, status)
+
+    def msiOprDisallowed(self) -> Dict[str, Any]:
+        raise PepDenied(-130000, self._last_log or "Operation disallowed by policy")
+
+    def msiDeleteDisallowed(self) -> Dict[str, Any]:
+        raise PepDenied(-818000, self._last_log or "Delete disallowed by policy")
 
     def msiExit(self, code: Any, msg: str = "") -> Dict[str, Any]:
         raise IRLFail(int(code) if str(code).lstrip("-").isdigit() else -1, str(msg))
@@ -210,6 +240,73 @@ class Callback:
                 k, v = part.split("=", 1)
                 kvp.set(k.strip(), v.strip())
         return self._ok(inp, kvp)
+
+    def msiAddKeyVal(self, kvp: Any, key: str, val: str) -> Dict[str, Any]:
+        if not isinstance(kvp, irods_types.KeyValPair):
+            kvp = irods_types.KeyValPair()
+        kvp.set(str(key), str(val))
+        return self._ok(kvp, key, val)
+
+    def uuChopPath(self, path: str, parent: str = "", basename: str = "") -> Dict[str, Any]:
+        p = str(path).rstrip("/")
+        if "/" in p:
+            par, base = p.rsplit("/", 1)
+            par = par or "/"
+        else:
+            par, base = "/", p
+        return self._ok(path, par, base)
+
+    def iiFolderLockChange(self, root_coll: str, lock_it: str, status: str = "") -> Dict[str, Any]:
+        """Fast native implementation of Yoda's iiFolderLockChange (sets/removes org_lock
+        on root_coll, all descendant collections & data objects, and ancestor collections).
+        """
+        root = str(root_coll).rstrip("/")
+        action = "add" if str(lock_it) == "lock" else "rm"
+        attr = "org_lock"
+        # 1. Root collection itself
+        self._msi_rpc(
+            "mod_avu",
+            {"action": action, "obj_type": "-C", "target": root, "attr": attr, "val": root, "unit": ""},
+            as_admin=True,
+        )
+        # 2. Ancestor collections up to /<zone>/home
+        parts = root.split("/")
+        # parts: ['', zone, 'home', group, ...] -> ancestors from depth 4 up to len-1
+        for i in range(4, len(parts)):
+            anc = "/".join(parts[:i])
+            self._msi_rpc(
+                "mod_avu",
+                {"action": action, "obj_type": "-C", "target": anc, "attr": attr, "val": root, "unit": ""},
+                as_admin=True,
+            )
+        # 3. Descendant collections
+        try:
+            sub_colls, _ = self._exec_genquery1(
+                [[501, 1]], [[501, f"like '{root}/%'"]], max_rows=10000, as_admin=True
+            )
+            for row in sub_colls:
+                self._msi_rpc(
+                    "mod_avu",
+                    {"action": action, "obj_type": "-C", "target": row[0], "attr": attr, "val": root, "unit": ""},
+                    as_admin=True,
+                )
+            # 4. Data objects in root and descendants
+            objs_here, _ = self._exec_genquery1(
+                [[501, 1], [403, 1]], [[501, f"= '{root}'"]], max_rows=10000, as_admin=True
+            )
+            objs_sub, _ = self._exec_genquery1(
+                [[501, 1], [403, 1]], [[501, f"like '{root}/%'"]], max_rows=10000, as_admin=True
+            )
+            for row in objs_here + objs_sub:
+                self._msi_rpc(
+                    "mod_avu",
+                    {"action": action, "obj_type": "-d", "target": f"{row[0]}/{row[1]}", "attr": attr, "val": root, "unit": ""},
+                    as_admin=True,
+                )
+        except Exception as e:
+            sys.stderr.write(f"[rods-rule-engine] iiFolderLockChange tree error: {e}\n")
+            return self._ok(root_coll, lock_it, "1")
+        return self._ok(root_coll, lock_it, "0")
 
     # --- Object / Collection / Stat / Access ---
     def msiGetObjType(self, path: str, out_type: str = "") -> Dict[str, Any]:
@@ -356,9 +453,52 @@ class Callback:
         return self._ok(json_inp)
 
     # --- AVU Metadata ---
+    def _fire_pre_avu_pep(
+        self, action: str, obj_type: str, target: str, attr: str, val: str, unit: str = ""
+    ) -> Optional[int]:
+        if self._pep_depth >= 4:
+            return None
+        fn = self._py_rules.get("py_acPreProcForModifyAVUMetadata")
+        if fn is None:
+            return None
+        self._pep_depth += 1
+        try:
+            fn([str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei)
+            return None
+        except PepDenied as d:
+            return d.code
+        except IRLFail as f:
+            return f.code
+        except AssertionError:
+            return -130000
+        except Exception as e:
+            sys.stderr.write(f"[rods-rule-engine] pre-AVU PEP error ({attr} on {target}): {e}\n")
+            return -1097000
+        finally:
+            self._pep_depth -= 1
+
+    def _fire_post_avu_pep(
+        self, action: str, obj_type: str, target: str, attr: str, val: str, unit: str = ""
+    ) -> None:
+        if self._pep_depth >= 4:
+            return
+        fn = self._py_rules.get("py_acPostProcForModifyAVUMetadata")
+        if fn is None:
+            return
+        self._pep_depth += 1
+        try:
+            fn([str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei)
+        except Exception as e:
+            sys.stderr.write(f"[rods-rule-engine] post-AVU PEP error ({attr} on {target}): {e}\n")
+        finally:
+            self._pep_depth -= 1
+
     def msiModAVUMetadata(
         self, obj_type: str, target: str, action: str, attr: str, val: str, unit: str = ""
     ) -> Dict[str, Any]:
+        err_code = self._fire_pre_avu_pep(action, obj_type, target, attr, val, unit)
+        if err_code is not None:
+            return self._err(err_code, obj_type, target, action, attr, val, unit)
         r = self._msi_rpc(
             "mod_avu",
             {
@@ -372,24 +512,37 @@ class Callback:
         )
         if r["status"] != 0:
             return self._err(r["status"], obj_type, target, action, attr, val, unit)
+        self._fire_post_avu_pep(action, obj_type, target, attr, val, unit)
         return self._ok(obj_type, target, action, attr, val, unit)
 
     def msiSetKeyValuePairsToObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
         pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
         for k, v in pairs.items():
+            err_code = self._fire_pre_avu_pep("set", obj_type, target, k, v, "")
+            if err_code is not None:
+                return self._err(err_code, kvp, target, obj_type)
             self._msi_rpc("mod_avu", {"action": "set", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+            self._fire_post_avu_pep("set", obj_type, target, k, v, "")
         return self._ok(kvp, target, obj_type)
 
     def msiAssociateKeyValuePairsToObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
         pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
         for k, v in pairs.items():
+            err_code = self._fire_pre_avu_pep("add", obj_type, target, k, v, "")
+            if err_code is not None:
+                return self._err(err_code, kvp, target, obj_type)
             self._msi_rpc("mod_avu", {"action": "add", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+            self._fire_post_avu_pep("add", obj_type, target, k, v, "")
         return self._ok(kvp, target, obj_type)
 
     def msiRemoveKeyValuePairsFromObj(self, kvp: Any, target: str, obj_type: str) -> Dict[str, Any]:
         pairs = kvp.as_dict() if isinstance(kvp, irods_types.KeyValPair) else {}
         for k, v in pairs.items():
+            err_code = self._fire_pre_avu_pep("rm", obj_type, target, k, v, "")
+            if err_code is not None:
+                return self._err(err_code, kvp, target, obj_type)
             self._msi_rpc("mod_avu", {"action": "rm", "obj_type": obj_type, "target": target, "attr": k, "val": v, "unit": ""})
+            self._fire_post_avu_pep("rm", obj_type, target, k, v, "")
         return self._ok(kvp, target, obj_type)
 
     def msi_atomic_apply_metadata_operations(self, json_inp: str, out_err: str = "") -> Dict[str, Any]:
@@ -427,6 +580,7 @@ class Callback:
         )
         if r["status"] != 0:
             return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        self._fire_post_avu_pep("add", obj_type, target, attr, val, unit)
         return self._ok(target, obj_type, attr, val, unit, policy_kvp)
 
     def msiSudoObjMetaSet(
@@ -439,6 +593,7 @@ class Callback:
         )
         if r["status"] != 0:
             return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        self._fire_post_avu_pep("set", obj_type, target, attr, val, unit)
         return self._ok(target, obj_type, attr, val, unit, policy_kvp)
 
     def msiSudoObjMetaRemove(
@@ -451,6 +606,7 @@ class Callback:
         )
         if r["status"] != 0:
             return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
+        self._fire_post_avu_pep("rm", obj_type, target, attr, val, unit)
         return self._ok(target, obj_type, attr, val, unit, policy_kvp)
 
     def msiSudoGroupAdd(self, group_name: str, initial_user: str = "", policy_kvp: Any = "") -> Dict[str, Any]:
@@ -580,6 +736,20 @@ def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine
     return py_rules, irl_engine
 
 
+def _discover_peps(py_rules: Dict[str, Any], irl_engine: IRLEngine) -> Tuple[List[str], str]:
+    """Return sorted list of registered PEP hook names (pep_*, py_ac*, ac*) and version hash."""
+    names = set()
+    for k in py_rules:
+        if k.startswith("pep_") or k.startswith("py_ac") or (k.startswith("ac") and len(k) > 2 and k[2].isupper()):
+            names.add(k)
+    for k in irl_engine.rules:
+        if k.startswith("pep_") or (k.startswith("ac") and len(k) > 2 and k[2].isupper()):
+            names.add(k)
+    sorted_names = sorted(names)
+    digest = hashlib.sha256(",".join(sorted_names).encode("utf-8")).hexdigest()[:16]
+    return sorted_names, digest
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Stock Yoda Rule Engine daemon for rods-ng")
     ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
@@ -588,8 +758,8 @@ def main() -> int:
     args = ap.parse_args()
 
     py_rules, irl_engine = load_stock_yoda_ruleset(args.ruleset_dir)
-    host, port_s = args.bind.rsplit(":", 1)
-    port = int(port_s)
+    registered_peps, pep_version = _discover_peps(py_rules, irl_engine)
+    print(f"[rods-rule-engine] Registered {len(registered_peps)} PEP hooks (rev={pep_version})", flush=True)
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -598,7 +768,7 @@ def main() -> int:
             pass
 
         def _send_json(self, code: int, obj: Any) -> None:
-            body = json.dumps(obj).encode("utf-8")
+            body = _json_dumps(obj)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -607,18 +777,83 @@ def main() -> int:
 
         def do_GET(self) -> None:
             if self.path == "/healthz":
-                self._send_json(200, {"status": "ok", "py_rules": len(py_rules), "irl_rules": len(irl_engine.rules)})
+                self._send_json(200, {
+                    "status": "ok",
+                    "py_rules": len(py_rules),
+                    "irl_rules": len(irl_engine.rules),
+                    "peps": len(registered_peps),
+                })
+                return
+            if self.path == "/v1/peps":
+                self._send_json(200, {"peps": registered_peps, "version": pep_version})
                 return
             self._send_json(404, {"error": "not found"})
 
+        def _handle_exec_pep(self, req: Dict[str, Any]) -> None:
+            pep_name = str(req.get("pep", ""))
+            fn = py_rules.get(pep_name)
+            if fn is None:
+                self._send_json(200, {"allowed": True, "code": 0, "reason": ""})
+                return
+
+            rei = _make_rei(
+                client_user=req.get("client_user", "rods"),
+                client_zone=req.get("client_zone", "tempZone"),
+                proxy_user=req.get("proxy_user", req.get("client_user", "rods")),
+                proxy_zone=req.get("proxy_zone", req.get("client_zone", "tempZone")),
+                is_admin=bool(req.get("is_admin", False)),
+            )
+            rei._collection = {"name": str(req.get("coll_path") or req.get("obj_path") or "")}
+            rei._data_object = {
+                "object_path": str(req.get("obj_path", "")),
+                "write_flag": int(req.get("write_flag", 0)),
+                "data_size": int(req.get("data_size", 0)),
+                "resc_name": str(req.get("resc_name", "")),
+            }
+            rei._operation_type = int(req.get("opr_type", 0))
+
+            cb = Callback(
+                ctrl_url=args.ctrl_url,
+                session_token=req.get("session_token", ""),
+                rei=rei,
+                py_rules=py_rules,
+                irl_engine=irl_engine,
+                pep_depth=int(req.get("pep_depth", 1)),
+            )
+            rule_args = build_pep_rule_args(pep_name, req, rei)
+            try:
+                fn(rule_args, cb, rei)
+                self._send_json(200, {"allowed": True, "code": 0, "reason": ""})
+            except PepDenied as d:
+                self._send_json(200, {"allowed": False, "code": d.code, "reason": d.reason})
+            except IRLFail as f:
+                self._send_json(200, {"allowed": False, "code": f.code, "reason": f.msg or cb._last_log})
+            except AssertionError:
+                self._send_json(200, {
+                    "allowed": False,
+                    "code": -130000,
+                    "reason": cb._last_log or f"{pep_name} denied operation",
+                })
+            except Exception as e:
+                tb = traceback.format_exc()
+                sys.stderr.write(f"[rods-rule-engine] PEP {pep_name} error: {e}\n{tb}\n")
+                self._send_json(200, {
+                    "allowed": False,
+                    "code": -1097000,
+                    "reason": str(e),
+                })
+
         def do_POST(self) -> None:
-            if self.path != "/v1/exec_rule":
+            if self.path not in ("/v1/exec_rule", "/v1/exec_pep"):
                 self._send_json(404, {"error": "not found"})
                 return
             clen = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(clen)
             try:
-                req = json.loads(raw)
+                req = _json_loads(raw)
+                if self.path == "/v1/exec_pep":
+                    self._handle_exec_pep(req)
+                    return
                 rei = _make_rei(
                     client_user=req.get("client_user", "rods"),
                     client_zone=req.get("client_zone", "tempZone"),
@@ -654,8 +889,27 @@ def main() -> int:
                     },
                 )
 
-    srv = http.server.ThreadingHTTPServer((host, port), Handler)
-    print(f"[rods-rule-engine] Listening on {host}:{port} -> ctrl {args.ctrl_url}", flush=True)
+    if args.bind.startswith("unix://"):
+        sock_path = args.bind[len("unix://"):]
+        if os.path.exists(sock_path):
+            os.unlink(sock_path)
+        os.makedirs(os.path.dirname(sock_path) or ".", exist_ok=True)
+
+        class _ThreadingUnixHTTPServer(socketserver.ThreadingUnixStreamServer):
+            allow_reuse_address = True
+
+            def server_bind(self) -> None:
+                super().server_bind()
+                self.server_name = "localhost"
+                self.server_port = 0
+
+        srv = _ThreadingUnixHTTPServer(sock_path, Handler)
+        print(f"[rods-rule-engine] Listening on unix://{sock_path} -> ctrl {args.ctrl_url}", flush=True)
+    else:
+        host, port_s = args.bind.rsplit(":", 1)
+        port = int(port_s)
+        srv = http.server.ThreadingHTTPServer((host, port), Handler)
+        print(f"[rods-rule-engine] Listening on {host}:{port} -> ctrl {args.ctrl_url}", flush=True)
     srv.serve_forever()
     return 0
 

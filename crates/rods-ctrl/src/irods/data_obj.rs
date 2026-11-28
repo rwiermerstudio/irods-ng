@@ -212,6 +212,41 @@ pub(super) async fn handle_data_obj_open(
     };
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
     let writable = is_create || (open_flags & 0x3) != 0 || (open_flags & 0x40) != 0;
+    let is_creating = is_create || (open_flags & 0x40) != 0;
+
+    if is_creating {
+        if let crate::pep::PepDecision::Deny { code, reason } = state
+            .pep
+            .check_pre(crate::pep::PepId::ApiDataObjCreatePre, 0, || {
+                let mut ctx = conn.base_pep_ctx(state);
+                ctx.obj_path = path.clone();
+                ctx.open_flags = open_flags;
+                ctx.write_flag = 1;
+                ctx.cond_input = kvp.clone();
+                ctx
+            })
+            .await
+        {
+            write_api_err(stream, conn, code, &reason).await?;
+            return Ok(());
+        }
+    } else if writable {
+        if let crate::pep::PepDecision::Deny { code, reason } = state
+            .pep
+            .check_pre(crate::pep::PepId::AcPreprocForDataObjOpen, 0, || {
+                let mut ctx = conn.base_pep_ctx(state);
+                ctx.obj_path = path.clone();
+                ctx.open_flags = open_flags;
+                ctx.write_flag = 1;
+                ctx.cond_input = kvp.clone();
+                ctx
+            })
+            .await
+        {
+            write_api_err(stream, conn, code, &reason).await?;
+            return Ok(());
+        }
+    }
 
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
         write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
@@ -385,6 +420,8 @@ pub(super) async fn handle_data_obj_open(
         OpenFile {
             object_id,
             replica_id,
+            logical_path: path.trim_end_matches('/').to_string(),
+            resc_name: resc_hint.unwrap_or("irodsResc").to_string(),
             physical_path,
             mover_url,
             offset: 0,
@@ -596,6 +633,29 @@ pub(super) async fn handle_data_obj_close(
                 .bind(f.object_id)
                 .execute(&state.pool)
                 .await?;
+
+            state
+                .pep
+                .fire_post(crate::pep::PepId::AcPostProcForPut, 0, || {
+                    let mut ctx = conn.base_pep_ctx(state);
+                    ctx.obj_path = f.logical_path.clone();
+                    ctx.physical_path = f.physical_path.clone();
+                    ctx.resc_name = f.resc_name.clone();
+                    ctx.data_size = final_size;
+                    ctx
+                })
+                .await;
+            state
+                .pep
+                .fire_post(crate::pep::PepId::ResourceModifiedPost, 0, || {
+                    let mut ctx = conn.base_pep_ctx(state);
+                    ctx.obj_path = f.logical_path.clone();
+                    ctx.physical_path = f.physical_path.clone();
+                    ctx.resc_name = f.resc_name.clone();
+                    ctx.data_size = final_size;
+                    ctx
+                })
+                .await;
         }
     }
     write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
@@ -622,6 +682,18 @@ pub(super) async fn handle_data_obj_unlink(
     } else {
         xml_tag(xml, "objPath").unwrap_or_default()
     };
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::AcDataDeletePolicy, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.obj_path = path.trim_end_matches('/').to_string();
+            ctx
+        })
+        .await
+    {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
         write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
         return Ok(());
@@ -715,13 +787,29 @@ pub(super) async fn handle_data_obj_rename(
     let src = src_owned.trim_end_matches('/');
     let dst = dst_owned.trim_end_matches('/');
 
-    if let Some(cid) = sqlx::query_scalar::<_, Uuid>(
+    let src_coll_id: Option<Uuid> = sqlx::query_scalar(
         "SELECT collection_id FROM collections WHERE path = $1",
     )
     .bind(src)
     .fetch_optional(&state.pool)
-    .await?
+    .await?;
+
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::AcPreProcForObjRename, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.obj_path = src.to_string();
+            ctx.dst_path = dst.to_string();
+            ctx.opr_type = if src_coll_id.is_some() { 12 } else { 11 };
+            ctx
+        })
+        .await
     {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
+
+    if let Some(cid) = src_coll_id {
         let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
         let dst_parent_id: Option<Uuid> = if dst_parent.is_empty() {
             None
@@ -800,6 +888,19 @@ pub(super) async fn handle_data_obj_truncate(
             xml_tag(xml, "dataSize").and_then(|s| s.parse().ok()).unwrap_or(0),
         )
     };
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::ApiDataObjTruncatePre, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.obj_path = path.trim_end_matches('/').to_string();
+            ctx.data_size = new_size as i64;
+            ctx
+        })
+        .await
+    {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
     if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
         if let Some(row) = sqlx::query(
             "SELECT r.replica_id, r.physical_path, res.mover_url \
@@ -951,6 +1052,20 @@ pub(super) async fn handle_data_obj_copy(
     }
     let src = src_owned.trim_end_matches('/');
     let dst = dst_owned.trim_end_matches('/');
+
+    if let crate::pep::PepDecision::Deny { code, reason } = state
+        .pep
+        .check_pre(crate::pep::PepId::ApiDataObjCopyPre, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.obj_path = src.to_string();
+            ctx.dst_path = dst.to_string();
+            ctx
+        })
+        .await
+    {
+        write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
 
     let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) else {
         write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
@@ -1126,6 +1241,16 @@ pub(super) async fn handle_data_obj_copy(
         .bind(dst_oid)
         .execute(&state.pool)
         .await?;
+
+    state
+        .pep
+        .fire_post(crate::pep::PepId::AcPostProcForCopy, 0, || {
+            let mut ctx = conn.base_pep_ctx(state);
+            ctx.obj_path = dst.to_string();
+            ctx.data_size = data.len() as i64;
+            ctx
+        })
+        .await;
 
     write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())

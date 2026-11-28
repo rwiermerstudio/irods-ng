@@ -238,9 +238,12 @@ echo "[5/6] Booting VM headless and waiting for Rocky Linux 9 provisioning..."
 VBoxManage startvm "$VM_NAME" --type headless
 
 echo "      Waiting for SSH on 127.0.0.1:${SSH_PORT} and /var/lib/irods-ng/provisioned..."
-DEADLINE=$(( $(date +%s) + 1800 ))
+START_TS="$(date +%s)"
+DEADLINE=$(( START_TS + 1800 ))
+LAST_LOG=$START_TS
 while true; do
-  if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+  NOW="$(date +%s)"
+  if [ "$NOW" -ge "$DEADLINE" ]; then
     echo "Error: timed out waiting for guest provisioning (30 min)."
     exit 1
   fi
@@ -259,17 +262,29 @@ while true; do
       break
     fi
   fi
+  if [ $(( NOW - LAST_LOG )) -ge 30 ]; then
+    echo "      ... still provisioning ($(( (NOW - START_TS) / 60 ))m $(( (NOW - START_TS) % 60 ))s elapsed)"
+    LAST_LOG=$NOW
+  fi
   sleep 10
 done
 
 # 5. Clean shutdown, detach cloud-init ISO, and export portable OVA
 echo "[6/6] Shutting down VM and exporting OVA -> $OVA_FILE ..."
-VBoxManage controlvm "$VM_NAME" acpipowerbutton
-for _ in $(seq 1 60); do
+VBoxManage controlvm "$VM_NAME" acpipowerbutton 2>/dev/null || true
+for _ in $(seq 1 30); do
   VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -q 'VMState="poweroff"' && break
   sleep 2
 done
-VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 1 --device 0 --type dvddrive --medium emptydrive
+if ! VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -q 'VMState="poweroff"'; then
+  echo "      ACPI shutdown timed out — forcing VM poweroff..."
+  VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
+  for _ in $(seq 1 15); do
+    VBoxManage showvminfo "$VM_NAME" --machinereadable | grep -q 'VMState="poweroff"' && break
+    sleep 1
+  done
+fi
+VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 1 --device 0 --type dvddrive --medium none 2>/dev/null || true
 
 rm -f "$OVA_FILE"
 VBoxManage export "$VM_NAME" --ovf20 -o "$OVA_FILE" \

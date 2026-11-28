@@ -1,0 +1,15 @@
+# cargo-audit policy for irods-ng.
+# Only non-applicable transitive advisories with no upstream patch are ignored here.
+
+[advisories]
+ignore = [
+    # libsqlite3-sys 0.30.1 (SQLite CVE-2026-119375):
+    # Present in Cargo.lock only as an uncompiled optional dependency of sqlx 0.8.
+    # rods-ctrl compiles exclusively with the `postgres` feature (sqlx-sqlite is never built or linked).
+    "RUSTSEC-2026-0459",
+
+    # rsa 0.9.10 (Marvin Attack timing side-channel in RSA PKCS#1 v1.5 decryption):
+    # Pulled in transitively by opendal 0.59.5 -> reqsign-core 3.3.4 (upstream has not migrated to rsa 0.10).
+    # irods-ng uses Ed25519 for all capability/session tokens and never performs RSA decryption.
+    "RUSTSEC-2023-0071",
+]

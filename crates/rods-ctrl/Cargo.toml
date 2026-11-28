@@ -21,7 +21,6 @@ reqwest.workspace = true
 rods-core = { path = "../rods-core" }
 rods-genquery2 = { path = "../rods-genquery2" }
 rustls.workspace = true
-rustls-pemfile.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

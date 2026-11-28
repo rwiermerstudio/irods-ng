@@ -97,19 +97,19 @@ pub struct IrodsMsg {
 }
 
 pub fn load_tls_acceptor(cert_path: &str, key_path: &str) -> Result<TlsAcceptor> {
+    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let cert_file = std::fs::File::open(cert_path)?;
-    let mut cert_reader = std::io::BufReader::new(cert_file);
-    let certs: Vec<_> = rustls_pemfile::certs(&mut cert_reader)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
+        .map_err(|e| anyhow!("open cert {cert_path}: {e}"))?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| anyhow!("parse cert {cert_path}: {e}"))?;
     if certs.is_empty() {
         bail!("no certificates found in {cert_path}");
     }
 
-    let key_file = std::fs::File::open(key_path)?;
-    let mut key_reader = std::io::BufReader::new(key_file);
-    let key = rustls_pemfile::private_key(&mut key_reader)?
-        .ok_or_else(|| anyhow!("no private key found in {key_path}"))?;
+    let key = PrivateKeyDer::from_pem_file(key_path)
+        .map_err(|e| anyhow!("load private key {key_path}: {e}"))?;
 
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -273,25 +273,21 @@ pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag => {
                 in_tag = true;
                 content.clear();
             }
-            Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag => {
                 return Some(xml_unescape(&content));
             }
-            Ok(Event::Empty(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Empty(e)) if e.name().as_ref() == tag => {
                 return Some(String::new());
             }
             Ok(Event::Text(e)) if in_tag => {
-                if let Ok(t) = e.unescape() {
-                    content.push_str(&t);
-                } else {
-                    content.push_str(&String::from_utf8_lossy(e.as_ref()));
-                }
+                content.push_str(e.as_ref());
             }
             Ok(Event::CData(e)) if in_tag => {
-                content.push_str(&String::from_utf8_lossy(e.as_ref()));
+                content.push_str(e.as_ref());
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
@@ -309,23 +305,22 @@ pub fn xml_all_tags(xml: &str, tag: &str) -> Vec<String> {
     let mut buf = Vec::new();
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Start(e)) if e.name().as_ref() == tag => {
                 in_tag = true;
                 content.clear();
             }
-            Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag => {
                 in_tag = false;
                 out.push(xml_unescape(&content));
             }
-            Ok(Event::Empty(e)) if e.name().as_ref() == tag.as_bytes() => {
+            Ok(Event::Empty(e)) if e.name().as_ref() == tag => {
                 out.push(String::new());
             }
             Ok(Event::Text(e)) if in_tag => {
-                if let Ok(t) = e.unescape() {
-                    content.push_str(&t);
-                } else {
-                    content.push_str(&String::from_utf8_lossy(e.as_ref()));
-                }
+                content.push_str(e.as_ref());
+            }
+            Ok(Event::CData(e)) if in_tag => {
+                content.push_str(e.as_ref());
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}

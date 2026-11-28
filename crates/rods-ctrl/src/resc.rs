@@ -1,16 +1,20 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rand::seq::SliceRandom;
 use rods_core::{
-    normalize_mover_url, ModifyResourceRequest, ResourceChildRequest, ResourceInfo,
+    normalize_mover_url, ModifyResourceRequest, RebalanceResponse, ResourceChildRequest,
+    ResourceInfo,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::{authenticate, ApiError, AppState};
+
+static ROUND_ROBIN_CTR: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone)]
 pub(crate) struct RescNode {
@@ -23,7 +27,10 @@ pub(crate) struct RescNode {
 }
 
 pub(crate) fn is_coordinating_kind(kind: &str) -> bool {
-    matches!(kind, "passthru" | "random" | "replication")
+    matches!(
+        kind,
+        "passthru" | "random" | "replication" | "roundrobin" | "deferred" | "load_balanced"
+    )
 }
 
 pub(crate) fn is_leaf_kind(kind: &str) -> bool {
@@ -159,7 +166,7 @@ pub(crate) fn resolve_upload_leaf_in_tree(
             }
             None
         }
-        "random" => {
+        "random" | "deferred" | "load_balanced" => {
             let mut candidates = Vec::new();
             for child in children_sorted(nodes, root_id) {
                 if child.status == "up" {
@@ -173,6 +180,25 @@ pub(crate) fn resolve_upload_leaf_in_tree(
             }
             let mut rng = rand::thread_rng();
             candidates.choose(&mut rng).cloned()
+        }
+        "roundrobin" => {
+            let mut candidates = Vec::new();
+            for child in children_sorted(nodes, root_id) {
+                if child.status == "up" {
+                    let mut branch_visited = visited.clone();
+                    if let Some(leaf) =
+                        resolve_upload_leaf_in_tree(nodes, child.resource_id, &mut branch_visited)
+                    {
+                        candidates.push(leaf);
+                    }
+                }
+            }
+            if candidates.is_empty() {
+                None
+            } else {
+                let idx = ROUND_ROBIN_CTR.fetch_add(1, Ordering::Relaxed) % candidates.len();
+                Some(candidates.swap_remove(idx))
+            }
         }
         "replication" => {
             for child in children_sorted(nodes, root_id) {
@@ -589,11 +615,14 @@ pub(crate) async fn modify_resource_inner(
                 }
             }
         }
+        "rebalance" => {
+            let _ = rebalance_resource_inner(state, &new_name, "rods").await?;
+        }
         other => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 format!(
-                    "unsupported resource field '{other}' (expected status|host|mover_url|path|vault_path|type|kind|name|context)"
+                    "unsupported resource field '{other}' (expected status|host|mover_url|path|vault_path|type|kind|name|context|rebalance)"
                 ),
             ));
         }
@@ -611,6 +640,84 @@ pub(crate) async fn modify_resource_inner(
         parent_id,
         parent_name,
     })
+}
+
+/// iRODS 5.1 resource rebalance: iterates all objects with a good replica under `resc_name`
+/// and replicates to any active descendant leaf missing a replica, continuing past individual
+/// failures so all possible replications complete.
+pub(crate) async fn rebalance_resource_inner(
+    state: &AppState,
+    resc_name: &str,
+    actor: &str,
+) -> Result<RebalanceResponse, ApiError> {
+    let nodes = load_all_resources(&state.pool).await?;
+    let root = nodes
+        .values()
+        .find(|n| n.name == resc_name)
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("resource not found: {resc_name}"),
+            )
+        })?;
+    let mut visited = HashSet::new();
+    let mut leaves = Vec::new();
+    collect_descendant_leaves(&nodes, root.resource_id, &mut visited, &mut leaves);
+    if leaves.len() < 2 {
+        return Ok(RebalanceResponse {
+            resource_name: root.name.clone(),
+            replicated: 0,
+            failed: 0,
+            errors: Vec::new(),
+        });
+    }
+
+    let leaf_ids: Vec<Uuid> = leaves.iter().map(|l| l.resource_id).collect();
+    let object_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT DISTINCT object_id FROM replicas \
+         WHERE resource_id = ANY($1) AND status = 'good'",
+    )
+    .bind(&leaf_ids)
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut replicated = 0usize;
+    let mut failed = 0usize;
+    let mut errors = Vec::new();
+
+    for oid in object_ids {
+        for leaf in &leaves {
+            match crate::repl::replicate_object_to_leaf(state, oid, leaf, actor, false).await {
+                Ok(Some(_)) => replicated += 1,
+                Ok(None) => {}
+                Err(e) => {
+                    failed += 1;
+                    errors.push(format!("{oid} -> {}: {}", leaf.name, e.1));
+                }
+            }
+        }
+    }
+
+    Ok(RebalanceResponse {
+        resource_name: root.name.clone(),
+        replicated,
+        failed,
+        errors,
+    })
+}
+
+/// `POST /v1/resources/{name}/rebalance` (admin-only) — rebalance replicas under a resource hierarchy.
+pub(crate) async fn rebalance_resource(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<RebalanceResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let summary = rebalance_resource_inner(&state, &name, &claims.username).await?;
+    Ok(Json(summary))
 }
 
 /// Shared resource deletion logic (`iadmin rmresc` / `DELETE /v1/resources/{name}`).

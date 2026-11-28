@@ -160,6 +160,56 @@ pub(super) async fn handle_auth_plugin_json(
             "next_operation": "auth_flow_complete",
         })
         .to_string()
+    } else if scheme == "pam_interactive" {
+        // iRODS 5.1 / python-irodsclient 3.2+ multi-step PAM Interactive protocol
+        let supplied_pw = req_json
+            .get("resp")
+            .or_else(|| req_json.get("password"))
+            .or_else(|| req_json.get("a_pw"))
+            .and_then(|v| v.as_str());
+
+        if let Some(password) = supplied_pw {
+            if !state.auth.verify_password(&principal, password) {
+                write_api_err(
+                    stream,
+                    conn,
+                    CAT_INVALID_AUTHENTICATION,
+                    "pam_interactive authentication failed",
+                )
+                .await?;
+                return Ok(());
+            }
+            conn.pam_authenticated = true;
+            conn.client_user = user.clone();
+            conn.client_zone = zone.clone();
+            conn.claims = Some(SessionClaims {
+                principal_id: principal.principal_id,
+                username: user.clone(),
+                zone_name: zone.clone(),
+                is_admin: principal.is_admin(),
+                exp: Utc::now().timestamp() + 86400,
+            });
+            let mut tok = [0u8; 24];
+            rand::rngs::OsRng.fill_bytes(&mut tok);
+            let temp_pw = hex::encode(tok);
+            serde_json::json!({
+                "user_name": user,
+                "zone_name": zone,
+                "request_result": temp_pw,
+                "next_operation": "auth_flow_complete",
+                "state": "authenticated",
+            })
+            .to_string()
+        } else {
+            serde_json::json!({
+                "user_name": user,
+                "zone_name": zone,
+                "next_operation": "pam_prompt_noecho",
+                "msg": "Password: ",
+                "state": "waiting_pw",
+            })
+            .to_string()
+        }
     } else if scheme == "native" && next_op == "auth_agent_auth_request" {
         let mut ch = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut ch);

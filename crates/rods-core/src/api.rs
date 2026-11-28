@@ -293,6 +293,124 @@ pub struct TrimResponse {
     pub remaining_good_replicas: usize,
 }
 
+// --- Rule Execution & Delay Server ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRuleRequest {
+    pub rule_text: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRuleResponse {
+    pub status: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduleDelayRuleRequest {
+    pub rule_name: String,
+    pub rule_body: String,
+    #[serde(default)]
+    pub delay_seconds: i64,
+    #[serde(default)]
+    pub frequency: String, // e.g. "", "60s", "5m REPEAT FOREVER", "1h REPEAT 3 TIMES"
+    #[serde(default)]
+    pub priority: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifyDelayRuleRequest {
+    pub field: String, // priority | frequency | delay_seconds | rule_body | status
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DelayRuleInfo {
+    pub rule_exec_id: i64,
+    pub rule_name: String,
+    pub user_name: String,
+    pub exe_frequency: String,
+    pub priority: String,
+    pub exe_status: String,
+    pub next_run_at: DateTime<Utc>,
+    pub last_exe_time: String,
+    pub last_error: String,
+}
+
+// --- User-Facing Tickets (iticket) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateTicketRequest {
+    pub ticket_type: String, // read | write
+    pub logical_path: String,
+    #[serde(default)]
+    pub ticket_string: Option<String>,
+    #[serde(default)]
+    pub uses_limit: Option<i64>,
+    #[serde(default)]
+    pub write_file_limit: Option<i64>,
+    #[serde(default)]
+    pub write_byte_limit: Option<i64>,
+    #[serde(default)]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifyTicketRequest {
+    pub field: String, // uses | write-file | write-byte | expire
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TicketInfo {
+    pub ticket_id: Uuid,
+    pub ticket_string: String,
+    pub ticket_type: String,
+    pub target_kind: String,
+    pub target_path: String,
+    pub owner_name: String,
+    pub uses_limit: i64,
+    pub uses_count: i64,
+    pub write_file_limit: i64,
+    pub write_file_count: i64,
+    pub write_byte_limit: i64,
+    pub write_byte_count: i64,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+// --- Built-in Logical Quotas (iRODS 5.1) ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetLogicalQuotaRequest {
+    pub collection_path: String,
+    #[serde(default)]
+    pub max_objects: Option<i64>,
+    #[serde(default)]
+    pub max_bytes: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogicalQuotaInfo {
+    pub collection_path: String,
+    pub max_objects: Option<i64>,
+    pub max_bytes: Option<i64>,
+    pub current_objects: i64,
+    pub current_bytes: i64,
+}
+
+// --- Resource Rebalance ---
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RebalanceResponse {
+    pub resource_name: String,
+    pub replicated: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
 /// Default `rods-mover` HTTP port used when an iCommands `host:/vault/path`
 /// location omits an explicit port.
 pub const DEFAULT_MOVER_PORT: u16 = 8450;

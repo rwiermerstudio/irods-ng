@@ -11,13 +11,15 @@ use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use rods_core::{
     normalize_mover_url, parse_resc_location, AvuItem, AvuMutationRequest, CompleteUploadRequest,
-    CreateCollectionRequest, CreateGroupRequest, CreateResourceRequest, CreateUserRequest,
-    FinalizeMoverResponse, GroupInfo, GroupMemberRequest, InitiateDownloadRequest,
-    InitiateDownloadResponse, InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse,
-    ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse, ModifyResourceRequest,
-    ModifyUserRequest, MovePathRequest, QueryRequest, QueryResponse, ReplicateRequest,
-    ReplicateResponse, ResourceChildRequest, ResourceInfo, SetAclRequest, TrimRequest,
-    TrimResponse, UserInfo,
+    CreateCollectionRequest, CreateGroupRequest, CreateResourceRequest, CreateTicketRequest,
+    CreateUserRequest, DelayRuleInfo, ExecRuleRequest, ExecRuleResponse, FinalizeMoverResponse,
+    GroupInfo, GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse,
+    InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse, ListAvusResponse,
+    ListCollectionResponse, LogicalQuotaInfo, LoginRequest, LoginResponse, ModifyDelayRuleRequest,
+    ModifyResourceRequest, ModifyTicketRequest, ModifyUserRequest, MovePathRequest, QueryRequest,
+    QueryResponse, RebalanceResponse, ReplicateRequest, ReplicateResponse, ResourceChildRequest,
+    ResourceInfo, ScheduleDelayRuleRequest, SetAclRequest, SetLogicalQuotaRequest, TicketInfo,
+    TrimRequest, TrimResponse, UserInfo,
 };
 use sha2::{Digest, Sha256};
 
@@ -187,7 +189,7 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
             let kind = args[2].clone();
             let is_coordinating = matches!(
                 kind.to_ascii_lowercase().as_str(),
-                "passthru" | "random" | "replication"
+                "passthru" | "random" | "replication" | "roundrobin" | "deferred" | "load_balanced"
             );
             let (mover_url, vault_path) = if is_coordinating {
                 (String::new(), String::new())
@@ -259,8 +261,27 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
             println!("Removed resource '{}'", args[1]);
         }
         "modresc" => {
+            if args.len() >= 3 && args[2].eq_ignore_ascii_case("rebalance") {
+                let resp = check_resp(
+                    client
+                        .post(format!("{}/v1/resources/{}/rebalance", sess.endpoint, args[1]))
+                        .bearer_auth(&sess.token)
+                        .send()
+                        .await?,
+                )
+                .await?;
+                let summary: RebalanceResponse = resp.json().await?;
+                println!(
+                    "Rebalanced '{}': replicated={}, failed={}",
+                    summary.resource_name, summary.replicated, summary.failed
+                );
+                for err in summary.errors {
+                    eprintln!("  error: {err}");
+                }
+                return Ok(());
+            }
             if args.len() < 4 {
-                bail!("usage: iadmin modresc <name> <status|host|mover_url|path|vault_path|type|name|context> <value>");
+                bail!("usage: iadmin modresc <name> <status|host|mover_url|path|vault_path|type|name|context|rebalance> [value]");
             }
             let resp = check_resp(
                 client
@@ -974,15 +995,27 @@ async fn cmd_iget(args: &[String]) -> Result<()> {
 async fn cmd_irm(args: &[String]) -> Result<()> {
     let sess = load_session()?;
     let client = Client::new();
+    let mut force = false;
+    let mut targets = Vec::new();
     for a in args {
-        if a.starts_with('-') {
-            continue;
+        if a == "-f" || a == "--force" {
+            force = true;
+        } else if !a.starts_with('-') {
+            targets.push(a.as_str());
         }
+    }
+    if targets.is_empty() {
+        bail!("usage: irm [-f] <logical_path>...");
+    }
+    for a in targets {
         let logical = resolve_logical_path(a, &sess);
         check_resp(
             client
                 .delete(format!("{}/v1/objects", sess.endpoint))
-                .query(&[("path", &logical)])
+                .query(&[
+                    ("path", logical.as_str()),
+                    ("force", if force { "true" } else { "false" }),
+                ])
                 .bearer_auth(&sess.token)
                 .send()
                 .await?,
@@ -1147,8 +1180,34 @@ async fn cmd_ichmod(args: &[String]) -> Result<()> {
             positional.push(a.clone());
         }
     }
+    if positional.len() == 2
+        && matches!(
+            positional[0].to_ascii_lowercase().as_str(),
+            "inherit" | "noinherit"
+        )
+    {
+        let permission = positional[0].clone();
+        let path = resolve_logical_path(&positional[1], &sess);
+        let client = Client::new();
+        check_resp(
+            client
+                .post(format!("{}/v1/acls", sess.endpoint))
+                .bearer_auth(&sess.token)
+                .json(&SetAclRequest {
+                    path: path.clone(),
+                    principal: String::new(),
+                    permission: permission.clone(),
+                    recursive,
+                })
+                .send()
+                .await?,
+        )
+        .await?;
+        println!("Set '{permission}' on {path}");
+        return Ok(());
+    }
     if positional.len() < 3 {
-        bail!("usage: ichmod [-r] <permission> <user|group> <path>");
+        bail!("usage: ichmod [-r] <permission> <user|group> <path> | ichmod [-r] <inherit|noinherit> <collection>");
     }
     let permission = positional[0].clone();
     let principal = positional[1].clone();
@@ -1613,6 +1672,487 @@ async fn cmd_itouch(args: &[String]) -> Result<()> {
     res
 }
 
+async fn cmd_irule(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let mut delay_secs: Option<i64> = None;
+    let mut frequency = String::new();
+    let mut priority = String::new();
+    let mut rule_file: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-d" | "--delay" if i + 1 < args.len() => {
+                delay_secs = Some(args[i + 1].parse().context("invalid --delay seconds")?);
+                i += 2;
+            }
+            "--freq" | "--frequency" if i + 1 < args.len() => {
+                frequency = args[i + 1].clone();
+                if delay_secs.is_none() {
+                    delay_secs = Some(0);
+                }
+                i += 2;
+            }
+            "--priority" if i + 1 < args.len() => {
+                priority = args[i + 1].clone();
+                i += 2;
+            }
+            "-F" if i + 1 < args.len() => {
+                rule_file = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    let rule_text = if let Some(f) = rule_file {
+        fs::read_to_string(&f).with_context(|| format!("read rule file {f}"))?
+    } else if !pos.is_empty() {
+        pos[0].clone()
+    } else {
+        bail!("usage: irule [-d <delay_secs>] [--freq '<spec>'] [-F <file> | <rule_text>]");
+    };
+
+    let client = Client::new();
+    if let Some(delay) = delay_secs {
+        let info: DelayRuleInfo = check_resp(
+            client
+                .post(format!("{}/v1/rules/delay", sess.endpoint))
+                .bearer_auth(&sess.token)
+                .json(&ScheduleDelayRuleRequest {
+                    rule_name: rule_text.lines().next().unwrap_or("rule").to_string(),
+                    rule_body: rule_text,
+                    delay_seconds: delay,
+                    frequency,
+                    priority,
+                })
+                .send()
+                .await?,
+        )
+        .await?
+        .json()
+        .await?;
+        println!(
+            "Scheduled delay rule id={} (next_run={}, freq='{}')",
+            info.rule_exec_id, info.next_run_at, info.exe_frequency
+        );
+    } else {
+        let out: ExecRuleResponse = check_resp(
+            client
+                .post(format!("{}/v1/rules/exec", sess.endpoint))
+                .bearer_auth(&sess.token)
+                .json(&ExecRuleRequest {
+                    rule_text,
+                    args: pos.into_iter().skip(1).collect(),
+                })
+                .send()
+                .await?,
+        )
+        .await?
+        .json()
+        .await?;
+        if !out.stdout.is_empty() {
+            print!("{}", out.stdout);
+        }
+        if !out.stderr.is_empty() {
+            eprint!("{}", out.stderr);
+        }
+        if out.status != 0 {
+            bail!("rule exited with status {}", out.status);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_iqstat() -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    let list: Vec<DelayRuleInfo> = check_resp(
+        client
+            .get(format!("{}/v1/rules/delay", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    println!("id\tuser\tstatus\tpriority\tnext_run\tfrequency\tname");
+    for r in list {
+        println!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.rule_exec_id,
+            r.user_name,
+            r.exe_status,
+            r.priority,
+            r.next_run_at.to_rfc3339(),
+            r.exe_frequency,
+            r.rule_name
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_iqmod(args: &[String]) -> Result<()> {
+    if args.len() < 3 {
+        bail!("usage: iqmod <rule_exec_id> <priority|frequency|delay_seconds|rule_body|status> <value>");
+    }
+    let sess = load_session()?;
+    let client = Client::new();
+    let updated: DelayRuleInfo = check_resp(
+        client
+            .patch(format!("{}/v1/rules/delay/{}", sess.endpoint, args[0]))
+            .bearer_auth(&sess.token)
+            .json(&ModifyDelayRuleRequest {
+                field: args[1].clone(),
+                value: args[2].clone(),
+            })
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    println!(
+        "Modified delay rule id={} (status={}, next_run={}, freq='{}')",
+        updated.rule_exec_id, updated.exe_status, updated.next_run_at, updated.exe_frequency
+    );
+    Ok(())
+}
+
+async fn cmd_iqdel(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: iqdel <rule_exec_id>...");
+    }
+    let sess = load_session()?;
+    let client = Client::new();
+    for id in args {
+        check_resp(
+            client
+                .delete(format!("{}/v1/rules/delay/{}", sess.endpoint, id))
+                .bearer_auth(&sess.token)
+                .send()
+                .await?,
+        )
+        .await?;
+        println!("Deleted delay rule {id}");
+    }
+    Ok(())
+}
+
+async fn cmd_iticket(args: &[String]) -> Result<()> {
+    if args.is_empty() {
+        bail!("usage: iticket <create|ls|mod|delete> ...");
+    }
+    let sess = load_session()?;
+    let client = Client::new();
+    match args[0].as_str() {
+        "create" => {
+            if args.len() < 3 {
+                bail!("usage: iticket create <read|write> <logical_path> [ticket_string]");
+            }
+            let logical = resolve_logical_path(&args[2], &sess);
+            let info: TicketInfo = check_resp(
+                client
+                    .post(format!("{}/v1/tickets", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&CreateTicketRequest {
+                        ticket_type: args[1].clone(),
+                        logical_path: logical,
+                        ticket_string: args.get(3).cloned(),
+                        uses_limit: None,
+                        write_file_limit: None,
+                        write_byte_limit: None,
+                        expires_at: None,
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            println!("ticket:{}", info.ticket_string);
+        }
+        "ls" => {
+            let list: Vec<TicketInfo> = check_resp(
+                client
+                    .get(format!("{}/v1/tickets", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            for t in list {
+                println!(
+                    "{}\t{}\t{}\tuses={}/{}\twrites={}/{}\t{}",
+                    t.ticket_string,
+                    t.ticket_type,
+                    t.owner_name,
+                    t.uses_count,
+                    t.uses_limit,
+                    t.write_file_count,
+                    t.write_file_limit,
+                    t.target_path
+                );
+            }
+        }
+        "mod" => {
+            if args.len() < 4 {
+                bail!("usage: iticket mod <ticket_string> <uses|write-file|write-byte|expire> <value>");
+            }
+            check_resp(
+                client
+                    .patch(format!("{}/v1/tickets/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .json(&ModifyTicketRequest {
+                        field: args[2].clone(),
+                        value: args[3].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Modified ticket '{}'", args[1]);
+        }
+        "delete" => {
+            if args.len() < 2 {
+                bail!("usage: iticket delete <ticket_string>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/tickets/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Deleted ticket '{}'", args[1]);
+        }
+        other => bail!("unsupported iticket subcommand: {other}"),
+    }
+    Ok(())
+}
+
+async fn cmd_iquota(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let client = Client::new();
+    match args.first().map(|s| s.as_str()) {
+        Some("set") => {
+            if args.len() < 4 {
+                bail!("usage: iquota set <collection> <max_objects|none> <max_bytes|none>");
+            }
+            let coll = resolve_logical_path(&args[1], &sess);
+            let max_objects = if args[2].eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(args[2].parse()?)
+            };
+            let max_bytes = if args[3].eq_ignore_ascii_case("none") {
+                None
+            } else {
+                Some(args[3].parse()?)
+            };
+            let q: LogicalQuotaInfo = check_resp(
+                client
+                    .post(format!("{}/v1/quotas", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .json(&SetLogicalQuotaRequest {
+                        collection_path: coll,
+                        max_objects,
+                        max_bytes,
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?
+            .json()
+            .await?;
+            println!(
+                "Quota on {}: objects={}/{:?}, bytes={}/{:?}",
+                q.collection_path, q.current_objects, q.max_objects, q.current_bytes, q.max_bytes
+            );
+        }
+        Some("rm") | Some("delete") => {
+            if args.len() < 2 {
+                bail!("usage: iquota rm <collection>");
+            }
+            let coll = resolve_logical_path(&args[1], &sess);
+            check_resp(
+                client
+                    .delete(format!("{}/v1/quotas", sess.endpoint))
+                    .query(&[("path", coll.as_str())])
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed logical quota on {coll}");
+        }
+        _ => {
+            let mut req = client
+                .get(format!("{}/v1/quotas", sess.endpoint))
+                .bearer_auth(&sess.token);
+            if let Some(p) = args.first() {
+                let coll = resolve_logical_path(p, &sess);
+                req = req.query(&[("path", coll)]);
+            }
+            let list: Vec<LogicalQuotaInfo> = check_resp(req.send().await?).await?.json().await?;
+            if list.is_empty() {
+                println!("No logical quotas configured.");
+            }
+            for q in list {
+                println!(
+                    "{}\tobjects={}/{}\tbytes={}/{}",
+                    q.collection_path,
+                    q.current_objects,
+                    q.max_objects
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unlimited".into()),
+                    q.current_bytes,
+                    q.max_bytes
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "unlimited".into())
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+async fn cmd_irsync(args: &[String]) -> Result<()> {
+    let mut resource: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 2 {
+        bail!("usage: irsync [-r] [-R resource] <src | i:src> <dst | i:dst>");
+    }
+    let sess = load_session()?;
+    let client = Client::new();
+    let src = &pos[0];
+    let dst = &pos[1];
+
+    match (src.strip_prefix("i:"), dst.strip_prefix("i:")) {
+        (None, Some(remote_dst)) => {
+            // Local file -> iRODS (skip upload if SHA-256 matches existing remote replica)
+            let local_path = Path::new(src);
+            if !local_path.is_file() {
+                bail!("irsync local source must be an existing file: {src}");
+            }
+            let local_hash = sha256_file(local_path)?;
+            let remote_logical = resolve_logical_path(remote_dst, &sess);
+            if let Some((coll, name)) = remote_logical.rsplit_once('/') {
+                let coll_path = if coll.is_empty() { "/" } else { coll };
+                if let Ok(resp) = client
+                    .get(format!("{}/v1/collections/list", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .query(&[("path", coll_path)])
+                    .send()
+                    .await
+                {
+                    if let Ok(listing) = resp.json::<ListCollectionResponse>().await {
+                        if let Some(obj) = listing.objects.into_iter().find(|o| o.name == name) {
+                            if obj
+                                .replicas
+                                .iter()
+                                .any(|r| r.checksum.as_deref() == Some(local_hash.as_str()))
+                            {
+                                println!("Up-to-date (checksum match): {remote_logical}");
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            let mut put_args = vec!["-f".to_string()];
+            if let Some(r) = resource {
+                put_args.push("-R".into());
+                put_args.push(r);
+            }
+            put_args.push(src.clone());
+            put_args.push(remote_logical);
+            cmd_iput(&put_args).await
+        }
+        (Some(remote_src), None) => {
+            // iRODS -> Local file (skip download if local SHA-256 matches remote replica)
+            let remote_logical = resolve_logical_path(remote_src, &sess);
+            let local_path = Path::new(dst);
+            if local_path.is_file() {
+                let local_hash = sha256_file(local_path)?;
+                if let Some((coll, name)) = remote_logical.rsplit_once('/') {
+                    let coll_path = if coll.is_empty() { "/" } else { coll };
+                    if let Ok(resp) = client
+                        .get(format!("{}/v1/collections/list", sess.endpoint))
+                        .bearer_auth(&sess.token)
+                        .query(&[("path", coll_path)])
+                        .send()
+                        .await
+                    {
+                        if let Ok(listing) = resp.json::<ListCollectionResponse>().await {
+                            if let Some(obj) = listing.objects.into_iter().find(|o| o.name == name)
+                            {
+                                if obj
+                                    .replicas
+                                    .iter()
+                                    .any(|r| r.checksum.as_deref() == Some(local_hash.as_str()))
+                                {
+                                    println!("Up-to-date (checksum match): {dst}");
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cmd_iget(&[remote_logical, dst.clone()]).await
+        }
+        (Some(r_src), Some(r_dst)) => {
+            // iRODS -> iRODS copy
+            let mut cp_args = Vec::new();
+            if let Some(r) = resource {
+                cp_args.push("-R".into());
+                cp_args.push(r);
+            }
+            cp_args.push(r_src.to_string());
+            cp_args.push(r_dst.to_string());
+            cmd_icp(&cp_args).await
+        }
+        (None, None) => bail!("irsync requires at least one iRODS path prefixed with 'i:'"),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
@@ -1624,7 +2164,7 @@ async fn main() -> Result<()> {
     let (cmd, rest): (&str, &[String]) = if invoked == "rods-cli" {
         if raw_args.len() < 2 {
             bail!(
-                "usage: rods-cli <iinit|ienv|iexit|ipasswd|ipwd|icd|iadmin|ilsresc|iuserinfo|imkdir|ils|iput|iget|irm|imv|icp|ichksum|itouch|imeta|iquery|iquest|ichmod|irepl|itrim|irestore> [args...]\n\
+                "usage: rods-cli <iinit|ienv|iexit|ipasswd|ipwd|icd|iadmin|igroupadmin|ilsresc|iuserinfo|imkdir|ils|iput|iget|irm|imv|icp|irsync|ichksum|itouch|imeta|iquery|iquest|ichmod|irepl|itrim|irestore|irule|iqstat|iqmod|iqdel|iticket|iquota> [args...]\n\
                  (or invoke via BusyBox-style symlinks named ils, iput, iget, iadmin, etc.)"
             );
         }
@@ -1640,7 +2180,7 @@ async fn main() -> Result<()> {
         "ipasswd" => cmd_ipasswd(rest).await,
         "ipwd" => cmd_ipwd(),
         "icd" => cmd_icd(rest).await,
-        "iadmin" => cmd_iadmin(rest).await,
+        "iadmin" | "igroupadmin" => cmd_iadmin(rest).await,
         "ilsresc" => {
             let mut lr_args = vec!["lr".to_string()];
             lr_args.extend(rest.iter().cloned());
@@ -1654,6 +2194,7 @@ async fn main() -> Result<()> {
         "irm" => cmd_irm(rest).await,
         "imv" => cmd_imv(rest).await,
         "icp" => cmd_icp(rest).await,
+        "irsync" => cmd_irsync(rest).await,
         "ichksum" => cmd_ichksum(rest).await,
         "itouch" => cmd_itouch(rest).await,
         "imeta" => cmd_imeta(rest).await,
@@ -1662,6 +2203,12 @@ async fn main() -> Result<()> {
         "irepl" => cmd_irepl(rest).await,
         "itrim" => cmd_itrim(rest).await,
         "irestore" => cmd_irestore(rest).await,
+        "irule" => cmd_irule(rest).await,
+        "iqstat" => cmd_iqstat().await,
+        "iqmod" => cmd_iqmod(rest).await,
+        "iqdel" => cmd_iqdel(rest).await,
+        "iticket" => cmd_iticket(rest).await,
+        "iquota" => cmd_iquota(rest).await,
         other => bail!("unknown command: {other}"),
     }
 }

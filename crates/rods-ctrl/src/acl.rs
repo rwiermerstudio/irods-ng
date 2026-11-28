@@ -264,6 +264,34 @@ pub(crate) async fn set_acl(
     )
     .await?;
 
+    let perm_lower = req.permission.trim().to_ascii_lowercase();
+    if perm_lower == "inherit" || perm_lower == "noinherit" {
+        if target_kind != "collection" {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "inherit/noinherit can only be applied to collections".into(),
+            ));
+        }
+        let flag = if perm_lower == "inherit" { "1" } else { "" };
+        if req.recursive {
+            sqlx::query(
+                "UPDATE collections SET coll_inheritance = $1 \
+                 WHERE path = $2 OR left(path, length($2) + 1) = $2 || '/'",
+            )
+            .bind(flag)
+            .bind(&norm)
+            .execute(&state.pool)
+            .await?;
+        } else {
+            sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE collection_id = $2")
+                .bind(flag)
+                .bind(target_id)
+                .execute(&state.pool)
+                .await?;
+        }
+        return Ok(StatusCode::OK);
+    }
+
     let level = PermissionLevel::parse(&req.permission)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let subject_id = resolve_principal(&state.pool, &req.principal, &claims.zone_name).await?;
@@ -378,8 +406,11 @@ pub(crate) async fn create_group(
     Json(req): Json<CreateGroupRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    if !claims.is_admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    if !is_groupadmin_or_admin(&state.pool, &claims).await {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "admin or groupadmin required".into(),
+        ));
     }
     let group_name = req.name.trim();
     if group_name.is_empty() {
@@ -448,8 +479,11 @@ pub(crate) async fn add_group_member(
     Json(req): Json<GroupMemberRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    if !claims.is_admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    if !is_groupadmin_or_admin(&state.pool, &claims).await {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "admin or groupadmin required".into(),
+        ));
     }
     let (group_id, member_id) =
         resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
@@ -467,15 +501,18 @@ pub(crate) async fn add_group_member(
     Ok(StatusCode::OK)
 }
 
-/// `DELETE /v1/groups/members` (admin-only) — remove a member from a group.
+/// `DELETE /v1/groups/members` (admin or groupadmin) — remove a member from a group.
 pub(crate) async fn remove_group_member(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<GroupMemberRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    if !claims.is_admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    if !is_groupadmin_or_admin(&state.pool, &claims).await {
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "admin or groupadmin required".into(),
+        ));
     }
     let (group_id, member_id) =
         resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
@@ -488,6 +525,60 @@ pub(crate) async fn remove_group_member(
         .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// If `parent_coll_id` has `coll_inheritance = '1'`, copy its ACLs to the newly created
+/// child collection or data object (and propagate `coll_inheritance = '1'` to child collections).
+pub(crate) async fn inherit_parent_acls(
+    pool: &PgPool,
+    parent_coll_id: Uuid,
+    target_kind: &str,
+    target_id: Uuid,
+) {
+    let inherited: Option<String> =
+        sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE collection_id = $1")
+            .bind(parent_coll_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if inherited.as_deref() != Some("1") {
+        return;
+    }
+    if target_kind == "collection" {
+        let _ = sqlx::query(
+            "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
+        )
+        .bind(target_id)
+        .execute(pool)
+        .await;
+    }
+    let _ = sqlx::query(
+        "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
+         SELECT $1, $2, principal_id, permission_level \
+         FROM acls WHERE target_kind = 'collection' AND target_id = $3 \
+         ON CONFLICT (target_kind, target_id, principal_id) DO NOTHING",
+    )
+    .bind(target_kind)
+    .bind(target_id)
+    .bind(parent_coll_id)
+    .execute(pool)
+    .await;
+}
+
+/// Returns true if the caller is an admin or has the `groupadmin` role.
+pub(crate) async fn is_groupadmin_or_admin(pool: &PgPool, claims: &SessionClaims) -> bool {
+    if claims.is_admin {
+        return true;
+    }
+    let kind: Option<String> =
+        sqlx::query_scalar("SELECT kind FROM principals WHERE principal_id = $1")
+            .bind(claims.principal_id)
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    kind.as_deref() == Some("groupadmin")
 }
 
 /// Ensure `/<zone>/home/<username>` exists for a newly created non-group user.
@@ -591,10 +682,11 @@ pub(crate) async fn modify_user_inner(
             let normalized = match value.trim().to_ascii_lowercase().as_str() {
                 "admin" | "rodsadmin" => "admin",
                 "user" | "rodsuser" => "user",
+                "groupadmin" => "groupadmin",
                 other => {
                     return Err(ApiError(
                         StatusCode::BAD_REQUEST,
-                        format!("unsupported user type '{other}' (expected rodsuser|rodsadmin|user|admin)"),
+                        format!("unsupported user type '{other}' (expected rodsuser|rodsadmin|groupadmin|user|admin)"),
                     ));
                 }
             };

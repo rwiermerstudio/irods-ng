@@ -1,5 +1,6 @@
 mod acl;
 mod auth;
+mod delay;
 mod genquery1;
 mod internal_api;
 mod irods;
@@ -7,8 +8,10 @@ mod irods_native;
 mod irods_wire;
 mod pep;
 mod query;
+mod quota;
 mod repl;
 mod resc;
+mod tickets;
 
 use std::net::SocketAddr;
 
@@ -504,6 +507,9 @@ async fn create_collection(
                 .bind(claims.principal_id)
                 .execute(&state.pool)
                 .await?;
+                if let Some(pid) = parent_id {
+                    acl::inherit_parent_acls(&state.pool, pid, "collection", id).await;
+                }
                 id
             });
         }
@@ -669,10 +675,79 @@ async fn list_collection(
     }))
 }
 
+#[derive(Deserialize)]
+struct DeleteObjectQuery {
+    path: String,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn require_object_unlocked(pool: &PgPool, object_id: Uuid) -> Result<(), ApiError> {
+    let locked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM replicas WHERE object_id = $1 AND status IN ('intermediate', 'write_locked'))",
+    )
+    .bind(object_id)
+    .fetch_one(pool)
+    .await?;
+    if locked {
+        return Err(ApiError(
+            StatusCode::LOCKED,
+            "data object is logically locked by an active write".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn ensure_trash_collection(
+    pool: &PgPool,
+    zone_name: &str,
+    owner_id: Uuid,
+    username: &str,
+) -> Result<Uuid, ApiError> {
+    let zone_root_id: Uuid =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(format!("/{zone_name}"))
+            .fetch_one(pool)
+            .await?;
+    let segments = [
+        format!("/{zone_name}/trash"),
+        format!("/{zone_name}/trash/home"),
+        format!("/{zone_name}/trash/home/{username}"),
+    ];
+    let mut parent = zone_root_id;
+    for path in &segments {
+        if let Some(cid) =
+            sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(path)
+                .fetch_optional(pool)
+                .await?
+        {
+            parent = cid;
+        } else {
+            let cid = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+            )
+            .bind(cid)
+            .bind(parent)
+            .bind(path)
+            .bind(owner_id)
+            .execute(pool)
+            .await?;
+            parent = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(path)
+                .fetch_one(pool)
+                .await?;
+        }
+    }
+    Ok(parent)
+}
+
 async fn delete_object(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(q): Query<PathQuery>,
+    Query(q): Query<DeleteObjectQuery>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let (coll_path, name) = split_logical_path(&q.path)?;
@@ -702,6 +777,50 @@ async fn delete_object(
     )
     .await?;
 
+    require_object_unlocked(&state.pool, object_id).await?;
+
+    let obj_size: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(size_bytes), 0)::BIGINT FROM replicas WHERE object_id = $1 AND status = 'good'",
+    )
+    .bind(object_id)
+    .fetch_one(&state.pool)
+    .await?;
+
+    // Soft-delete to /<zone>/trash/home/<user> unless force=true or already in trash
+    let trash_prefix = format!("/{}/trash", claims.zone_name);
+    if !q.force && coll_path != trash_prefix && !coll_path.starts_with(&format!("{trash_prefix}/"))
+    {
+        let trash_coll_id = ensure_trash_collection(
+            &state.pool,
+            &claims.zone_name,
+            claims.principal_id,
+            &claims.username,
+        )
+        .await?;
+        let mut trash_name = name.clone();
+        let exists_in_trash: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM data_objects WHERE collection_id = $1 AND name = $2)",
+        )
+        .bind(trash_coll_id)
+        .bind(&trash_name)
+        .fetch_one(&state.pool)
+        .await?;
+        if exists_in_trash {
+            trash_name = format!("{}.{}", name, Utc::now().timestamp());
+        }
+        sqlx::query(
+            "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() \
+             WHERE object_id = $3",
+        )
+        .bind(trash_coll_id)
+        .bind(&trash_name)
+        .bind(object_id)
+        .execute(&state.pool)
+        .await?;
+        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
+        return Ok(StatusCode::NO_CONTENT);
+    }
+
     // Collect physical replicas for best-effort mover cleanup after DB deletion
     let rep_rows = sqlx::query(
         "SELECT r.replica_id, r.physical_path, res.mover_url \
@@ -726,6 +845,8 @@ async fn delete_object(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+
+    quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
 
     for r in rep_rows {
         let replica_id: Uuid = r.get("replica_id");
@@ -771,6 +892,7 @@ async fn move_path(
                 PermissionLevel::ModifyObject,
             )
             .await?;
+            require_object_unlocked(&state.pool, oid).await?;
 
             // If dst is an existing collection, move inside it keeping src_name
             let dst_is_coll: Option<Uuid> =
@@ -1124,12 +1246,25 @@ async fn initiate_upload(
     .fetch_optional(&mut *tx)
     .await?;
 
+    let is_new_object = existing_obj.is_none();
+    let delta_objects = if is_new_object { 1 } else { 0 };
+    quota::check_logical_quota_for_write(
+        &state.pool,
+        &coll_path,
+        delta_objects,
+        i64::try_from(req.size_bytes).unwrap_or(i64::MAX),
+    )
+    .await?;
+
     let object_id = match existing_obj {
         Some(id) if req.force => {
-            sqlx::query("DELETE FROM replicas WHERE object_id = $1")
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+            require_object_unlocked(&state.pool, id).await?;
+            sqlx::query(
+                "UPDATE replicas SET status = 'write_locked', modified_at = NOW() WHERE object_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
             id
         }
         Some(_) => {
@@ -1155,6 +1290,12 @@ async fn initiate_upload(
     };
 
     let replica_id = Uuid::new_v4();
+    let replica_num: i32 = sqlx::query_scalar(
+        "SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1",
+    )
+    .bind(object_id)
+    .fetch_one(&mut *tx)
+    .await?;
     let rel_physical = format!(
         "{}/{}",
         coll_path.trim_start_matches('/'),
@@ -1163,16 +1304,21 @@ async fn initiate_upload(
 
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+         VALUES ($1, $2, $3, $4, $5, 0, 'intermediate')",
     )
     .bind(replica_id)
     .bind(object_id)
     .bind(resource_id)
+    .bind(replica_num)
     .bind(&rel_physical)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
+
+    if is_new_object {
+        acl::inherit_parent_acls(&state.pool, coll_id, "object", object_id).await;
+    }
 
     let ticket_payload = CapabilityTicket {
         replica_id,
@@ -1239,6 +1385,18 @@ async fn complete_upload(
         ));
     }
 
+    // Release logical lock on overwritten siblings (mark stale)
+    let had_siblings = sqlx::query(
+        "UPDATE replicas SET status = 'stale', modified_at = NOW() \
+         WHERE object_id = $1 AND replica_id <> $2 AND status = 'write_locked'",
+    )
+    .bind(object_id)
+    .bind(receipt.replica_id)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        > 0;
+
     // Transactional outbox event for async PEPs (auditing, tiering, replication)
     let event_payload = serde_json::json!({
         "replica_id": receipt.replica_id,
@@ -1253,6 +1411,19 @@ async fn complete_upload(
         .await?;
 
     tx.commit().await?;
+
+    // Update built-in logical quota counters on monitored ancestor collections
+    if let Ok(Some(cpath)) = sqlx::query_scalar::<_, String>(
+        "SELECT c.path FROM collections c JOIN data_objects d ON d.collection_id = c.collection_id WHERE d.object_id = $1",
+    )
+    .bind(object_id)
+    .fetch_optional(&state.pool)
+    .await
+    {
+        let obj_delta = if had_siblings { 0 } else { 1 };
+        quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
+            .await;
+    }
 
     // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
     let repl_targets = resc::find_replication_targets(&state, resource_id).await?;
@@ -1799,6 +1970,8 @@ async fn main() -> Result<()> {
                 });
             }
 
+            delay::spawn_delay_server(state.clone());
+
             let app = Router::new()
                 .route("/healthz", get(healthz))
                 .route("/readyz", get(readyz))
@@ -1823,6 +1996,10 @@ async fn main() -> Result<()> {
                     "/v1/resources/{name}",
                     patch(resc::modify_resource).delete(resc::delete_resource),
                 )
+                .route(
+                    "/v1/resources/{name}/rebalance",
+                    post(resc::rebalance_resource),
+                )
                 .route("/v1/collections", post(create_collection))
                 .route("/v1/collections/list", get(list_collection))
                 .route("/v1/objects", delete(delete_object))
@@ -1839,6 +2016,29 @@ async fn main() -> Result<()> {
                 .route("/v1/avus", post(add_avu).get(list_avus).delete(delete_avu))
                 .route("/v1/acls", post(acl::set_acl).get(acl::list_acls))
                 .route("/v1/query", post(query::execute_query))
+                .route("/v1/rules/exec", post(delay::exec_rule))
+                .route(
+                    "/v1/rules/delay",
+                    post(delay::schedule_delay_rule).get(delay::list_delay_rules),
+                )
+                .route(
+                    "/v1/rules/delay/{id}",
+                    patch(delay::modify_delay_rule).delete(delay::delete_delay_rule),
+                )
+                .route(
+                    "/v1/quotas",
+                    post(quota::set_logical_quota)
+                        .get(quota::list_logical_quotas)
+                        .delete(quota::delete_logical_quota),
+                )
+                .route(
+                    "/v1/tickets",
+                    post(tickets::create_ticket).get(tickets::list_tickets),
+                )
+                .route(
+                    "/v1/tickets/{ticket}",
+                    patch(tickets::modify_ticket).delete(tickets::delete_ticket),
+                )
                 .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
                 .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                 .route("/v1/internal/msi", post(internal_api::internal_msi))

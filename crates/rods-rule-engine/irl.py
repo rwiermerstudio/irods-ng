@@ -491,7 +491,9 @@ class IRLEngine:
         defs = self.rules.get(name)
         if not defs:
             return (False, args)
-        for rdef in defs:
+        exact = [d for d in defs if len(d.params) == len(args)]
+        candidates = exact if exact else defs
+        for rdef in candidates:
             env: Dict[str, Any] = {}
             for pname, val in zip(rdef.params, args):
                 env[pname] = val

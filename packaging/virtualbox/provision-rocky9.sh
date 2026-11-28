@@ -177,7 +177,7 @@ IRODS_ICAT_PORT     = "1247"
 IRODS_DEFAULT_ZONE  = "tempZone"
 IRODS_DEFAULT_RESC  = "irodsResc"
 IRODS_SSL_CA_FILE   = "/etc/irods-ng/certs/server.crt"
-IRODS_AUTH_SCHEME   = "PAM"
+IRODS_AUTH_SCHEME   = "pam_password"
 
 _ssl_ctx = ssl.create_default_context(
     purpose=ssl.Purpose.SERVER_AUTH,

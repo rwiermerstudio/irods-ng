@@ -20,19 +20,31 @@ pub const SUPPORTED_BACKENDS: &[&str] = &[
     "posix",
     "unixfilesystem",
     "fs",
-    "s3",
-    "gcs",
-    "azblob",
-    "azdls",
-    "azfile",
-    "swift",
-    "sftp",
-    "webdav",
-    "ftp",
-    "webhdfs",
-    "oss",
-    "b2",
     "memory",
+    #[cfg(feature = "backend-s3")]
+    "s3",
+    #[cfg(feature = "backend-gcs")]
+    "gcs",
+    #[cfg(feature = "backend-azure")]
+    "azblob",
+    #[cfg(feature = "backend-azure")]
+    "azdls",
+    #[cfg(feature = "backend-azure")]
+    "azfile",
+    #[cfg(feature = "backend-swift")]
+    "swift",
+    #[cfg(feature = "backend-sftp")]
+    "sftp",
+    #[cfg(feature = "backend-webdav")]
+    "webdav",
+    #[cfg(feature = "backend-ftp")]
+    "ftp",
+    #[cfg(feature = "backend-webhdfs")]
+    "webhdfs",
+    #[cfg(feature = "backend-oss")]
+    "oss",
+    #[cfg(feature = "backend-b2")]
+    "b2",
 ];
 
 #[derive(Debug, Clone, Serialize)]
@@ -1002,72 +1014,87 @@ mod tests {
     }
 
     #[test]
-    fn s3_gcs_azblob_webdav_swift_configs_construct() {
+    fn s3_and_optional_backend_configs_construct() {
         let root = PathBuf::from("/tmp/rods-test-cfg");
         let stage = PathBuf::from("/tmp/rods-test-stage");
 
-        let s3 = build_storage_backend(
-            "s3",
-            &root,
-            &stage,
-            HashMap::from([
-                ("bucket".into(), "rods-vault".into()),
-                ("region".into(), "us-east-1".into()),
-                ("endpoint".into(), "http://127.0.0.1:9000".into()),
-                ("access_key_id".into(), "minioadmin".into()),
-                ("secret_access_key".into(), "minioadmin".into()),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(s3.info().scheme, "s3");
+        #[cfg(feature = "backend-s3")]
+        {
+            let s3 = build_storage_backend(
+                "s3",
+                &root,
+                &stage,
+                HashMap::from([
+                    ("bucket".into(), "rods-vault".into()),
+                    ("region".into(), "us-east-1".into()),
+                    ("endpoint".into(), "http://127.0.0.1:9000".into()),
+                    ("access_key_id".into(), "minioadmin".into()),
+                    ("secret_access_key".into(), "minioadmin".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(s3.info().scheme, "s3");
+        }
 
-        let gcs = build_storage_backend(
-            "gcs",
-            &root,
-            &stage,
-            HashMap::from([
-                ("bucket".into(), "rods-gcs-vault".into()),
-                ("allow_anonymous".into(), "true".into()),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(gcs.info().scheme, "gcs");
+        #[cfg(feature = "backend-gcs")]
+        {
+            let gcs = build_storage_backend(
+                "gcs",
+                &root,
+                &stage,
+                HashMap::from([
+                    ("bucket".into(), "rods-gcs-vault".into()),
+                    ("allow_anonymous".into(), "true".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(gcs.info().scheme, "gcs");
+        }
 
-        let azblob = build_storage_backend(
-            "azblob",
-            &root,
-            &stage,
-            HashMap::from([
-                ("container".into(), "rods-vault".into()),
-                ("endpoint".into(), "http://127.0.0.1:10000/devstoreaccount1".into()),
-                ("account_name".into(), "devstoreaccount1".into()),
-                ("account_key".into(), "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==".into()),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(azblob.info().scheme, "azblob");
+        #[cfg(feature = "backend-azure")]
+        {
+            let azblob = build_storage_backend(
+                "azblob",
+                &root,
+                &stage,
+                HashMap::from([
+                    ("container".into(), "rods-vault".into()),
+                    ("endpoint".into(), "http://127.0.0.1:10000/devstoreaccount1".into()),
+                    ("account_name".into(), "devstoreaccount1".into()),
+                    ("account_key".into(), "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(azblob.info().scheme, "azblob");
+        }
 
-        let webdav = build_storage_backend(
-            "webdav",
-            &root,
-            &stage,
-            HashMap::from([("endpoint".into(), "http://127.0.0.1:8080/dav".into())]),
-        )
-        .unwrap();
-        assert_eq!(webdav.info().scheme, "webdav");
+        #[cfg(feature = "backend-webdav")]
+        {
+            let webdav = build_storage_backend(
+                "webdav",
+                &root,
+                &stage,
+                HashMap::from([("endpoint".into(), "http://127.0.0.1:8080/dav".into())]),
+            )
+            .unwrap();
+            assert_eq!(webdav.info().scheme, "webdav");
+        }
 
-        let swift = build_storage_backend(
-            "swift",
-            &root,
-            &stage,
-            HashMap::from([
-                ("endpoint".into(), "http://127.0.0.1:8080/v1/AUTH_test".into()),
-                ("container".into(), "rods-vault".into()),
-                ("token".into(), "test-token".into()),
-            ]),
-        )
-        .unwrap();
-        assert_eq!(swift.info().scheme, "swift");
+        #[cfg(feature = "backend-swift")]
+        {
+            let swift = build_storage_backend(
+                "swift",
+                &root,
+                &stage,
+                HashMap::from([
+                    ("endpoint".into(), "http://127.0.0.1:8080/v1/AUTH_test".into()),
+                    ("container".into(), "rods-vault".into()),
+                    ("token".into(), "test-token".into()),
+                ]),
+            )
+            .unwrap();
+            assert_eq!(swift.info().scheme, "swift");
+        }
 
         assert!(build_storage_backend("invalid_backend", &root, &stage, HashMap::new()).is_err());
     }

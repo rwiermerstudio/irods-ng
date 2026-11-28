@@ -3,6 +3,31 @@ name = "rods-mover"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["backend-s3"]
+backend-s3 = ["opendal/services-s3"]
+backend-gcs = ["opendal/services-gcs"]
+backend-azure = ["opendal/services-azblob", "opendal/services-azdls", "opendal/services-azfile"]
+backend-swift = ["opendal/services-swift"]
+backend-sftp = ["opendal/services-sftp"]
+backend-webdav = ["opendal/services-webdav"]
+backend-ftp = ["opendal/services-ftp"]
+backend-webhdfs = ["opendal/services-webhdfs"]
+backend-oss = ["opendal/services-oss"]
+backend-b2 = ["opendal/services-b2"]
+all-backends = [
+    "backend-s3",
+    "backend-gcs",
+    "backend-azure",
+    "backend-swift",
+    "backend-sftp",
+    "backend-webdav",
+    "backend-ftp",
+    "backend-webhdfs",
+    "backend-oss",
+    "backend-b2",
+]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

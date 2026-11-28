@@ -660,16 +660,31 @@ pub(super) async fn handle_general_admin(
                 "rodsgroup" => "group",
                 _ => "user",
             };
-            sqlx::query(
+            let uname = a2.split('#').next().unwrap_or(&a2);
+            let uid = Uuid::new_v4();
+            let inserted: Option<Uuid> = sqlx::query_scalar(
                 "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
-                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) \
+                 ON CONFLICT DO NOTHING RETURNING principal_id",
             )
-            .bind(Uuid::new_v4())
+            .bind(uid)
             .bind(zone_id)
-            .bind(a2.split('#').next().unwrap_or(&a2))
+            .bind(uname)
             .bind(kind)
-            .execute(&state.pool)
+            .fetch_optional(&state.pool)
             .await?;
+            if kind != "group" {
+                if let Some(pid) = inserted {
+                    crate::acl::ensure_home_collection(&state.pool, &state.zone_name, pid, uname)
+                        .await;
+                }
+            }
+        }
+        ("modify", "user") => {
+            if let Err(e) = crate::acl::modify_user_inner(state, &a2, &a3, &a4).await {
+                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
+                return Ok(());
+            }
         }
         ("modify", "group") if a3 == "add" => {
             let g: Option<Uuid> = sqlx::query_scalar(
@@ -715,7 +730,7 @@ pub(super) async fn handle_general_admin(
                 .await?;
             }
         }
-        ("rm", "user") => {
+        ("rm", "user") | ("rm", "group") => {
             sqlx::query("DELETE FROM principals WHERE name = $1")
                 .bind(a2.split('#').next().unwrap_or(&a2))
                 .execute(&state.pool)

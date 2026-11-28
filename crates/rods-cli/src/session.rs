@@ -20,6 +20,8 @@ pub struct SessionFile {
     pub username: String,
     pub token: String,
     pub expires_at: i64,
+    #[serde(default)]
+    pub cwd: Option<String>,
 }
 
 pub fn irods_dir() -> PathBuf {
@@ -54,21 +56,41 @@ pub fn load_session() -> Result<SessionFile> {
     Ok(serde_json::from_str(&raw)?)
 }
 
-pub fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
-    if input.starts_with('/') {
-        input.trim_end_matches('/').to_string()
-    } else {
-        format!(
-            "/{}/home/{}/{}",
-            sess.zone_name,
-            sess.username,
-            input.trim_start_matches("./")
-        )
-    }
-}
-
 pub fn home_collection(sess: &SessionFile) -> String {
     format!("/{}/home/{}", sess.zone_name, sess.username)
+}
+
+pub fn current_collection(sess: &SessionFile) -> String {
+    sess.cwd
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| home_collection(sess))
+}
+
+pub fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
+    let raw = if input.starts_with('/') {
+        input.to_string()
+    } else if input.is_empty() || input == "." {
+        current_collection(sess)
+    } else {
+        format!("{}/{}", current_collection(sess).trim_end_matches('/'), input)
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    if parts.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", parts.join("/"))
+    }
 }
 
 pub async fn check_resp(resp: reqwest::Response) -> Result<reqwest::Response> {
@@ -78,5 +100,40 @@ pub async fn check_resp(resp: reqwest::Response) -> Result<reqwest::Response> {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         bail!("server returned {status}: {text}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_sess(cwd: Option<&str>) -> SessionFile {
+        SessionFile {
+            endpoint: "http://127.0.0.1:8080".into(),
+            zone_name: "tempZone".into(),
+            username: "rods".into(),
+            token: "tok".into(),
+            expires_at: 0,
+            cwd: cwd.map(String::from),
+        }
+    }
+
+    #[test]
+    fn resolves_relative_and_parent_paths_against_cwd() {
+        let s = sample_sess(Some("/tempZone/home/rods/project"));
+        assert_eq!(current_collection(&s), "/tempZone/home/rods/project");
+        assert_eq!(
+            resolve_logical_path("data.csv", &s),
+            "/tempZone/home/rods/project/data.csv"
+        );
+        assert_eq!(resolve_logical_path("..", &s), "/tempZone/home/rods");
+        assert_eq!(
+            resolve_logical_path("../other/./file.txt", &s),
+            "/tempZone/home/rods/other/file.txt"
+        );
+        assert_eq!(
+            resolve_logical_path("/tempZone/home/public", &s),
+            "/tempZone/home/public"
+        );
     }
 }

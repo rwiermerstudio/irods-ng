@@ -1,14 +1,16 @@
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rods_core::{
-    AclEntry, CreateGroupRequest, GroupMemberRequest, ListAclsResponse, PermissionLevel,
-    SessionClaims, SetAclRequest,
+    AclEntry, CreateGroupRequest, GroupInfo, GroupMemberRequest, ListAclsResponse,
+    ModifyUserRequest, PermissionLevel, SessionClaims, SetAclRequest, UserInfo,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
-use crate::{authenticate, normalize_path, split_logical_path, ApiError, AppState, PathQuery};
+use crate::{
+    authenticate, hash_password, normalize_path, split_logical_path, ApiError, AppState, PathQuery,
+};
 
 /// Compute the caller's effective 10-level permission on a collection or data object
 /// using an existing PostgreSQL connection or transaction.
@@ -485,6 +487,251 @@ pub(crate) async fn remove_group_member(
         .execute(&state.pool)
         .await?;
 
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Ensure `/<zone>/home/<username>` exists for a newly created non-group user.
+pub(crate) async fn ensure_home_collection(
+    pool: &PgPool,
+    zone_name: &str,
+    principal_id: Uuid,
+    username: &str,
+) {
+    let home_parent: Option<Uuid> =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(format!("/{zone_name}/home"))
+            .fetch_optional(pool)
+            .await
+            .ok()
+            .flatten();
+    if let Some(pid) = home_parent {
+        let _ = sqlx::query(
+            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+        )
+        .bind(Uuid::new_v4())
+        .bind(pid)
+        .bind(format!("/{zone_name}/home/{username}"))
+        .bind(principal_id)
+        .execute(pool)
+        .await;
+    }
+}
+
+/// `GET /v1/users` — list all users (non-group principals).
+pub(crate) async fn list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<UserInfo>>, ApiError> {
+    let _claims = authenticate(&headers, &state)?;
+    let rows = sqlx::query(
+        "SELECT p.principal_id, p.name, p.kind, z.name AS zone \
+         FROM principals p \
+         JOIN zones z ON z.zone_id = p.zone_id \
+         WHERE p.kind <> 'group' \
+         ORDER BY p.name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let users = rows
+        .into_iter()
+        .map(|r| UserInfo {
+            principal_id: r.get("principal_id"),
+            name: r.get("name"),
+            kind: r.get("kind"),
+            zone: r.get("zone"),
+        })
+        .collect();
+    Ok(Json(users))
+}
+
+/// Shared user modification logic (`iadmin moduser` / `PATCH /v1/users/{name}`).
+pub(crate) async fn modify_user_inner(
+    state: &AppState,
+    username: &str,
+    field: &str,
+    value: &str,
+) -> Result<UserInfo, ApiError> {
+    let uname = username.split('#').next().unwrap_or(username).trim();
+    let row = sqlx::query(
+        "SELECT p.principal_id, p.name, p.kind, z.name AS zone \
+         FROM principals p \
+         JOIN zones z ON z.zone_id = p.zone_id \
+         WHERE p.name = $1 AND p.kind <> 'group' \
+         LIMIT 1",
+    )
+    .bind(uname)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("user not found: {uname}")))?;
+
+    let principal_id: Uuid = row.get("principal_id");
+    let name: String = row.get("name");
+    let mut kind: String = row.get("kind");
+    let zone: String = row.get("zone");
+
+    match field.trim().to_ascii_lowercase().as_str() {
+        "password" => {
+            if value.is_empty() {
+                return Err(ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "password must not be empty".into(),
+                ));
+            }
+            let pw_hash = hash_password(value)
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            sqlx::query("UPDATE principals SET password_hash = $1 WHERE principal_id = $2")
+                .bind(pw_hash)
+                .bind(principal_id)
+                .execute(&state.pool)
+                .await?;
+        }
+        "type" | "kind" => {
+            let normalized = match value.trim().to_ascii_lowercase().as_str() {
+                "admin" | "rodsadmin" => "admin",
+                "user" | "rodsuser" => "user",
+                other => {
+                    return Err(ApiError(
+                        StatusCode::BAD_REQUEST,
+                        format!("unsupported user type '{other}' (expected rodsuser|rodsadmin|user|admin)"),
+                    ));
+                }
+            };
+            sqlx::query("UPDATE principals SET kind = $1 WHERE principal_id = $2")
+                .bind(normalized)
+                .bind(principal_id)
+                .execute(&state.pool)
+                .await?;
+            kind = normalized.to_string();
+        }
+        other => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unsupported user field '{other}' (expected password|type)"),
+            ));
+        }
+    }
+
+    Ok(UserInfo {
+        principal_id,
+        name,
+        kind,
+        zone,
+    })
+}
+
+/// `PATCH /v1/users/{name}` — modify a user's password or type.
+/// Admins may modify any user; non-admins may only change their own password (`ipasswd`).
+pub(crate) async fn modify_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<ModifyUserRequest>,
+) -> Result<Json<UserInfo>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let is_self_password =
+        claims.username == name && req.field.trim().eq_ignore_ascii_case("password");
+    if !claims.is_admin && !is_self_password {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let updated = modify_user_inner(&state, &name, &req.field, &req.value).await?;
+    Ok(Json(updated))
+}
+
+/// `DELETE /v1/users/{name}` (admin-only) — delete a user principal.
+pub(crate) async fn delete_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let uname = name.split('#').next().unwrap_or(&name).trim();
+    if uname == "rods" || uname == claims.username {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("cannot delete protected or current user '{uname}'"),
+        ));
+    }
+    let res = sqlx::query("DELETE FROM principals WHERE name = $1 AND kind <> 'group'")
+        .bind(uname)
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("user not found: {uname}"),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /v1/groups` — list all groups and their member usernames.
+pub(crate) async fn list_groups(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<GroupInfo>>, ApiError> {
+    let _claims = authenticate(&headers, &state)?;
+    let group_rows = sqlx::query(
+        "SELECT principal_id, name FROM principals WHERE kind = 'group' ORDER BY name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let member_rows = sqlx::query(
+        "SELECT pm.group_id, u.name \
+         FROM principal_memberships pm \
+         JOIN principals u ON u.principal_id = pm.member_id \
+         ORDER BY u.name",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+
+    let mut members_by_group: std::collections::HashMap<Uuid, Vec<String>> =
+        std::collections::HashMap::new();
+    for r in member_rows {
+        let gid: Uuid = r.get("group_id");
+        let uname: String = r.get("name");
+        members_by_group.entry(gid).or_default().push(uname);
+    }
+
+    let groups = group_rows
+        .into_iter()
+        .map(|r| {
+            let gid: Uuid = r.get("principal_id");
+            GroupInfo {
+                principal_id: gid,
+                name: r.get("name"),
+                members: members_by_group.remove(&gid).unwrap_or_default(),
+            }
+        })
+        .collect();
+    Ok(Json(groups))
+}
+
+/// `DELETE /v1/groups/{name}` (admin-only) — delete a group principal.
+pub(crate) async fn delete_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    if !claims.is_admin {
+        return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
+    }
+    let res = sqlx::query("DELETE FROM principals WHERE name = $1 AND kind = 'group'")
+        .bind(name.trim())
+        .execute(&state.pool)
+        .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError(
+            StatusCode::NOT_FOUND,
+            format!("group not found: {name}"),
+        ));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

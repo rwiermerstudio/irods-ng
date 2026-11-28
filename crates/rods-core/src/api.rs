@@ -27,6 +27,33 @@ pub struct CreateUserRequest {
     pub kind: String, // user | admin
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModifyUserRequest {
+    pub field: String, // password | type | kind
+    pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserInfo {
+    pub principal_id: Uuid,
+    pub name: String,
+    pub kind: String, // user | admin
+    pub zone: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupInfo {
+    pub principal_id: Uuid,
+    pub name: String,
+    pub members: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MovePathRequest {
+    pub src: String,
+    pub dst: String,
+}
+
 // --- Resources ---
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

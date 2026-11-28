@@ -31,7 +31,7 @@ use rods_core::{
     CompleteUploadRequest, CreateCollectionRequest, CreateResourceRequest, CreateUserRequest,
     DataObjectInfo, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
     InitiateUploadResponse, ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse,
-    PermissionLevel, ReplicaInfo, ResourceInfo, SessionClaims, TicketOp,
+    MovePathRequest, PermissionLevel, ReplicaInfo, ResourceInfo, SessionClaims, TicketOp,
 };
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
@@ -736,6 +736,144 @@ async fn delete_object(
     }
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn move_path(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<MovePathRequest>,
+) -> Result<StatusCode, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    let src = normalize_path(&req.src)?;
+    let dst = normalize_path(&req.dst)?;
+    if src == dst {
+        return Ok(StatusCode::OK);
+    }
+
+    // 1. Check if src is a data object
+    if let Ok((src_coll, src_name)) = split_logical_path(&src) {
+        let obj_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT d.object_id FROM data_objects d \
+             JOIN collections c ON c.collection_id = d.collection_id \
+             WHERE c.path = $1 AND d.name = $2",
+        )
+        .bind(&src_coll)
+        .bind(&src_name)
+        .fetch_optional(&state.pool)
+        .await?;
+
+        if let Some(oid) = obj_id {
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "object",
+                oid,
+                PermissionLevel::ModifyObject,
+            )
+            .await?;
+
+            // If dst is an existing collection, move inside it keeping src_name
+            let dst_is_coll: Option<Uuid> =
+                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                    .bind(&dst)
+                    .fetch_optional(&state.pool)
+                    .await?;
+            let (dst_coll_id, dst_name) = if let Some(cid) = dst_is_coll {
+                (cid, src_name)
+            } else {
+                let (d_coll, d_name) = split_logical_path(&dst)?;
+                let cid: Uuid =
+                    sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                        .bind(&d_coll)
+                        .fetch_optional(&state.pool)
+                        .await?
+                        .ok_or_else(|| {
+                            ApiError(
+                                StatusCode::NOT_FOUND,
+                                format!("destination collection not found: {d_coll}"),
+                            )
+                        })?;
+                (cid, d_name)
+            };
+
+            acl::require_permission(
+                &state.pool,
+                &claims,
+                "collection",
+                dst_coll_id,
+                PermissionLevel::CreateObject,
+            )
+            .await?;
+
+            sqlx::query(
+                "UPDATE data_objects SET collection_id = $1, name = $2, updated_at = now() \
+                 WHERE object_id = $3",
+            )
+            .bind(dst_coll_id)
+            .bind(&dst_name)
+            .bind(oid)
+            .execute(&state.pool)
+            .await?;
+            return Ok(StatusCode::OK);
+        }
+    }
+
+    // 2. Otherwise check if src is a collection
+    let src_cid: Uuid =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(&src)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("path not found: {src}")))?;
+
+    acl::require_permission(
+        &state.pool,
+        &claims,
+        "collection",
+        src_cid,
+        PermissionLevel::ModifyObject,
+    )
+    .await?;
+
+    let (dst_parent_path, _) = split_logical_path(&dst)?;
+    let dst_parent_id: Uuid =
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(&dst_parent_path)
+            .fetch_optional(&state.pool)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("destination parent collection not found: {dst_parent_path}"),
+                )
+            })?;
+
+    if dst == src || dst.starts_with(&format!("{src}/")) {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            "cannot move a collection into itself".into(),
+        ));
+    }
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE collections SET parent_id = $1, path = $2 WHERE collection_id = $3")
+        .bind(dst_parent_id)
+        .bind(&dst)
+        .bind(src_cid)
+        .execute(&mut *tx)
+        .await?;
+    let prefix = format!("{src}/");
+    sqlx::query(
+        "UPDATE collections SET path = $1 || substring(path FROM $2) WHERE path LIKE $3",
+    )
+    .bind(format!("{dst}/"))
+    .bind((prefix.len() + 1) as i32)
+    .bind(format!("{prefix}%"))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(StatusCode::OK)
 }
 
 #[derive(Deserialize)]
@@ -1665,12 +1803,17 @@ async fn main() -> Result<()> {
                 .route("/healthz", get(healthz))
                 .route("/readyz", get(readyz))
                 .route("/v1/auth/login", post(login))
-                .route("/v1/users", post(create_user))
-                .route("/v1/groups", post(acl::create_group))
+                .route("/v1/users", post(create_user).get(acl::list_users))
+                .route(
+                    "/v1/users/{name}",
+                    patch(acl::modify_user).delete(acl::delete_user),
+                )
+                .route("/v1/groups", post(acl::create_group).get(acl::list_groups))
                 .route(
                     "/v1/groups/members",
                     post(acl::add_group_member).delete(acl::remove_group_member),
                 )
+                .route("/v1/groups/{name}", delete(acl::delete_group))
                 .route("/v1/resources", post(create_resource).get(list_resources))
                 .route(
                     "/v1/resources/children",
@@ -1683,6 +1826,7 @@ async fn main() -> Result<()> {
                 .route("/v1/collections", post(create_collection))
                 .route("/v1/collections/list", get(list_collection))
                 .route("/v1/objects", delete(delete_object))
+                .route("/v1/objects/move", post(move_path))
                 .route("/v1/objects/replicate", post(repl::replicate_object))
                 .route("/v1/objects/trim", post(repl::trim_object))
                 .route(

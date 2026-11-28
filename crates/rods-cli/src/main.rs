@@ -12,17 +12,18 @@ use reqwest::Client;
 use rods_core::{
     normalize_mover_url, parse_resc_location, AvuItem, AvuMutationRequest, CompleteUploadRequest,
     CreateCollectionRequest, CreateGroupRequest, CreateResourceRequest, CreateUserRequest,
-    FinalizeMoverResponse, GroupMemberRequest, InitiateDownloadRequest, InitiateDownloadResponse,
-    InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse, ListAvusResponse,
-    ListCollectionResponse, LoginRequest, LoginResponse, ModifyResourceRequest, QueryRequest,
-    QueryResponse, ReplicateRequest, ReplicateResponse, ResourceChildRequest, ResourceInfo,
-    SetAclRequest, TrimRequest, TrimResponse,
+    FinalizeMoverResponse, GroupInfo, GroupMemberRequest, InitiateDownloadRequest,
+    InitiateDownloadResponse, InitiateUploadRequest, InitiateUploadResponse, ListAclsResponse,
+    ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse, ModifyResourceRequest,
+    ModifyUserRequest, MovePathRequest, QueryRequest, QueryResponse, ReplicateRequest,
+    ReplicateResponse, ResourceChildRequest, ResourceInfo, SetAclRequest, TrimRequest,
+    TrimResponse, UserInfo,
 };
 use sha2::{Digest, Sha256};
 
 use crate::session::{
-    check_resp, env_file_path, home_collection, load_session, resolve_logical_path,
-    save_session, session_file_path, RodsEnv, SessionFile,
+    check_resp, current_collection, env_file_path, home_collection, load_session,
+    resolve_logical_path, save_session, session_file_path, RodsEnv, SessionFile,
 };
 
 const CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB parallel chunks
@@ -95,6 +96,7 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
         username: login.username.clone(),
         token: login.token,
         expires_at: login.expires_at,
+        cwd: None,
     };
     save_session(&sess)?;
     println!("Authenticated as {}#{} at {}", sess.username, sess.zone_name, sess.endpoint);
@@ -107,6 +109,7 @@ fn cmd_ienv() -> Result<()> {
     println!("irods_endpoint - {}", sess.endpoint);
     println!("irods_zone_name - {}", sess.zone_name);
     println!("irods_user_name - {}", sess.username);
+    println!("irods_cwd - {}", current_collection(&sess));
     println!("irods_session_file - {}", session_file_path().display());
     Ok(())
 }
@@ -116,7 +119,7 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
     let client = Client::new();
     if args.is_empty() {
         bail!(
-            "usage: iadmin <lr|mkresc|rmresc|modresc|addchildtoresc|rmchildfromresc|mkuser|mkgroup|atg|rfg> ..."
+            "usage: iadmin <lr|mkresc|rmresc|modresc|addchildtoresc|rmchildfromresc|lu|lg|mkuser|moduser|rmuser|mkgroup|rmgroup|atg|rfg> ..."
         );
     }
     match args[0].as_str() {
@@ -386,6 +389,127 @@ async fn cmd_iadmin(args: &[String]) -> Result<()> {
             .await?;
             println!("Removed '{}' from group '{}'", args[2], args[1]);
         }
+        "lu" => {
+            let filter = args.get(1).map(|s| s.as_str());
+            let resp = check_resp(
+                client
+                    .get(format!("{}/v1/users", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let users: Vec<UserInfo> = resp.json().await?;
+            let mut matched = false;
+            for u in users {
+                if let Some(target) = filter {
+                    if u.name != target {
+                        continue;
+                    }
+                    matched = true;
+                    println!("user_id: {}", u.principal_id);
+                    println!("user_name: {}#{}", u.name, u.zone);
+                    println!(
+                        "user_type_name: {}",
+                        if u.kind == "admin" { "rodsadmin" } else { "rodsuser" }
+                    );
+                    continue;
+                }
+                let role = if u.kind == "admin" {
+                    "rodsadmin"
+                } else {
+                    "rodsuser"
+                };
+                println!("{}#{} ({role})", u.name, u.zone);
+            }
+            if let Some(target) = filter {
+                if !matched {
+                    bail!("user not found: {target}");
+                }
+            }
+        }
+        "lg" => {
+            let filter = args.get(1).map(|s| s.as_str());
+            let resp = check_resp(
+                client
+                    .get(format!("{}/v1/groups", sess.endpoint))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let groups: Vec<GroupInfo> = resp.json().await?;
+            let mut matched = false;
+            for g in groups {
+                if let Some(target) = filter {
+                    if g.name != target {
+                        continue;
+                    }
+                    matched = true;
+                    for m in g.members {
+                        println!("{m}");
+                    }
+                    continue;
+                }
+                if g.members.is_empty() {
+                    println!("{}", g.name);
+                } else {
+                    println!("{} ({})", g.name, g.members.join(", "));
+                }
+            }
+            if let Some(target) = filter {
+                if !matched {
+                    bail!("group not found: {target}");
+                }
+            }
+        }
+        "moduser" => {
+            if args.len() < 4 {
+                bail!("usage: iadmin moduser <username> <password|type> <value>");
+            }
+            let resp = check_resp(
+                client
+                    .patch(format!("{}/v1/users/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .json(&ModifyUserRequest {
+                        field: args[2].clone(),
+                        value: args[3].clone(),
+                    })
+                    .send()
+                    .await?,
+            )
+            .await?;
+            let updated: UserInfo = resp.json().await?;
+            println!("Modified user '{}#{}' (kind={})", updated.name, updated.zone, updated.kind);
+        }
+        "rmuser" => {
+            if args.len() < 2 {
+                bail!("usage: iadmin rmuser <username>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/users/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed user '{}'", args[1]);
+        }
+        "rmgroup" => {
+            if args.len() < 2 {
+                bail!("usage: iadmin rmgroup <group_name>");
+            }
+            check_resp(
+                client
+                    .delete(format!("{}/v1/groups/{}", sess.endpoint, args[1]))
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            println!("Removed group '{}'", args[1]);
+        }
         other => bail!("unsupported iadmin subcommand: {other}"),
     }
     Ok(())
@@ -444,7 +568,7 @@ async fn cmd_ils(args: &[String]) -> Result<()> {
     }
     let path = target
         .map(|t| resolve_logical_path(&t, &sess))
-        .unwrap_or_else(|| home_collection(&sess));
+        .unwrap_or_else(|| current_collection(&sess));
 
     let client = Client::new();
     if show_acls {
@@ -563,7 +687,7 @@ async fn cmd_iput(args: &[String]) -> Result<()> {
 
     let remote_logical = match positional.get(1) {
         Some(r) => resolve_logical_path(r, &sess),
-        None => format!("{}/{}", home_collection(&sess), fname),
+        None => format!("{}/{}", current_collection(&sess), fname),
     };
 
     let started = Instant::now();
@@ -1213,6 +1337,282 @@ async fn cmd_irestore(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn cmd_ipwd() -> Result<()> {
+    let sess = load_session()?;
+    println!("{}", current_collection(&sess));
+    Ok(())
+}
+
+async fn cmd_icd(args: &[String]) -> Result<()> {
+    let mut sess = load_session()?;
+    let target = if args.is_empty() {
+        home_collection(&sess)
+    } else {
+        resolve_logical_path(&args[0], &sess)
+    };
+    let client = Client::new();
+    check_resp(
+        client
+            .get(format!("{}/v1/collections/list", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .query(&[("path", target.as_str())])
+            .send()
+            .await?,
+    )
+    .await
+    .with_context(|| format!("collection does not exist or is not accessible: {target}"))?;
+    sess.cwd = Some(target);
+    save_session(&sess)?;
+    Ok(())
+}
+
+fn cmd_iexit() -> Result<()> {
+    let p = session_file_path();
+    if p.exists() {
+        fs::remove_file(&p)?;
+        println!("Logged out (removed {})", p.display());
+    } else {
+        println!("Not logged in");
+    }
+    Ok(())
+}
+
+async fn cmd_ipasswd(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let new_pw = match args.first() {
+        Some(p) => p.clone(),
+        None => {
+            eprint!("New password for {}: ", sess.username);
+            let mut buf = String::new();
+            io::stdin().read_line(&mut buf)?;
+            buf.trim_end_matches(&['\r', '\n'][..]).to_string()
+        }
+    };
+    if new_pw.is_empty() {
+        bail!("password must not be empty");
+    }
+    let client = Client::new();
+    check_resp(
+        client
+            .patch(format!("{}/v1/users/{}", sess.endpoint, sess.username))
+            .bearer_auth(&sess.token)
+            .json(&ModifyUserRequest {
+                field: "password".into(),
+                value: new_pw,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+    println!("Password updated for '{}'", sess.username);
+    Ok(())
+}
+
+async fn cmd_iuserinfo(args: &[String]) -> Result<()> {
+    let sess = load_session()?;
+    let target = args
+        .first()
+        .cloned()
+        .unwrap_or_else(|| sess.username.clone());
+    let client = Client::new();
+    let users: Vec<UserInfo> = check_resp(
+        client
+            .get(format!("{}/v1/users", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+    let user = users
+        .into_iter()
+        .find(|u| u.name == target)
+        .ok_or_else(|| anyhow!("user not found: {target}"))?;
+
+    let groups: Vec<GroupInfo> = check_resp(
+        client
+            .get(format!("{}/v1/groups", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    println!("name: {}", user.name);
+    println!("id: {}", user.principal_id);
+    println!(
+        "type: {}",
+        if user.kind == "admin" {
+            "rodsadmin"
+        } else {
+            "rodsuser"
+        }
+    );
+    println!("zone: {}", user.zone);
+    for g in groups {
+        if g.members.iter().any(|m| m == &user.name) {
+            println!("member of group: {}", g.name);
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_imv(args: &[String]) -> Result<()> {
+    if args.len() < 2 {
+        bail!("usage: imv <src_logical_path> <dst_logical_path>");
+    }
+    let sess = load_session()?;
+    let src = resolve_logical_path(&args[0], &sess);
+    let dst = resolve_logical_path(&args[1], &sess);
+    let client = Client::new();
+    check_resp(
+        client
+            .post(format!("{}/v1/objects/move", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&MovePathRequest {
+                src: src.clone(),
+                dst: dst.clone(),
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+    println!("Moved {src} -> {dst}");
+    Ok(())
+}
+
+async fn cmd_icp(args: &[String]) -> Result<()> {
+    let mut resource: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "-f" | "-K" | "-r" => {
+                i += 1;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if pos.len() < 2 {
+        bail!("usage: icp [-R resource] <src_logical_path> <dst_logical_path>");
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "rods_icp_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp_str = tmp.to_string_lossy().into_owned();
+    let get_res = cmd_iget(&[pos[0].clone(), tmp_str.clone()]).await;
+    if let Err(e) = get_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut put_args = Vec::new();
+    if let Some(r) = resource {
+        put_args.push("-R".into());
+        put_args.push(r);
+    }
+    put_args.push(tmp_str);
+    put_args.push(pos[1].clone());
+    let put_res = cmd_iput(&put_args).await;
+    let _ = fs::remove_file(&tmp);
+    put_res
+}
+
+async fn cmd_ichksum(args: &[String]) -> Result<()> {
+    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
+    if pos.is_empty() {
+        bail!("usage: ichksum <logical_path>");
+    }
+    let sess = load_session()?;
+    let target = resolve_logical_path(pos[0], &sess);
+    let (coll, name) = target
+        .rsplit_once('/')
+        .ok_or_else(|| anyhow!("invalid logical path: {target}"))?;
+    let coll_path = if coll.is_empty() { "/" } else { coll };
+    let client = Client::new();
+    let listing: ListCollectionResponse = check_resp(
+        client
+            .get(format!("{}/v1/collections/list", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .query(&[("path", coll_path)])
+            .send()
+            .await?,
+    )
+    .await?
+    .json()
+    .await?;
+
+    let obj = listing
+        .objects
+        .into_iter()
+        .find(|o| o.name == name)
+        .ok_or_else(|| anyhow!("data object not found: {target}"))?;
+    let checksum = obj
+        .replicas
+        .first()
+        .and_then(|r| r.checksum.as_deref())
+        .unwrap_or("");
+    println!("    {}    sha2:{checksum}", obj.name);
+    Ok(())
+}
+
+async fn cmd_itouch(args: &[String]) -> Result<()> {
+    let mut resource: Option<String> = None;
+    let mut pos: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-R" | "--resource" if i + 1 < args.len() => {
+                resource = Some(args[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with('-') => {
+                i += 1;
+            }
+            other => {
+                pos.push(other.to_string());
+                i += 1;
+            }
+        }
+    }
+    if pos.is_empty() {
+        bail!("usage: itouch [-R resource] <logical_path>");
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "rods_itouch_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    File::create(&tmp)?;
+    let mut put_args = Vec::new();
+    if let Some(r) = resource {
+        put_args.push("-R".into());
+        put_args.push(r);
+    }
+    put_args.push(tmp.to_string_lossy().into_owned());
+    put_args.push(pos[0].clone());
+    let res = cmd_iput(&put_args).await;
+    let _ = fs::remove_file(&tmp);
+    res
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().collect();
@@ -1224,8 +1624,8 @@ async fn main() -> Result<()> {
     let (cmd, rest): (&str, &[String]) = if invoked == "rods-cli" {
         if raw_args.len() < 2 {
             bail!(
-                "usage: rods-cli <iinit|ienv|iadmin|imkdir|ils|iput|iget|irm|imeta|iquery|iquest|ichmod|irepl|itrim|irestore> [args...]\n\
-                 (or invoke via BusyBox-style symlinks named ils, iput, iget, etc.)"
+                "usage: rods-cli <iinit|ienv|iexit|ipasswd|ipwd|icd|iadmin|ilsresc|iuserinfo|imkdir|ils|iput|iget|irm|imv|icp|ichksum|itouch|imeta|iquery|iquest|ichmod|irepl|itrim|irestore> [args...]\n\
+                 (or invoke via BusyBox-style symlinks named ils, iput, iget, iadmin, etc.)"
             );
         }
         (&raw_args[1], &raw_args[2..])
@@ -1236,12 +1636,26 @@ async fn main() -> Result<()> {
     match cmd {
         "iinit" => cmd_iinit(rest).await,
         "ienv" => cmd_ienv(),
+        "iexit" => cmd_iexit(),
+        "ipasswd" => cmd_ipasswd(rest).await,
+        "ipwd" => cmd_ipwd(),
+        "icd" => cmd_icd(rest).await,
         "iadmin" => cmd_iadmin(rest).await,
+        "ilsresc" => {
+            let mut lr_args = vec!["lr".to_string()];
+            lr_args.extend(rest.iter().cloned());
+            cmd_iadmin(&lr_args).await
+        }
+        "iuserinfo" => cmd_iuserinfo(rest).await,
         "imkdir" => cmd_imkdir(rest).await,
         "ils" => cmd_ils(rest).await,
         "iput" => cmd_iput(rest).await,
         "iget" => cmd_iget(rest).await,
         "irm" => cmd_irm(rest).await,
+        "imv" => cmd_imv(rest).await,
+        "icp" => cmd_icp(rest).await,
+        "ichksum" => cmd_ichksum(rest).await,
+        "itouch" => cmd_itouch(rest).await,
         "imeta" => cmd_imeta(rest).await,
         "iquery" | "iquest" => cmd_iquery(rest).await,
         "ichmod" => cmd_ichmod(rest).await,

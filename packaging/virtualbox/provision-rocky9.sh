@@ -150,6 +150,11 @@ RUCFG
 python3.12 -m venv /opt/irods-ng/venv
 /opt/irods-ng/venv/bin/pip install --upgrade pip
 /opt/irods-ng/venv/bin/pip install requests orjson jsonschema lxml python-irodsclient flask gunicorn
+if [ -f /opt/irods-ng/yoda-ruleset/requirements.txt ]; then
+  grep -vE '^(sqlcipher3-binary|coverage)' /opt/irods-ng/yoda-ruleset/requirements.txt >/tmp/yoda-ruleset-req.txt
+  /opt/irods-ng/venv/bin/pip install -r /tmp/yoda-ruleset-req.txt
+  rm -f /tmp/yoda-ruleset-req.txt
+fi
 
 # 7. Install stock Yoda Portal (Flask app served via Gunicorn behind Apache HTTPS :443)
 rm -rf /opt/irods-ng/yoda-portal

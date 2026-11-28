@@ -363,7 +363,19 @@ def test_stock_yoda_ruleset() -> None:
     print(f"[PASS] Stock yoda-ruleset ({total} .r rules, 0 skipped, 0 MSI arity mismatches)")
 
 
+def test_quoted_field_access() -> None:
+    eng = irl.IRLEngine()
+    eng.rules.update({r.name: [r] for r in irl.Parser(irl.tokenize(
+        'getc(*g, *c) {\n *c = "";\n foreach(*i in SELECT META_USER_ATTR_VALUE WHERE USER_GROUP_NAME = \'*g\') {\n'
+        ' *c = *i."META_USER_ATTR_VALUE";\n }\n}\n')).parse_rulebase()})
+    cb = MockCallback(eng)
+    cb._exec_genquery1 = lambda selects, conditions, max_rows=256, **k: ([["main"]], 1)
+    ok, out = eng.call_rule("getc", ["g", ""], cb, MockREI())
+    assert out[1] == "main", out
+
+
 if __name__ == "__main__":
+    test_quoted_field_access()
     test_irl_builtins_and_constructs()
     test_callback_msis()
     test_stock_yoda_ruleset()

@@ -467,6 +467,8 @@ class Parser:
         while self.peek().kind == "OP" and self.peek().val == ".":
             self.next()
             field = self.next().val
+            if len(field) >= 2 and field[0] == field[-1] and field[0] in "\"'":
+                field = field[1:-1]  # *row."COL_NAME" quoted column access
             node = ("field", node, field)
         return node
 

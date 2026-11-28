@@ -441,7 +441,21 @@ sleep 3
 /usr/local/bin/iadmin mkresc irodsResc unixfilesystem 127.0.0.1:8450:/var/lib/irods-ng/vault || true
 /usr/local/bin/iadmin mkgroup public || true
 /usr/local/bin/iadmin mkgroup rodsadmin || true
+/usr/local/bin/iadmin mkgroup priv-admin || true
+/usr/local/bin/iadmin mkgroup priv-category-add || true
+/usr/local/bin/iadmin mkgroup datamanager-test-automation || true
 /usr/local/bin/iadmin atg rodsadmin rods || true
+/usr/local/bin/iadmin atg priv-admin rods || true
+/usr/local/bin/iadmin atg priv-category-add rods || true
+/usr/local/bin/iadmin mkuser technicaladmin test admin || true
+/usr/local/bin/iadmin atg public technicaladmin || true
+/usr/local/bin/iadmin atg rodsadmin technicaladmin || true
+/usr/local/bin/iadmin atg priv-admin technicaladmin || true
+/usr/local/bin/iadmin atg priv-category-add technicaladmin || true
+/usr/local/bin/iadmin mkuser datamanager test groupadmin || true
+/usr/local/bin/iadmin atg public datamanager || true
+/usr/local/bin/iadmin atg priv-category-add datamanager || true
+/usr/local/bin/iadmin atg datamanager-test-automation datamanager || true
 /usr/local/bin/iadmin mkuser researcher test user || true
 /usr/local/bin/iadmin atg public rods || true
 /usr/local/bin/iadmin atg public researcher || true
@@ -485,9 +499,11 @@ cat >/etc/motd <<'MOTD'
     rods-ctrl HTTP API:   http://localhost:8080
     SSH:                  ssh -p 2222 yoda@localhost
 
-  Default dev accounts:
-    rods / rods   (admin)
-    researcher / test
+  Default dev accounts (Portal PAM password: test):
+    rods / rods (or test)      (rodsadmin)
+    technicaladmin / test      (rodsadmin + priv-admin + priv-category-add; can create groups)
+    datamanager / test         (groupadmin + priv-category-add + datamanager-test-automation)
+    researcher / test          (member of research-initial)
 
   Check status:
     sudo systemctl status rods-ctrl rods-mover rods-rule-engine yoda-portal yoda-davrods

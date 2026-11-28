@@ -2287,7 +2287,7 @@ async fn main() -> Result<()> {
                 .route("/v1/auth/login", post(login))
                 .route("/v1/users", post(create_user).get(acl::list_users))
                 .route(
-                    "/v1/users/{name}",
+                    "/v1/users/:name",
                     patch(acl::modify_user).delete(acl::delete_user),
                 )
                 .route("/v1/groups", post(acl::create_group).get(acl::list_groups))
@@ -2295,18 +2295,18 @@ async fn main() -> Result<()> {
                     "/v1/groups/members",
                     post(acl::add_group_member).delete(acl::remove_group_member),
                 )
-                .route("/v1/groups/{name}", delete(acl::delete_group))
+                .route("/v1/groups/:name", delete(acl::delete_group))
                 .route("/v1/resources", post(create_resource).get(list_resources))
                 .route(
                     "/v1/resources/children",
                     post(resc::add_child_to_resource).delete(resc::remove_child_from_resource),
                 )
                 .route(
-                    "/v1/resources/{name}",
+                    "/v1/resources/:name",
                     patch(resc::modify_resource).delete(resc::delete_resource),
                 )
                 .route(
-                    "/v1/resources/{name}/rebalance",
+                    "/v1/resources/:name/rebalance",
                     post(resc::rebalance_resource),
                 )
                 .route("/v1/collections", post(create_collection))
@@ -2336,7 +2336,7 @@ async fn main() -> Result<()> {
                     post(delay::schedule_delay_rule).get(delay::list_delay_rules),
                 )
                 .route(
-                    "/v1/rules/delay/{id}",
+                    "/v1/rules/delay/:id",
                     patch(delay::modify_delay_rule).delete(delay::delete_delay_rule),
                 )
                 .route(
@@ -2350,7 +2350,7 @@ async fn main() -> Result<()> {
                     post(tickets::create_ticket).get(tickets::list_tickets),
                 )
                 .route(
-                    "/v1/tickets/{ticket}",
+                    "/v1/tickets/:ticket",
                     patch(tickets::modify_ticket).delete(tickets::delete_ticket),
                 )
                 .route("/v1/admin/reload_peps", post(reload_peps_endpoint))

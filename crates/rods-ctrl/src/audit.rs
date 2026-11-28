@@ -556,24 +556,24 @@ pub(crate) fn classify_http_route(
         // Users & groups
         ("POST", "/v1/users") => Some(("admin", "admin.user.create", false)),
         ("GET", "/v1/users") => Some(("admin", "admin.user.list", true)),
-        ("PATCH", "/v1/users/{name}") => Some(("admin", "admin.user.modify", false)),
-        ("DELETE", "/v1/users/{name}") => Some(("admin", "admin.user.delete", false)),
+        ("PATCH", "/v1/users/:name") => Some(("admin", "admin.user.modify", false)),
+        ("DELETE", "/v1/users/:name") => Some(("admin", "admin.user.delete", false)),
         ("POST", "/v1/groups") => Some(("admin", "admin.group.create", false)),
         ("GET", "/v1/groups") => Some(("admin", "admin.group.list", true)),
-        ("DELETE", "/v1/groups/{name}") => Some(("admin", "admin.group.delete", false)),
+        ("DELETE", "/v1/groups/:name") => Some(("admin", "admin.group.delete", false)),
         ("POST", "/v1/groups/members") => Some(("admin", "admin.group.add_member", false)),
         ("DELETE", "/v1/groups/members") => Some(("admin", "admin.group.remove_member", false)),
 
         // Resources
         ("POST", "/v1/resources") => Some(("admin", "admin.resource.create", false)),
         ("GET", "/v1/resources") => Some(("admin", "admin.resource.list", true)),
-        ("PATCH", "/v1/resources/{name}") => Some(("admin", "admin.resource.modify", false)),
-        ("DELETE", "/v1/resources/{name}") => Some(("admin", "admin.resource.delete", false)),
+        ("PATCH", "/v1/resources/:name") => Some(("admin", "admin.resource.modify", false)),
+        ("DELETE", "/v1/resources/:name") => Some(("admin", "admin.resource.delete", false)),
         ("POST", "/v1/resources/children") => Some(("admin", "admin.resource.add_child", false)),
         ("DELETE", "/v1/resources/children") => {
             Some(("admin", "admin.resource.remove_child", false))
         }
-        ("POST", "/v1/resources/{name}/rebalance") => {
+        ("POST", "/v1/resources/:name/rebalance") => {
             Some(("admin", "admin.resource.rebalance", false))
         }
 
@@ -607,15 +607,15 @@ pub(crate) fn classify_http_route(
         ("POST", "/v1/rules/exec") => Some(("policy", "rule.exec", false)),
         ("POST", "/v1/rules/delay") => Some(("policy", "rule.delay.schedule", false)),
         ("GET", "/v1/rules/delay") => Some(("policy", "rule.delay.list", true)),
-        ("PATCH", "/v1/rules/delay/{id}") => Some(("policy", "rule.delay.modify", false)),
-        ("DELETE", "/v1/rules/delay/{id}") => Some(("policy", "rule.delay.delete", false)),
+        ("PATCH", "/v1/rules/delay/:id") => Some(("policy", "rule.delay.modify", false)),
+        ("DELETE", "/v1/rules/delay/:id") => Some(("policy", "rule.delay.delete", false)),
         ("POST", "/v1/quotas") => Some(("admin", "admin.quota.set", false)),
         ("GET", "/v1/quotas") => Some(("admin", "admin.quota.list", true)),
         ("DELETE", "/v1/quotas") => Some(("admin", "admin.quota.delete", false)),
         ("POST", "/v1/tickets") => Some(("ticket", "ticket.create", false)),
         ("GET", "/v1/tickets") => Some(("ticket", "ticket.list", true)),
-        ("PATCH", "/v1/tickets/{ticket}") => Some(("ticket", "ticket.modify", false)),
-        ("DELETE", "/v1/tickets/{ticket}") => Some(("ticket", "ticket.delete", false)),
+        ("PATCH", "/v1/tickets/:ticket") => Some(("ticket", "ticket.modify", false)),
+        ("DELETE", "/v1/tickets/:ticket") => Some(("ticket", "ticket.delete", false)),
         ("POST", "/v1/admin/reload_peps") => Some(("admin", "admin.pep.reload", false)),
         ("POST", "/v1/internal/genquery1") => Some(("query", "query.internal", true)),
         ("POST", "/v1/internal/msi") => Some(("policy", "msi.exec", false)),

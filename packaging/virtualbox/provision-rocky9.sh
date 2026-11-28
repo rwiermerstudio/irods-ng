@@ -435,9 +435,44 @@ systemctl enable rods-mover rods-rule-engine rods-ctrl yoda-portal httpd yoda-da
 systemctl restart rods-mover rods-rule-engine rods-ctrl yoda-portal httpd
 systemctl restart yoda-davrods || true
 
-# 11. Bootstrap default irodsResc + Yoda demo users (researcher/test, datamanager/test)
+# 11. Bootstrap default irodsResc, Yoda system collections, metadata schemas & demo researcher
 sleep 3
 /usr/local/bin/rods-cli iinit --endpoint http://127.0.0.1:8080 --zone tempZone --user rods --password "$ADMIN_PASS" || true
+/usr/local/bin/iadmin mkresc irodsResc unixfilesystem 127.0.0.1:8450:/var/lib/irods-ng/vault || true
+/usr/local/bin/iadmin mkgroup public || true
+/usr/local/bin/iadmin mkgroup rodsadmin || true
+/usr/local/bin/iadmin atg rodsadmin rods || true
+/usr/local/bin/iadmin mkuser researcher test user || true
+/usr/local/bin/iadmin atg public rods || true
+/usr/local/bin/iadmin atg public researcher || true
+/usr/local/bin/iadmin mkgroup research-initial || true
+/usr/local/bin/iadmin mkgroup vault-initial || true
+/usr/local/bin/imeta add -u research-initial category test-automation "" || true
+/usr/local/bin/imeta add -u research-initial subcategory initial "" || true
+/usr/local/bin/imeta add -u vault-initial category test-automation "" || true
+/usr/local/bin/iadmin atg research-initial researcher || true
+/usr/local/bin/imkdir -p /tempZone/home/research-initial /tempZone/home/vault-initial /tempZone/yoda/schemas /tempZone/yoda/revisions /tempZone/yoda/flags || true
+/usr/local/bin/ichmod -r inherit /tempZone/home/research-initial || true
+/usr/local/bin/ichmod -r own research-initial /tempZone/home/research-initial || true
+/usr/local/bin/ichmod -r read research-initial /tempZone/home/vault-initial || true
+
+# Upload Yoda metadata schemas into /tempZone/yoda/schemas and mark user-selectable schemas
+for sdir in /opt/irods-ng/yoda-ruleset/schemas/*/; do
+  [ -d "$sdir" ] || continue
+  sname="$(basename "$sdir")"
+  /usr/local/bin/imkdir -p "/tempZone/yoda/schemas/${sname}" || true
+  for f in "$sdir"*; do
+    [ -f "$f" ] || continue
+    /usr/local/bin/iput "$f" "/tempZone/yoda/schemas/${sname}/$(basename "$f")" || true
+  done
+  case "$sname" in
+    default-3|default-2|core-2|dag-0|epos-msl-1|hptlab-1|teclab-1|vollmer-0)
+      /usr/local/bin/imeta add -C "/tempZone/yoda/schemas/${sname}" org_schema_user_selectable True "" || true
+      ;;
+  esac
+done
+/usr/local/bin/ichmod -r read public /tempZone/yoda/schemas || true
+/usr/local/bin/ichmod -r read researcher /tempZone/yoda/schemas || true
 
 cat >/etc/motd <<'MOTD'
 ======================================================================

@@ -125,22 +125,97 @@ python3.12 -m venv /opt/irods-ng/venv
 /opt/irods-ng/venv/bin/pip install --upgrade pip
 /opt/irods-ng/venv/bin/pip install requests orjson jsonschema lxml python-irodsclient flask gunicorn
 
-# 7. Install stock Yoda Portal (Flask app served behind Apache HTTPS :443)
+# 7. Install stock Yoda Portal (Flask app served via Gunicorn behind Apache HTTPS :443)
 git clone --depth 1 "$YODA_PORTAL_REPO" /opt/irods-ng/yoda-portal
 if [ -f /opt/irods-ng/yoda-portal/requirements.txt ]; then
-  /opt/irods-ng/venv/bin/pip install -r /opt/irods-ng/yoda-portal/requirements.txt || true
+  grep -vE '^(mod-wsgi|mod_wsgi)' /opt/irods-ng/yoda-portal/requirements.txt >/tmp/yoda-portal-req.txt
+  /opt/irods-ng/venv/bin/pip install -r /tmp/yoda-portal-req.txt
+  rm -f /tmp/yoda-portal-req.txt
 fi
+mkdir -p /var/lib/irods-ng/flask-sessions /var/lib/irods-ng/monitor /opt/irods-ng/yoda-portal/config
 cat >/opt/irods-ng/yoda-portal/flask.cfg <<'CFG'
-SECRET_KEY = "yoda-vm-dev-secret-change-in-production"
+import ssl
+
+# General Flask configuration
+SECRET_KEY          = "yoda-vm-dev-secret-change-in-production"
+PORTAL_TITLE_TEXT   = "Yoda (irods-ng)"
+YODA_VERSION        = "2.0"
+YODA_ENVIRONMENT    = "development"
+YODA_COMMIT         = "irods-ng-vm"
+RESEARCH_ENABLED    = True
+OPEN_SEARCH_ENABLED = False
+DEPOSIT_ENABLED     = False
+DATAREQUEST_ENABLED = False
+TOKENS_ENABLED      = False
+TOKEN_LIFETIME      = 72
+SRAM_ENABLED        = False
+CACHING_ENABLED     = False
+OIDC_ENABLED        = False
+
+# Logging configuration
+LOG_API_CALL_DURATION = False
+
+# Flask-Session configuration
+SESSION_TYPE               = "filesystem"
+SESSION_COOKIE_NAME        = "yoda_session"
+SESSION_COOKIE_HTTPONLY    = True
+SESSION_COOKIE_SECURE      = True
+SESSION_COOKIE_SAMESITE    = "Lax"
+PERMANENT_SESSION_LIFETIME = 3600
+SESSION_USE_SIGNER         = True
+SESSION_FILE_DIR           = "/var/lib/irods-ng/flask-sessions"
+
+# iRODS authentication configuration (connects to local irods-ng :1247)
 IRODS_ICAT_HOSTNAME = "127.0.0.1"
-IRODS_ICAT_PORT = 1247
-IRODS_DEFAULT_ZONE = "tempZone"
-IRODS_DEFAULT_RESC = "irodsResc"
-IRODS_AUTH_SCHEME = "PAM"
-YODA_VERSION = "2.0"
-YODA_ENVIRONMENT = "development"
+IRODS_ICAT_PORT     = "1247"
+IRODS_DEFAULT_ZONE  = "tempZone"
+IRODS_DEFAULT_RESC  = "irodsResc"
+IRODS_SSL_CA_FILE   = "/etc/irods-ng/certs/server.crt"
+IRODS_AUTH_SCHEME   = "PAM"
+
+_ssl_ctx = ssl.create_default_context(
+    purpose=ssl.Purpose.SERVER_AUTH,
+    cafile=IRODS_SSL_CA_FILE,
+)
+_ssl_ctx.check_hostname = False
+_ssl_ctx.verify_mode = ssl.CERT_NONE
+
+IRODS_CLIENT_OPTIONS_FOR_SSL = {
+    "irods_client_server_policy": "CS_NEG_REQUIRE",
+    "irods_client_server_negotiation": "request_server_negotiation",
+    "irods_ssl_ca_certificate_file": IRODS_SSL_CA_FILE,
+    "irods_ssl_verify_server": "none",
+    "irods_encryption_key_size": 16,
+    "irods_encryption_salt_size": 8,
+    "irods_encryption_num_hash_rounds": 16,
+    "irods_encryption_algorithm": "AES-256-CBC",
+}
+IRODS_SESSION_OPTIONS = {
+    "ssl_context": _ssl_ctx,
+    **IRODS_CLIENT_OPTIONS_FOR_SSL,
+    "authentication_scheme": IRODS_AUTH_SCHEME,
+    "application_name": "yoda-portal",
+}
+
+# Portal paths & theme
+YODA_PORTAL_PATH   = "/opt/irods-ng/yoda-portal"
+YODA_CONFIG_PATH   = "/opt/irods-ng/yoda-portal/config"
+YODA_THEME_PATH    = "/opt/irods-ng/yoda-portal/themes"
+YODA_THEME         = "uu"
+YODA_THEME_MAPPING = {}
+YODA_EUS_FQDN      = ""
+
+# Data request & upload defaults
+DATAREQUEST_HELP_CONTACT_NAME  = "Yoda Admin"
+DATAREQUEST_HELP_CONTACT_EMAIL = "admin@yoda.local"
+UPLOAD_PART_FILES              = True
+TEXT_FILE_EXTENSIONS           = ["txt", "md", "json", "csv", "xml", "yml", "yaml"]
+
+# Monitor thread configuration
+MONITOR_OUTPUT_DIR  = "/var/lib/irods-ng/monitor"
+MONITOR_SIGNAL_FILE = "/var/lib/irods-ng/monitor/signal"
 CFG
-chown -R rods:rods /opt/irods-ng
+chown -R rods:rods /opt/irods-ng /var/lib/irods-ng
 
 # 8. Hardened systemd units (LoadCredential= + bidirectional UDS SO_PEERCRED)
 cat >/etc/systemd/system/rods-mover.service <<'UNIT'
@@ -227,7 +302,7 @@ After=rods-ctrl.service
 User=rods
 Group=rods
 WorkingDirectory=/opt/irods-ng/yoda-portal
-ExecStart=/opt/irods-ng/venv/bin/gunicorn -w 2 -b 127.0.0.1:5000 "yoda:create_app()"
+ExecStart=/opt/irods-ng/venv/bin/gunicorn -w 2 -b 127.0.0.1:5000 app:app
 Restart=always
 RestartSec=3
 
@@ -262,14 +337,33 @@ UNIT
 podman pull "$DAVRODS_IMAGE" || echo "[irods-ng] Note: DavRODS image pull deferred to first boot"
 
 # 10. Apache HTTPS reverse proxy for Yoda Portal (:443 -> 127.0.0.1:5000)
-cat >/etc/httpd/conf.d/yoda-portal.conf <<'APACHE'
+install -m 0644 /etc/irods-ng/certs/server.crt /etc/pki/tls/certs/yoda-portal.crt
+install -m 0600 /etc/irods-ng/certs/server.key /etc/pki/tls/private/yoda-portal.key
+restorecon -RF /etc/pki/tls 2>/dev/null || true
+setsebool -P httpd_can_network_connect 1 || true
+
+# Disable Rocky default welcome page & default _default_:443 vhost in ssl.conf
+rm -f /etc/httpd/conf.d/welcome.conf /etc/httpd/conf.d/yoda-portal.conf
+cat >/etc/httpd/conf.d/ssl.conf <<'SSLCONF'
+Listen 443 https
+SSLPassPhraseDialog exec:/usr/libexec/httpd-ssl-pass-dialog
+SSLSessionCache shmcb:/run/httpd/sslcache(512000)
+SSLSessionCacheTimeout 300
+SSLRandomSeed startup file:/dev/urandom 256
+SSLRandomSeed connect builtin
+SSLCryptoDevice builtin
+SSLCONF
+
+cat >/etc/httpd/conf.d/00-yoda-portal.conf <<'APACHE'
 <VirtualHost *:443>
     ServerName yoda-irods-ng.local
+    ServerAlias localhost 127.0.0.1
     SSLEngine on
-    SSLCertificateFile /etc/irods-ng/certs/server.crt
-    SSLCertificateKeyFile /etc/irods-ng/certs/server.key
+    SSLCertificateFile /etc/pki/tls/certs/yoda-portal.crt
+    SSLCertificateKeyFile /etc/pki/tls/private/yoda-portal.key
 
     ProxyPreserveHost On
+    RequestHeader set X-Forwarded-Proto "https"
     ProxyPass / http://127.0.0.1:5000/
     ProxyPassReverse / http://127.0.0.1:5000/
 </VirtualHost>

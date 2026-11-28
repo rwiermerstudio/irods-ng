@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -31,6 +31,23 @@ use crate::session::{
 };
 
 const CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB parallel chunks
+
+static INVOKED_CMD: OnceLock<String> = OnceLock::new();
+
+fn http_client() -> Client {
+    let mut headers = reqwest::header::HeaderMap::new();
+    let label = format!(
+        "rods-cli/{}",
+        INVOKED_CMD.get().map(String::as_str).unwrap_or("cli")
+    );
+    if let Ok(val) = reqwest::header::HeaderValue::from_str(&label) {
+        headers.insert("x-rods-client", val);
+    }
+    Client::builder()
+        .default_headers(headers)
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
 
 async fn cmd_iinit(args: &[String]) -> Result<()> {
     let mut endpoint = std::env::var("RODS_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
@@ -79,7 +96,7 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
         }
     };
 
-    let client = Client::new();
+    let client = http_client();
     let resp = check_resp(
         client
             .post(format!("{}/v1/auth/login", endpoint.trim_end_matches('/')))
@@ -120,7 +137,7 @@ fn cmd_ienv() -> Result<()> {
 
 async fn cmd_iadmin(args: &[String]) -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     if args.is_empty() {
         bail!(
             "usage: iadmin <lr|mkresc|rmresc|modresc|addchildtoresc|rmchildfromresc|lu|lg|mkuser|moduser|rmuser|mkgroup|rmgroup|atg|rfg> ..."
@@ -552,7 +569,7 @@ async fn cmd_imkdir(args: &[String]) -> Result<()> {
     if paths.is_empty() {
         bail!("usage: imkdir [-p] <collection>");
     }
-    let client = Client::new();
+    let client = http_client();
     for p in paths {
         let logical = resolve_logical_path(&p, &sess);
         check_resp(
@@ -593,7 +610,7 @@ async fn cmd_ils(args: &[String]) -> Result<()> {
         .map(|t| resolve_logical_path(&t, &sess))
         .unwrap_or_else(|| current_collection(&sess));
 
-    let client = Client::new();
+    let client = http_client();
     if show_acls {
         let resp: ListAclsResponse = check_resp(
             client
@@ -714,7 +731,7 @@ async fn cmd_iput(args: &[String]) -> Result<()> {
     };
 
     let started = Instant::now();
-    let client = Client::new();
+    let client = http_client();
 
     // 1. Initiate upload with rods-ctrl -> get Ed25519 CapabilityTicket
     let init_resp: InitiateUploadResponse = check_resp(
@@ -882,7 +899,7 @@ async fn cmd_iget(args: &[String]) -> Result<()> {
     }
 
     let started = Instant::now();
-    let client = Client::new();
+    let client = http_client();
 
     // 1. Request download ticket from rods-ctrl
     let init: InitiateDownloadResponse = check_resp(
@@ -996,7 +1013,7 @@ async fn cmd_iget(args: &[String]) -> Result<()> {
 
 async fn cmd_irm(args: &[String]) -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let mut force = false;
     let mut unregister = false;
     let mut targets = Vec::new();
@@ -1033,7 +1050,7 @@ async fn cmd_irm(args: &[String]) -> Result<()> {
 
 async fn cmd_imeta(args: &[String]) -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     if args.len() < 3 {
         bail!("usage: imeta <add|ls|rm> <-d|-C|-R|-u> <target> [attr] [val] [unit]");
     }
@@ -1134,7 +1151,7 @@ async fn cmd_iquery(args: &[String]) -> Result<()> {
     }
     let query = query_parts.join(" ");
 
-    let client = Client::new();
+    let client = http_client();
     let resp: QueryResponse = check_resp(
         client
             .post(format!("{}/v1/query", sess.endpoint))
@@ -1194,7 +1211,7 @@ async fn cmd_ichmod(args: &[String]) -> Result<()> {
     {
         let permission = positional[0].clone();
         let path = resolve_logical_path(&positional[1], &sess);
-        let client = Client::new();
+        let client = http_client();
         check_resp(
             client
                 .post(format!("{}/v1/acls", sess.endpoint))
@@ -1219,7 +1236,7 @@ async fn cmd_ichmod(args: &[String]) -> Result<()> {
     let principal = positional[1].clone();
     let path = resolve_logical_path(&positional[2], &sess);
 
-    let client = Client::new();
+    let client = http_client();
     check_resp(
         client
             .post(format!("{}/v1/acls", sess.endpoint))
@@ -1261,7 +1278,7 @@ async fn cmd_irepl(args: &[String]) -> Result<()> {
     }
     let logical_path = resolve_logical_path(&positional[0], &sess);
 
-    let client = Client::new();
+    let client = http_client();
     let resp: ReplicateResponse = check_resp(
         client
             .post(format!("{}/v1/objects/replicate", sess.endpoint))
@@ -1311,7 +1328,7 @@ async fn cmd_itrim(args: &[String]) -> Result<()> {
     }
     let logical_path = resolve_logical_path(&positional[0], &sess);
 
-    let client = Client::new();
+    let client = http_client();
     let resp: TrimResponse = check_resp(
         client
             .post(format!("{}/v1/objects/trim", sess.endpoint))
@@ -1383,7 +1400,7 @@ async fn cmd_irestore(args: &[String]) -> Result<()> {
         query.push(("tier", t));
     }
 
-    let client = Client::new();
+    let client = http_client();
     let url = format!("{}/v1/objects/restore", sess.endpoint);
     let req = if status_only {
         client.get(&url)
@@ -1415,7 +1432,7 @@ async fn cmd_icd(args: &[String]) -> Result<()> {
     } else {
         resolve_logical_path(&args[0], &sess)
     };
-    let client = Client::new();
+    let client = http_client();
     check_resp(
         client
             .get(format!("{}/v1/collections/list", sess.endpoint))
@@ -1456,7 +1473,7 @@ async fn cmd_ipasswd(args: &[String]) -> Result<()> {
     if new_pw.is_empty() {
         bail!("password must not be empty");
     }
-    let client = Client::new();
+    let client = http_client();
     check_resp(
         client
             .patch(format!("{}/v1/users/{}", sess.endpoint, sess.username))
@@ -1479,7 +1496,7 @@ async fn cmd_iuserinfo(args: &[String]) -> Result<()> {
         .first()
         .cloned()
         .unwrap_or_else(|| sess.username.clone());
-    let client = Client::new();
+    let client = http_client();
     let users: Vec<UserInfo> = check_resp(
         client
             .get(format!("{}/v1/users", sess.endpoint))
@@ -1532,7 +1549,7 @@ async fn cmd_imv(args: &[String]) -> Result<()> {
     let sess = load_session()?;
     let src = resolve_logical_path(&args[0], &sess);
     let dst = resolve_logical_path(&args[1], &sess);
-    let client = Client::new();
+    let client = http_client();
     check_resp(
         client
             .post(format!("{}/v1/objects/move", sess.endpoint))
@@ -1608,7 +1625,7 @@ async fn cmd_ichksum(args: &[String]) -> Result<()> {
         .rsplit_once('/')
         .ok_or_else(|| anyhow!("invalid logical path: {target}"))?;
     let coll_path = if coll.is_empty() { "/" } else { coll };
-    let client = Client::new();
+    let client = http_client();
     let listing: ListCollectionResponse = check_resp(
         client
             .get(format!("{}/v1/collections/list", sess.endpoint))
@@ -1721,7 +1738,7 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
         bail!("usage: irule [-d <delay_secs>] [--freq '<spec>'] [-F <file> | <rule_text>]");
     };
 
-    let client = Client::new();
+    let client = http_client();
     if let Some(delay) = delay_secs {
         let info: DelayRuleInfo = check_resp(
             client
@@ -1774,7 +1791,7 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
 
 async fn cmd_iqstat() -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let list: Vec<DelayRuleInfo> = check_resp(
         client
             .get(format!("{}/v1/rules/delay", sess.endpoint))
@@ -1806,7 +1823,7 @@ async fn cmd_iqmod(args: &[String]) -> Result<()> {
         bail!("usage: iqmod <rule_exec_id> <priority|frequency|delay_seconds|rule_body|status> <value>");
     }
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let updated: DelayRuleInfo = check_resp(
         client
             .patch(format!("{}/v1/rules/delay/{}", sess.endpoint, args[0]))
@@ -1833,7 +1850,7 @@ async fn cmd_iqdel(args: &[String]) -> Result<()> {
         bail!("usage: iqdel <rule_exec_id>...");
     }
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     for id in args {
         check_resp(
             client
@@ -1853,7 +1870,7 @@ async fn cmd_iticket(args: &[String]) -> Result<()> {
         bail!("usage: iticket <create|ls|mod|delete> ...");
     }
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     match args[0].as_str() {
         "create" => {
             if args.len() < 3 {
@@ -1945,7 +1962,7 @@ async fn cmd_iticket(args: &[String]) -> Result<()> {
 
 async fn cmd_iquota(args: &[String]) -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     match args.first().map(|s| s.as_str()) {
         Some("set") => {
             if args.len() < 4 {
@@ -2066,7 +2083,7 @@ async fn cmd_irsync(args: &[String]) -> Result<()> {
         bail!("usage: irsync [-r] [-R resource] <src | i:src> <dst | i:dst>");
     }
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let src = &pos[0];
     let dst = &pos[1];
 
@@ -2257,7 +2274,7 @@ async fn cmd_itree(args: &[String]) -> Result<()> {
         .map(|t| resolve_logical_path(&t, &sess))
         .unwrap_or_else(|| current_collection(&sess));
     println!("{root}");
-    let client = Client::new();
+    let client = http_client();
     let (colls, objs) =
         print_tree_recursive(&client, &sess, &root, "", 0, max_depth, collections_only).await?;
     println!("\n{colls} collections, {objs} data objects");
@@ -2269,7 +2286,7 @@ async fn cmd_isysmeta(args: &[String]) -> Result<()> {
         bail!("usage: isysmeta <ls <path> | mod <path> <datatype|comment|expiry> <value>>");
     }
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     match args[0].as_str() {
         "ls" => {
             let logical = resolve_logical_path(&args[1], &sess);
@@ -2349,7 +2366,7 @@ async fn cmd_ireg(args: &[String]) -> Result<()> {
         (0, None)
     };
     let logical = resolve_logical_path(&pos[1], &sess);
-    let client = Client::new();
+    let client = http_client();
     check_resp(
         client
             .post(format!("{}/v1/objects/register", sess.endpoint))
@@ -2372,7 +2389,7 @@ async fn cmd_ireg(args: &[String]) -> Result<()> {
 async fn cmd_irmtrash() -> Result<()> {
     let sess = load_session()?;
     let trash_coll = format!("/{}/trash/home/{}", sess.zone_name, sess.username);
-    let client = Client::new();
+    let client = http_client();
     let resp = client
         .get(format!("{}/v1/collections/list", sess.endpoint))
         .bearer_auth(&sess.token)
@@ -2404,7 +2421,7 @@ async fn cmd_irmtrash() -> Result<()> {
 
 async fn cmd_imiscsvrinfo() -> Result<()> {
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let info: ServerVersionInfo = check_resp(
         client
             .get(format!("{}/v1/version", sess.endpoint))
@@ -2465,7 +2482,7 @@ async fn cmd_ibun(args: &[String]) -> Result<()> {
     }
 
     let sess = load_session()?;
-    let client = Client::new();
+    let client = http_client();
     let bundle_path = resolve_logical_path(&pos[0], &sess);
     let coll_path = resolve_logical_path(&pos[1], &sess);
     let work = std::env::temp_dir().join(format!(
@@ -2600,6 +2617,7 @@ async fn main() -> Result<()> {
     } else {
         (invoked, &raw_args[1..])
     };
+    let _ = INVOKED_CMD.set(cmd.to_string());
 
     match cmd {
         "iinit" => cmd_iinit(rest).await,

@@ -4,15 +4,16 @@
 //! executes them against the configured `rods-rule-engine` worker pool (over UDS or HTTP),
 //! and handles one-shot, `REPEAT FOREVER`, and `REPEAT N TIMES` schedules.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use rods_core::{
-    sign_payload, DelayRuleInfo, ExecRuleRequest, ExecRuleResponse, ModifyDelayRuleRequest,
-    ScheduleDelayRuleRequest, SessionClaims,
+    sign_payload, AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
+    DelayRuleInfo, ExecRuleRequest, ExecRuleResponse, ModifyDelayRuleRequest, RuleAuditEntry,
+    ScheduleDelayRuleRequest, SessionClaims, AUDIT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -461,8 +462,69 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
         };
 
         debug!(rule_exec_id = id, rule = %rule_name, user = %user_name, "executing delayed rule");
+        let started = Instant::now();
         let res = invoke_rule_engine(state, &claims, body).await;
+        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
         let now_str = Utc::now().timestamp().to_string();
+
+        if state.audit.is_enabled() {
+            let (status_str, code, err_msg) = match &res {
+                Ok(out) if out.status == 0 => ("ok", 0, None),
+                Ok(out) => (
+                    "error",
+                    out.status,
+                    Some(format!("status={}: {}", out.status, out.stderr.trim())),
+                ),
+                Err(e) => ("error", e.0.as_u16() as i32, Some(e.1.clone())),
+            };
+            state.audit.emit(AuditEvent {
+                schema_version: AUDIT_SCHEMA_VERSION.to_string(),
+                event_id: Uuid::new_v4(),
+                request_id: None,
+                timestamp: Utc::now(),
+                duration_ms: dur_ms,
+                outcome: AuditOutcome {
+                    status: status_str.to_string(),
+                    code,
+                    error: err_msg,
+                },
+                actor: AuditActor {
+                    principal_id: if principal_id.is_nil() {
+                        None
+                    } else {
+                        Some(principal_id)
+                    },
+                    username: user_name.clone(),
+                    zone: state.zone_name.clone(),
+                    proxy_user: None,
+                    is_admin,
+                    auth_scheme: Some("delay_server".to_string()),
+                    source_ip: None,
+                },
+                access: AuditAccess {
+                    category: "policy".to_string(),
+                    action: "rule.delay.run".to_string(),
+                    protocol: "delay_server".to_string(),
+                    api: "DELAY_SERVER_EXEC".to_string(),
+                    client_app: "rods-delay-server".to_string(),
+                    is_read: false,
+                },
+                target: AuditTarget {
+                    kind: Some("rule".to_string()),
+                    id: Some(id.to_string()),
+                    ..Default::default()
+                },
+                policy: AuditPolicyTrace {
+                    peps: Vec::new(),
+                    rules: vec![RuleAuditEntry {
+                        rule_name: rule_name.clone(),
+                        rule_exec_id: Some(id),
+                        status: code,
+                        duration_ms: dur_ms,
+                    }],
+                },
+            });
+        }
 
         match res {
             Ok(out) if out.status == 0 => {

@@ -18,10 +18,18 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
+use rods_core::{
+    AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
+    PepAuditEntry, AUDIT_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::audit::AuditEmitter;
 
 /// Known static and dynamic iRODS PEPs mapped to bitset indices for O(1) lookup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -603,25 +611,36 @@ pub struct PepDispatcher {
     resolved_names: RwLock<HashMap<PepId, String>>,
     manifest_version: RwLock<String>,
     engine_base_url: Option<String>,
+    engine_is_uds: bool,
     http: reqwest::Client,
     post_mode: PepPostMode,
     post_tx: Option<mpsc::Sender<PostPepJob>>,
     max_depth: u8,
     native_handlers: Vec<Arc<dyn PepHandler>>,
     pub lock_cache: Arc<YodaLockCache>,
+    audit: AuditEmitter,
 }
 
 impl PepDispatcher {
     /// Build a `PepDispatcher` from an optional rule-engine URL (`http://...` or `unix:///...`).
     /// When `RODS_PEPS_ENABLED=0` or `engine_url` is `None`, all PEP checks are no-ops (~1 ns).
+    #[allow(dead_code)]
     pub fn new(engine_url: Option<String>, enabled: bool) -> Arc<Self> {
+        Self::new_with_audit(engine_url, enabled, AuditEmitter::noop())
+    }
+
+    pub fn new_with_audit(
+        engine_url: Option<String>,
+        enabled: bool,
+        audit: AuditEmitter,
+    ) -> Arc<Self> {
         let post_mode = PepPostMode::from_env();
         let max_depth = std::env::var("RODS_PEP_MAX_DEPTH")
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(4);
 
-        let (http, engine_base_url) = match engine_url {
+        let (http, engine_base_url, engine_is_uds) = match engine_url {
             Some(ref u) if u.starts_with("unix://") => {
                 let sock = u.trim_start_matches("unix://");
                 let client = reqwest::Client::builder()
@@ -630,7 +649,7 @@ impl PepDispatcher {
                     .timeout(Duration::from_secs(15))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
-                (client, Some("http://localhost".to_string()))
+                (client, Some("http://localhost".to_string()), true)
             }
             Some(u) => {
                 let client = reqwest::Client::builder()
@@ -639,9 +658,9 @@ impl PepDispatcher {
                     .timeout(Duration::from_secs(15))
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
-                (client, Some(u.trim_end_matches('/').to_string()))
+                (client, Some(u.trim_end_matches('/').to_string()), false)
             }
-            None => (reqwest::Client::new(), None),
+            None => (reqwest::Client::new(), None, false),
         };
 
         let (post_tx, mut post_rx) = if enabled && engine_base_url.is_some() {
@@ -653,14 +672,34 @@ impl PepDispatcher {
 
         if let (Some(base), Some(mut rx)) = (engine_base_url.clone(), post_rx.take()) {
             let worker_http = http.clone();
+            let worker_audit = audit.clone();
+            let engine_label = if engine_is_uds {
+                "python_uds"
+            } else {
+                "python_http"
+            };
             tokio::spawn(async move {
                 while let Some(job) = rx.recv().await {
                     let http = worker_http.clone();
+                    let audit = worker_audit.clone();
                     let url = format!("{base}/v1/exec_pep");
                     tokio::spawn(async move {
-                        if let Err(e) = http.post(&url).json(&job.ctx).send().await {
-                            tracing::warn!(pep = %job.ctx.pep, error = %e, "async post-PEP dispatch failed");
-                        }
+                        let started = Instant::now();
+                        let res = http.post(&url).json(&job.ctx).send().await;
+                        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        let (decision, code, err_msg) = match res {
+                            Ok(r) if r.status().is_success() => ("allow", 0, None),
+                            Ok(r) => (
+                                "error",
+                                r.status().as_u16() as i32,
+                                Some(format!("HTTP {}", r.status())),
+                            ),
+                            Err(e) => {
+                                tracing::warn!(pep = %job.ctx.pep, error = %e, "async post-PEP dispatch failed");
+                                ("error", -1097000, Some(e.to_string()))
+                            }
+                        };
+                        emit_pep_audit(&audit, &job.ctx, "post", engine_label, decision, code, err_msg, dur_ms);
                     });
                 }
             });
@@ -681,12 +720,14 @@ impl PepDispatcher {
             resolved_names: RwLock::new(HashMap::new()),
             manifest_version: RwLock::new(String::new()),
             engine_base_url,
+            engine_is_uds,
             http,
             post_mode,
             post_tx,
             max_depth,
             native_handlers,
             lock_cache,
+            audit,
         })
     }
 
@@ -771,12 +812,28 @@ impl PepDispatcher {
         ctx.pep = pep_name;
         ctx.pep_depth = depth.saturating_add(1);
 
+        let started = Instant::now();
         // Native Rust fast-path handlers (~10 µs, bypasses Python IPC when resolved)
         for h in &self.native_handlers {
             if h.handles(id) {
                 match h.evaluate(id, &ctx).await {
-                    PepResolution::AllowFast => return PepDecision::Allow,
+                    PepResolution::AllowFast => {
+                        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        emit_pep_audit(&self.audit, &ctx, "pre", "rust_fast", "allow", 0, None, dur_ms);
+                        return PepDecision::Allow;
+                    }
                     PepResolution::Deny { code, reason } => {
+                        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        emit_pep_audit(
+                            &self.audit,
+                            &ctx,
+                            "pre",
+                            "rust_fast",
+                            "deny",
+                            code,
+                            Some(reason.clone()),
+                            dur_ms,
+                        );
                         return PepDecision::Deny { code, reason };
                     }
                     PepResolution::DeferToEngine => {}
@@ -784,7 +841,31 @@ impl PepDispatcher {
             }
         }
 
-        self.call_engine(&ctx).await
+        let decision = self.call_engine(&ctx).await;
+        let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let engine_label = if self.engine_is_uds {
+            "python_uds"
+        } else {
+            "python_http"
+        };
+        match &decision {
+            PepDecision::Allow => {
+                emit_pep_audit(&self.audit, &ctx, "pre", engine_label, "allow", 0, None, dur_ms);
+            }
+            PepDecision::Deny { code, reason } => {
+                emit_pep_audit(
+                    &self.audit,
+                    &ctx,
+                    "pre",
+                    engine_label,
+                    "deny",
+                    *code,
+                    Some(reason.clone()),
+                    dur_ms,
+                );
+            }
+        }
+        decision
     }
 
     /// Fire a post-PEP (`AsyncQueued` or `Sync` depending on `RODS_PEP_POST_MODE`).
@@ -805,7 +886,22 @@ impl PepDispatcher {
 
         match self.post_mode {
             PepPostMode::Sync => {
-                let _ = self.call_engine(&ctx).await;
+                let started = Instant::now();
+                let dec = self.call_engine(&ctx).await;
+                let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let engine_label = if self.engine_is_uds {
+                    "python_uds"
+                } else {
+                    "python_http"
+                };
+                match dec {
+                    PepDecision::Allow => {
+                        emit_pep_audit(&self.audit, &ctx, "post", engine_label, "allow", 0, None, dur_ms);
+                    }
+                    PepDecision::Deny { code, reason } => {
+                        emit_pep_audit(&self.audit, &ctx, "post", engine_label, "deny", code, Some(reason), dur_ms);
+                    }
+                }
             }
             PepPostMode::AsyncQueued => {
                 if let Some(ref tx) = self.post_tx {
@@ -851,6 +947,94 @@ impl PepDispatcher {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pep_audit(
+    audit: &AuditEmitter,
+    ctx: &PepContext,
+    phase: &str,
+    engine: &str,
+    decision: &str,
+    code: i32,
+    error: Option<String>,
+    duration_ms: f64,
+) {
+    if !audit.is_enabled() || !audit.audit_peps() {
+        return;
+    }
+    let logical_path = if !ctx.obj_path.is_empty() {
+        Some(ctx.obj_path.clone())
+    } else if !ctx.coll_path.is_empty() {
+        Some(ctx.coll_path.clone())
+    } else if !ctx.path.is_empty() {
+        Some(ctx.path.clone())
+    } else {
+        None
+    };
+    let status = match decision {
+        "allow" => "ok",
+        "deny" => "denied",
+        _ => "error",
+    };
+    audit.emit(AuditEvent {
+        schema_version: AUDIT_SCHEMA_VERSION.to_string(),
+        event_id: Uuid::new_v4(),
+        request_id: None,
+        timestamp: Utc::now(),
+        duration_ms,
+        outcome: AuditOutcome {
+            status: status.to_string(),
+            code,
+            error,
+        },
+        actor: AuditActor {
+            principal_id: None,
+            username: ctx.client_user.clone(),
+            zone: ctx.client_zone.clone(),
+            proxy_user: if ctx.proxy_user.is_empty() || ctx.proxy_user == ctx.client_user {
+                None
+            } else {
+                Some(ctx.proxy_user.clone())
+            },
+            is_admin: ctx.is_admin,
+            auth_scheme: None,
+            source_ip: None,
+        },
+        access: AuditAccess {
+            category: "policy".to_string(),
+            action: "pep.exec".to_string(),
+            protocol: engine.to_string(),
+            api: ctx.pep.clone(),
+            client_app: "pep-dispatcher".to_string(),
+            is_read: false,
+        },
+        target: AuditTarget {
+            kind: Some("pep".to_string()),
+            logical_path,
+            dst_path: if ctx.dst_path.is_empty() {
+                None
+            } else {
+                Some(ctx.dst_path.clone())
+            },
+            resource: if ctx.resc_name.is_empty() {
+                None
+            } else {
+                Some(ctx.resc_name.clone())
+            },
+            ..Default::default()
+        },
+        policy: AuditPolicyTrace {
+            peps: vec![PepAuditEntry {
+                pep: ctx.pep.clone(),
+                phase: phase.to_string(),
+                engine: engine.to_string(),
+                decision: decision.to_string(),
+                duration_ms,
+            }],
+            rules: Vec::new(),
+        },
+    });
 }
 
 #[cfg(test)]

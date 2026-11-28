@@ -10,13 +10,17 @@ mod query;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
 use rand::RngCore;
-use rods_core::SessionClaims;
+use rods_core::{
+    AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
+    SessionClaims, AUDIT_SCHEMA_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -125,6 +129,8 @@ pub(super) struct ConnState {
     pub proxy_zone: String,
     pub client_user: String,
     pub client_zone: String,
+    pub client_app: String,
+    pub peer_ip: Option<String>,
     pub claims: Option<SessionClaims>,
     pub challenge: Option<[u8; 64]>,
     pub pam_authenticated: bool,
@@ -181,13 +187,15 @@ impl ConnState {
 }
 
 impl ConnState {
-    fn new(zone: &str) -> Self {
+    fn new(zone: &str, peer_ip: Option<String>) -> Self {
         Self {
             native_prot: false,
             proxy_user: String::new(),
             proxy_zone: zone.to_string(),
             client_user: String::new(),
             client_zone: zone.to_string(),
+            client_app: "irods-client".to_string(),
+            peer_ip,
             claims: None,
             challenge: None,
             pam_authenticated: false,
@@ -270,7 +278,7 @@ pub async fn serve_irods_protocol(
         let acc = acceptor.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(e) = handle_connection(tcp, st, acc, idle_timeout).await {
+            if let Err(e) = handle_connection(tcp, peer, st, acc, idle_timeout).await {
                 debug!(peer = %peer, error = %e, "iRODS connection closed");
             }
         });
@@ -279,12 +287,13 @@ pub async fn serve_irods_protocol(
 
 async fn handle_connection(
     tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
     state: AppState,
     tls_acceptor: Arc<Option<TlsAcceptor>>,
     idle_timeout: std::time::Duration,
 ) -> Result<()> {
     let mut stream = IrodsStream::Plain(tcp);
-    let mut conn = ConnState::new(&state.zone_name);
+    let mut conn = ConnState::new(&state.zone_name, Some(peer.ip().to_string()));
 
     // 1. Expect RODS_CONNECT StartupPack_PI (with idle timeout)
     let Some(msg) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
@@ -311,9 +320,17 @@ async fn handle_connection(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| conn.proxy_zone.clone());
     let option = xml_tag(&msg.main_msg, "option").unwrap_or_default();
+    let app_hint = option
+        .replace("request_server_negotiation", "")
+        .trim()
+        .to_string();
+    if !app_hint.is_empty() {
+        conn.client_app = app_hint;
+    }
     debug!(
         user = %conn.client_user,
         native_prot = conn.native_prot,
+        client_app = %conn.client_app,
         "iRODS client connected"
     );
 
@@ -389,7 +406,15 @@ async fn handle_connection(
         if conn.native_prot {
             debug!(api_num = req.int_info, len = req.main_bytes.len(), "NATIVE_PROT API req");
         }
-        match req.int_info {
+        let api_started = Instant::now();
+        let api_num = req.int_info;
+        let xml_hint = if !conn.native_prot && state.audit.is_enabled() {
+            extract_irods_target_hint(api_num, &req.main_msg)
+        } else {
+            AuditTarget::default()
+        };
+
+        match api_num {
             SSL_START_AN => {
                 if let Some(acc) = tls_acceptor.as_ref() {
                     write_msg(&mut stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
@@ -519,9 +544,132 @@ async fn handle_connection(
                 write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, &format!("unsupported API {other}")).await?;
             }
         }
+
+        if state.audit.is_enabled() {
+            if let Some((category, action, api_name, is_read)) = classify_irods_api(api_num) {
+                let dur_ms = api_started.elapsed().as_secs_f64() * 1000.0;
+                let (principal_id, is_admin) = conn
+                    .claims
+                    .as_ref()
+                    .map(|c| (Some(c.principal_id), c.is_admin))
+                    .unwrap_or((None, false));
+                let protocol = if conn.native_prot {
+                    "irods_native"
+                } else {
+                    "irods_xml"
+                };
+                let auth_scheme = if conn.pam_authenticated {
+                    Some("pam".to_string())
+                } else if conn.claims.is_some() {
+                    Some("native".to_string())
+                } else {
+                    None
+                };
+                state.audit.emit(AuditEvent {
+                    schema_version: AUDIT_SCHEMA_VERSION.to_string(),
+                    event_id: Uuid::new_v4(),
+                    request_id: None,
+                    timestamp: Utc::now(),
+                    duration_ms: dur_ms,
+                    outcome: AuditOutcome {
+                        status: "ok".to_string(),
+                        code: 0,
+                        error: None,
+                    },
+                    actor: AuditActor {
+                        principal_id,
+                        username: conn.client_user.clone(),
+                        zone: conn.client_zone.clone(),
+                        proxy_user: if conn.proxy_user.is_empty()
+                            || conn.proxy_user == conn.client_user
+                        {
+                            None
+                        } else {
+                            Some(conn.proxy_user.clone())
+                        },
+                        is_admin,
+                        auth_scheme,
+                        source_ip: conn.peer_ip.clone(),
+                    },
+                    access: AuditAccess {
+                        category: category.to_string(),
+                        action: action.to_string(),
+                        protocol: protocol.to_string(),
+                        api: format!("{api_name} ({api_num})"),
+                        client_app: conn.client_app.clone(),
+                        is_read,
+                    },
+                    target: xml_hint,
+                    policy: AuditPolicyTrace::default(),
+                });
+            }
+        }
     }
 
     Ok(())
+}
+
+/// Map an iRODS API number to `(category, action, api_name, is_read)`.
+/// Returns `None` for low-level transport/chunk/handshake frames that should not flood audit logs.
+fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'static str, bool)> {
+    match api_num {
+        AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
+            Some(("auth", "auth.pam", "PAM_AUTH_REQUEST_AN", false))
+        }
+        AUTHENTICATION_APN => Some(("auth", "auth.pam_interactive", "AUTHENTICATION_APN", false)),
+        AUTH_RESPONSE_AN => Some(("auth", "auth.native", "AUTH_RESPONSE_AN", false)),
+        DATA_OBJ_CREATE_AN => Some(("data", "data.create", "DATA_OBJ_CREATE_AN", false)),
+        DATA_OBJ_OPEN_AN => Some(("data", "data.open", "DATA_OBJ_OPEN_AN", true)),
+        DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        DATA_OBJ_UNLINK_AN => Some(("data", "data.delete", "DATA_OBJ_UNLINK_AN", false)),
+        DATA_OBJ_RENAME_AN => Some(("data", "data.move", "DATA_OBJ_RENAME_AN", false)),
+        DATA_OBJ_TRUNCATE_AN => Some(("data", "data.truncate", "DATA_OBJ_TRUNCATE_AN", false)),
+        DATA_OBJ_CHKSUM_AN => Some(("data", "data.checksum", "DATA_OBJ_CHKSUM_AN", false)),
+        DATA_OBJ_COPY_AN | DATA_OBJ_COPY_OLD_AN => {
+            Some(("data", "data.copy", "DATA_OBJ_COPY_AN", false))
+        }
+        OBJ_STAT_AN => Some(("data", "data.stat", "OBJ_STAT_AN", true)),
+        COLL_CREATE_AN => Some(("collection", "collection.create", "COLL_CREATE_AN", false)),
+        RM_COLL_AN => Some(("collection", "collection.delete", "RM_COLL_AN", false)),
+        OPEN_COLLECTION_AN => Some(("collection", "collection.list", "OPEN_COLLECTION_AN", true)),
+        MOD_AVU_METADATA_AN => Some(("metadata", "metadata.modify", "MOD_AVU_METADATA_AN", false)),
+        MOD_ACCESS_CONTROL_AN => Some(("acl", "acl.modify", "MOD_ACCESS_CONTROL_AN", false)),
+        GENERAL_ADMIN_AN => Some(("admin", "admin.general", "GENERAL_ADMIN_AN", false)),
+        EXEC_MY_RULE_AN => Some(("policy", "rule.exec", "EXEC_MY_RULE_AN", false)),
+        GEN_QUERY_AN => Some(("query", "query.genquery1", "GEN_QUERY_AN", true)),
+        _ => None,
+    }
+}
+
+fn extract_irods_target_hint(api_num: i32, xml: &str) -> AuditTarget {
+    let mut target = AuditTarget::default();
+    if let Some(p) = xml_tag(xml, "objPath").filter(|s| !s.is_empty()) {
+        target.logical_path = Some(p);
+    } else if let Some(c) = xml_tag(xml, "collName").filter(|s| !s.is_empty()) {
+        target.logical_path = Some(c);
+    }
+    if api_num == GENERAL_ADMIN_AN {
+        if let Some(a0) = xml_tag(xml, "arg0").filter(|s| !s.is_empty()) {
+            target.details.insert("op".into(), a0);
+        }
+        if let Some(a1) = xml_tag(xml, "arg1").filter(|s| !s.is_empty()) {
+            target.details.insert("target_kind".into(), a1);
+        }
+        if let Some(a2) = xml_tag(xml, "arg2").filter(|s| !s.is_empty()) {
+            target.details.insert("target_name".into(), a2);
+        }
+    } else if api_num == MOD_AVU_METADATA_AN {
+        if let Some(a0) = xml_tag(xml, "arg0").filter(|s| !s.is_empty()) {
+            target.details.insert("op".into(), a0);
+        }
+        if let Some(a2) = xml_tag(xml, "arg2").filter(|s| !s.is_empty()) {
+            target.logical_path = Some(a2);
+        }
+        if let Some(a3) = xml_tag(xml, "arg3").filter(|s| !s.is_empty()) {
+            target.details.insert("attr".into(), a3);
+        }
+    }
+    target
 }
 
 

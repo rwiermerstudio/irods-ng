@@ -1,4 +1,5 @@
 mod acl;
+mod audit;
 mod auth;
 mod delay;
 mod genquery1;
@@ -14,11 +15,13 @@ mod resc;
 mod tickets;
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
-use axum::extract::{Query, State};
+use axum::extract::{MatchedPath, Query, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -31,12 +34,13 @@ use rand::rngs::OsRng;
 use rand::seq::SliceRandom;
 use rods_core::{
     encode_signing_key, encode_verifying_key, sign_payload, signing_key_from_b64, verify_receipt,
-    verify_session, verifying_key_from_b64, AvuItem, AvuMutationRequest, CapabilityTicket,
+    verify_session, verifying_key_from_b64, AuditAccess, AuditActor, AuditEvent, AuditOutcome,
+    AuditPolicyTrace, AuditTarget, AvuItem, AvuMutationRequest, CapabilityTicket,
     CompleteUploadRequest, CreateCollectionRequest, CreateResourceRequest, CreateUserRequest,
     DataObjectInfo, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
     InitiateUploadResponse, ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse,
     ModifySysMetaRequest, MovePathRequest, PermissionLevel, RegisterObjectRequest, ReplicaInfo,
-    ResourceInfo, ServerVersionInfo, SessionClaims, SysMetaInfo, TicketOp,
+    ResourceInfo, ServerVersionInfo, SessionClaims, SysMetaInfo, TicketOp, AUDIT_SCHEMA_VERSION,
 };
 use serde::Deserialize;
 use sqlx::postgres::PgPoolOptions;
@@ -110,6 +114,27 @@ enum Command {
         query_default_limit: i64,
         #[arg(long, env = "RODS_QUERY_MAX_LIMIT", default_value_t = 10000)]
         query_max_limit: i64,
+        /// Path to structured JSONL audit log file (enables file audit sink)
+        #[arg(long, env = "RODS_AUDIT_FILE")]
+        audit_file: Option<PathBuf>,
+        /// Max bytes per audit JSONL file before automatic rotation (default: 100 MiB)
+        #[arg(long, env = "RODS_AUDIT_MAX_BYTES", default_value_t = 104_857_600)]
+        audit_max_bytes: u64,
+        /// Optional HTTP webhook URL for batched NDJSON audit delivery
+        #[arg(long, env = "RODS_AUDIT_WEBHOOK_URL")]
+        audit_webhook_url: Option<String>,
+        /// Path to file containing AMQP 0-9-1 broker URL (requires `--features audit-amqp`)
+        #[arg(long, env = "RODS_AUDIT_AMQP_URL_FILE")]
+        audit_amqp_url_file: Option<String>,
+        /// AMQP topic exchange name for audit events
+        #[arg(long, env = "RODS_AUDIT_AMQP_EXCHANGE", default_value = "irods_ng.audit")]
+        audit_amqp_exchange: String,
+        /// Opt-in: also audit read-only operations (list, download, stat, query)
+        #[arg(long, env = "RODS_AUDIT_READS", default_value_t = false)]
+        audit_reads: bool,
+        /// Audit PEP hook evaluations (pre/post, engine, decision, duration)
+        #[arg(long, env = "RODS_AUDIT_PEPS", default_value_t = true)]
+        audit_peps: bool,
     },
 }
 
@@ -128,6 +153,7 @@ pub(crate) struct AppState {
     pub auth: std::sync::Arc<dyn auth::AuthProvider>,
     pub resc_cache: resc::RescCache,
     pub pep: std::sync::Arc<pep::PepDispatcher>,
+    pub audit: audit::AuditEmitter,
 }
 
 #[derive(Debug)]
@@ -2060,6 +2086,13 @@ async fn main() -> Result<()> {
             query_timeout_ms,
             query_default_limit,
             query_max_limit,
+            audit_file,
+            audit_max_bytes,
+            audit_webhook_url,
+            audit_amqp_url_file,
+            audit_amqp_exchange,
+            audit_reads,
+            audit_peps,
         } => {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
@@ -2087,6 +2120,21 @@ async fn main() -> Result<()> {
                 env_name: "RODS_INTERNAL_SECRET",
             })?
             .map(std::sync::Arc::new);
+            let audit_amqp_url = rods_core::resolve_secret(rods_core::SecretSpec {
+                cred_name: "audit_amqp_url",
+                file_path: audit_amqp_url_file.as_deref(),
+                env_name: "RODS_AUDIT_AMQP_URL",
+            })?;
+
+            let audit_emitter = audit::AuditEmitter::start(audit::AuditConfig {
+                file_path: audit_file,
+                max_file_bytes: audit_max_bytes,
+                webhook_url: audit_webhook_url,
+                amqp_url: audit_amqp_url,
+                amqp_exchange: audit_amqp_exchange,
+                audit_reads,
+                audit_peps,
+            })?;
 
             let pool = PgPoolOptions::new()
                 .max_connections(db_max_conns)
@@ -2111,7 +2159,11 @@ async fn main() -> Result<()> {
             let peps_enabled = std::env::var("RODS_PEPS_ENABLED")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
-            let pep = pep::PepDispatcher::new(rule_engine_url.clone(), peps_enabled);
+            let pep = pep::PepDispatcher::new_with_audit(
+                rule_engine_url.clone(),
+                peps_enabled,
+                audit_emitter.clone(),
+            );
             if let Ok(locks_loaded) = pep.lock_cache.refresh_from_db(&pool).await {
                 info!(locks_loaded, "Hydrated Yoda org_lock fast-path cache");
             }
@@ -2147,6 +2199,7 @@ async fn main() -> Result<()> {
                 auth: std::sync::Arc::new(auth::DefaultAuthProvider),
                 resc_cache: resc::RescCache::new(),
                 pep,
+                audit: audit_emitter,
             };
 
             if let Some(irods_addr) = irods_bind {
@@ -2230,6 +2283,7 @@ async fn main() -> Result<()> {
                 .route("/healthz", get(healthz))
                 .route("/readyz", get(readyz))
                 .route("/v1/version", get(server_version))
+                .route("/v1/audit/stats", get(audit::audit_stats_endpoint))
                 .route("/v1/auth/login", post(login))
                 .route("/v1/users", post(create_user).get(acl::list_users))
                 .route(
@@ -2302,6 +2356,10 @@ async fn main() -> Result<()> {
                 .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
                 .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                 .route("/v1/internal/msi", post(internal_api::internal_msi))
+                .layer(middleware::from_fn_with_state(
+                    state.clone(),
+                    audit_http_middleware,
+                ))
                 .layer(middleware::from_fn(version_header_middleware))
                 .layer(TraceLayer::new_for_http())
                 .with_state(state);
@@ -2313,6 +2371,134 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+async fn audit_http_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if !state.audit.is_enabled() {
+        return next.run(req).await;
+    }
+
+    let method = req.method().clone();
+    let matched_path = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_else(|| req.uri().path().to_string());
+
+    let Some((category, action, is_read)) = audit::classify_http_route(&method, &matched_path)
+    else {
+        return next.run(req).await;
+    };
+    if is_read && !state.audit.audit_reads() {
+        return next.run(req).await;
+    }
+
+    let request_id = req
+        .headers()
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(String::from)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    let client_app = req
+        .headers()
+        .get("x-rods-client")
+        .or_else(|| req.headers().get(header::USER_AGENT))
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("http-client")
+        .to_string();
+
+    let source_ip = req
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().to_string());
+
+    let claims = authenticate(req.headers(), &state).ok();
+    let uri_path = req.uri().path().to_string();
+    let query_str = req.uri().query().map(String::from);
+
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+    let status_code = resp.status();
+    let outcome_status = if status_code.is_success() {
+        "ok"
+    } else if status_code == StatusCode::UNAUTHORIZED || status_code == StatusCode::FORBIDDEN {
+        "denied"
+    } else {
+        "error"
+    };
+
+    let mut target = AuditTarget::default();
+    if uri_path != matched_path {
+        target.id = Some(uri_path);
+    }
+    if let Some(q) = query_str {
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                if k == "path" {
+                    target.logical_path = Some(v.replace("%2F", "/").replace("%2f", "/"));
+                } else {
+                    target.details.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+    }
+
+    let actor = match claims {
+        Some(c) => AuditActor {
+            principal_id: Some(c.principal_id),
+            username: c.username,
+            zone: c.zone_name,
+            proxy_user: None,
+            is_admin: c.is_admin,
+            auth_scheme: Some("bearer_jwt".to_string()),
+            source_ip,
+        },
+        None => AuditActor {
+            principal_id: None,
+            username: "anonymous".to_string(),
+            zone: state.zone_name.clone(),
+            proxy_user: None,
+            is_admin: false,
+            auth_scheme: None,
+            source_ip,
+        },
+    };
+
+    state.audit.emit(AuditEvent {
+        schema_version: AUDIT_SCHEMA_VERSION.to_string(),
+        event_id: Uuid::new_v4(),
+        request_id: Some(request_id),
+        timestamp: Utc::now(),
+        duration_ms: dur_ms,
+        outcome: AuditOutcome {
+            status: outcome_status.to_string(),
+            code: status_code.as_u16() as i32,
+            error: None,
+        },
+        actor,
+        access: AuditAccess {
+            category: category.to_string(),
+            action: action.to_string(),
+            protocol: "http_rest".to_string(),
+            api: format!("{method} {matched_path}"),
+            client_app,
+            is_read,
+        },
+        target,
+        policy: AuditPolicyTrace::default(),
+    });
+
+    resp
 }
 
 async fn reload_peps_endpoint(

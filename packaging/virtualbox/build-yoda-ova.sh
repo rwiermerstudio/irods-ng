@@ -182,17 +182,21 @@ else
   echo "[2/6] Reusing cached $QCOW2_PATH"
 fi
 
+# Clean up any leftover VM or registered media from a previous run
+VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
+VBoxManage unregistervm "$VM_NAME" --delete 2>/dev/null || true
+VBoxManage closemedium disk "$VDI_PATH" --delete 2>/dev/null || true
+VBoxManage closemedium dvd "$SEED_ISO" 2>/dev/null || true
+
 echo "[3/6] Converting qcow2 -> VDI (${DISK_MB} MiB)..."
 rm -f "$RAW_PATH" "$VDI_PATH"
 qemu-img convert -f qcow2 -O raw "$QCOW2_PATH" "$RAW_PATH"
+qemu-img resize -f raw "$RAW_PATH" "${DISK_MB}M"
 VBoxManage convertfromraw "$RAW_PATH" "$VDI_PATH" --format VDI
 rm -f "$RAW_PATH"
-VBoxManage modifymedium disk "$VDI_PATH" --resize "$DISK_MB"
 
 # 3. Create & configure VirtualBox VM (macOS Apple Silicon & Intel compatible)
 echo "[4/6] Creating VirtualBox VM '$VM_NAME' (ostype=$VBOX_OSTYPE)..."
-VBoxManage controlvm "$VM_NAME" poweroff 2>/dev/null || true
-VBoxManage unregistervm "$VM_NAME" --delete 2>/dev/null || true
 
 CREATEVM_ARGS=(--name "$VM_NAME" --ostype "$VBOX_OSTYPE" --default --register)
 if [ "$ROCKY_ARCH" = "aarch64" ]; then

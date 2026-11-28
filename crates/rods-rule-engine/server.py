@@ -14,7 +14,10 @@ import http.server
 import importlib
 import json
 import os
+import re
+import shlex
 import socketserver
+import subprocess
 import sys
 import threading
 import time
@@ -723,6 +726,124 @@ class Callback:
         except Exception:
             pass
         return self._ok(rule_text, *rest)
+
+    # --- GenQuery MSI family (uuGroupPolicyChecks.r, uuGroupPolicies.r, uuFunctions.r) ---
+    def msiMakeGenQuery(self, select_str: str, cond_str: str, genq_in: Any = None) -> Dict[str, Any]:
+        cols = [c.strip() for c in str(select_str).split(",") if c.strip()]
+        conds: List[List[str]] = []
+        raw_cond = str(cond_str).strip()
+        if raw_cond:
+            for part in re.split(r"\s+AND\s+", raw_cond, flags=re.IGNORECASE):
+                m = re.match(r"^\s*([A-Za-z0-9_]+)\s+(.+?)\s*$", part)
+                if m:
+                    conds.append([m.group(1), m.group(2)])
+        spec = {"cols": cols, "selects": [[c, 0] for c in cols], "conditions": conds}
+        return self._ok(select_str, cond_str, spec)
+
+    def msiAddConditionToGenQuery(self, col: str, op: str, val: str, genq_in: Any) -> Dict[str, Any]:
+        spec = dict(genq_in) if isinstance(genq_in, dict) else {"cols": [], "selects": [], "conditions": []}
+        conds = list(spec.get("conditions", []))
+        v_esc = str(val).replace("'", "''")
+        conds.append([str(col).strip(), f"{str(op).strip()} '{v_esc}'"])
+        spec["conditions"] = conds
+        return self._ok(col, op, val, spec)
+
+    def msiExecGenQuery(self, genq_in: Any, genq_out: Any = None) -> Dict[str, Any]:
+        spec = genq_in if isinstance(genq_in, dict) else {}
+        selects = spec.get("selects", [])
+        cols = spec.get("cols", [s[0] for s in selects])
+        conds = spec.get("conditions", [])
+        rows, _ = self._exec_genquery1(selects=selects, conditions=conds, max_rows=10000)
+        out = {"cols": cols, "rows": rows, "continue_inx": 0}
+        return self._ok(genq_in, out)
+
+    def msiGetContInxFromGenQueryOut(self, genq_out: Any, cont_inx: Any = 0) -> Dict[str, Any]:
+        inx = int(genq_out.get("continue_inx", 0)) if isinstance(genq_out, dict) else 0
+        return self._ok(genq_out, inx)
+
+    def msiGetMoreRows(self, genq_in: Any, genq_out: Any, cont_inx: Any = 0) -> Dict[str, Any]:
+        return self._ok(genq_in, genq_out, 0)
+
+    def msiCloseGenQuery(self, genq_in: Any, genq_out: Any) -> Dict[str, Any]:
+        return self._ok(genq_in, genq_out)
+
+    # --- JSON array MSI (uuDatarequests.r) ---
+    def msi_json_arrayops(self, json_str: str, val: Any, ops: str, size: Any = 0) -> Dict[str, Any]:
+        try:
+            arr = json.loads(str(json_str)) if str(json_str).strip() else []
+            if not isinstance(arr, list):
+                arr = [arr]
+        except Exception:
+            arr = []
+        op = str(ops).lower()
+        out_val = val
+        out_size = len(arr)
+        if op == "add":
+            arr.append(str(val))
+            out_size = len(arr)
+        elif op == "rm":
+            arr = [x for x in arr if str(x) != str(val)]
+            out_size = len(arr)
+        elif op == "get":
+            idx = int(size) if str(size).lstrip("-").isdigit() else 0
+            out_val = arr[idx] if 0 <= idx < len(arr) else ""
+        elif op == "find":
+            out_size = next((i for i, x in enumerate(arr) if str(x) == str(val)), -1)
+        elif op == "size":
+            out_size = len(arr)
+        return self._ok(json.dumps(arr), out_val, ops, out_size)
+
+    # --- Admin collection helpers (uuPolicies.r) ---
+    def acCreateCollByAdmin(self, parent: str, child: str) -> Dict[str, Any]:
+        path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
+        self._msi_rpc("coll_create", {"path": path, "recursive": True}, as_admin=True)
+        return self._ok(parent, child)
+
+    def acDeleteCollByAdminIfPresent(self, parent: str, child: str) -> Dict[str, Any]:
+        path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
+        self._msi_rpc("coll_rm", {"path": path, "recursive": True}, as_admin=True)
+        return self._ok(parent, child)
+
+    # --- External command MSIs (uuGroup.r, iiVault.r, uuDatarequests.r, uuTapeArchive.r) ---
+    def msiExecCmd(
+        self,
+        cmd: str,
+        args: str = "",
+        host: str = "",
+        hint: str = "",
+        use_vault: Any = 0,
+        out: Any = None,
+    ) -> Dict[str, Any]:
+        # Strictly allow only basenames inside the configured msiExecCmd_bin directory
+        cmd_name = os.path.basename(str(cmd).strip())
+        if not cmd_name or cmd_name != str(cmd).strip():
+            return self._err(-1, cmd, args, host, hint, use_vault, {"stdout": "", "stderr": "invalid command name", "returncode": -1})
+        bin_dirs = [
+            os.environ.get("RODS_EXEC_CMD_BIN", "/opt/irods-ng/msiExecCmd_bin"),
+            "/var/lib/irods/msiExecCmd_bin",
+        ]
+        script_path = next((os.path.join(d, cmd_name) for d in bin_dirs if os.path.isfile(os.path.join(d, cmd_name))), None)
+        if not script_path:
+            res_out = {"stdout": "", "stderr": f"msiExecCmd: {cmd_name} not found", "returncode": 127}
+            return self._err(-1, cmd, args, host, hint, use_vault, res_out)
+        argv = [script_path] + (shlex.split(str(args)) if str(args).strip() else [])
+        try:
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
+            res_out = {"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode}
+            if proc.returncode != 0:
+                return self._err(proc.returncode, cmd, args, host, hint, use_vault, res_out)
+            return self._ok(cmd, args, host, hint, use_vault, res_out)
+        except Exception as exc:
+            res_out = {"stdout": "", "stderr": str(exc), "returncode": -1}
+            return self._err(-1, cmd, args, host, hint, use_vault, res_out)
+
+    def msiGetStdoutInExecCmdOut(self, exec_out: Any, stdout: str = "") -> Dict[str, Any]:
+        val = str(exec_out.get("stdout", "")) if isinstance(exec_out, dict) else ""
+        return self._ok(exec_out, val)
+
+    def msiGetStderrInExecCmdOut(self, exec_out: Any, stderr: str = "") -> Dict[str, Any]:
+        val = str(exec_out.get("stderr", "")) if isinstance(exec_out, dict) else ""
+        return self._ok(exec_out, val)
 
     def msiSudoGroupAdd(
         self,

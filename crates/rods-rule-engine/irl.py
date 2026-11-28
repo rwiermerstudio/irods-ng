@@ -9,6 +9,7 @@ from __future__ import annotations
 import glob
 import os
 import re
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -293,6 +294,15 @@ class Parser:
             self.expect("OP", ")")
             body = self.parse_stmt()
             return ("on", cond, body)
+        if t.kind == "IDENT" and t.val == "remote":
+            self.next()
+            self.expect("OP", "(")
+            host = self.parse_expr()
+            self.expect("OP", ",")
+            hint = self.parse_expr()
+            self.expect("OP", ")")
+            body = self.parse_stmt()
+            return ("remote", host, hint, body)
 
         # Tuple unpacking assignment: (*a, *b, ...) = expr
         if t.kind == "OP" and t.val == "(" and self.peek(1).kind == "VAR":
@@ -603,6 +613,8 @@ class IRLEngine:
             "$userNameProxy": getattr(pu, "userName", "rods"),
             "$rodsZoneProxy": getattr(pu, "rodsZone", "tempZone"),
             "$otherUserName": getattr(cu, "userName", "rods"),
+            "$otherUserZone": getattr(cu, "rodsZone", "tempZone"),
+            "$clientAddr": getattr(rs, "clientAddr", "127.0.0.1"),
         }
         return m.get(name, "")
 
@@ -658,6 +670,9 @@ class IRLEngine:
             if self._truthy(self._eval_expr(cond, env, callback, rei)):
                 return self._eval_stmt(body, env, callback, rei)
             return None
+        if kind == "remote":
+            _, _host, _hint, body = node
+            return self._eval_stmt(body, env, callback, rei)
         if kind == "while":
             _, cond, body = node
             guard = 0
@@ -683,6 +698,9 @@ class IRLEngine:
         if kind == "foreach_iter":
             _, var, iter_node, body = node
             items = self._eval_expr(iter_node, env, callback, rei)
+            if isinstance(items, dict) and "rows" in items and "cols" in items:
+                cols = items["cols"]
+                items = [dict(zip(cols, row)) for row in items["rows"]]
             if isinstance(items, (list, tuple)):
                 for item in items:
                     env[var] = item
@@ -716,7 +734,9 @@ class IRLEngine:
             return s
 
         def _repl_var(m: re.Match[str]) -> str:
-            key = "*" + m.group(1)
+            if m.group(1):
+                return "*" + m.group(2)
+            key = "*" + m.group(2)
             if key in env:
                 v = env[key]
                 if isinstance(v, bool):
@@ -725,12 +745,14 @@ class IRLEngine:
             return m.group(0)
 
         def _repl_svar(m: re.Match[str]) -> str:
-            key = "$" + m.group(1)
+            if m.group(1):
+                return "$" + m.group(2)
+            key = "$" + m.group(2)
             val = self._get_svar(key, rei)
             return val if val != "" else m.group(0)
 
-        out = re.sub(r"\*([A-Za-z_][A-Za-z0-9_]*)", _repl_var, s)
-        out = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", _repl_svar, out)
+        out = re.sub(r"(\\)?\*([A-Za-z_][A-Za-z0-9_]*)", _repl_var, s)
+        out = re.sub(r"(\\)?\$([A-Za-z_][A-Za-z0-9_]*)", _repl_svar, out)
         return out
 
     def _eval_expr(self, node: Any, env: Dict[str, Any], callback: Any, rei: Any) -> Any:
@@ -844,6 +866,25 @@ class IRLEngine:
             code = int(self._eval_expr(arg_nodes[0], env, callback, rei))
             msg = str(self._eval_expr(arg_nodes[1], env, callback, rei)) if len(arg_nodes) > 1 else ""
             raise IRLFail(code, msg)
+        if name == "applyAllRules":
+            # Evaluate the rule expression (or rule text) ignoring failures from optional hooks
+            if arg_nodes:
+                try:
+                    res = self._eval_expr(arg_nodes[0], env, callback, rei)
+                    if isinstance(res, str) and res.strip():
+                        self.exec_text(res, callback, rei)
+                except Exception:
+                    pass
+            return 0
+        if name == "eval":
+            rule_str = str(self._eval_expr(arg_nodes[0], env, callback, rei)) if arg_nodes else ""
+            if rule_str.strip():
+                ast_node = Parser(tokenize(rule_str)).parse_exec_rule()
+                try:
+                    return self._eval_stmt(ast_node, env, callback, rei)
+                except IRLSucceed:
+                    return 0
+            return 0
 
         vals = [self._eval_expr(a, env, callback, rei) for a in arg_nodes]
 
@@ -884,10 +925,14 @@ class IRLEngine:
             return int(vals[0])
         if name == "double":
             return float(vals[0])
+        if name == "datetime":
+            return int(float(vals[0])) if vals else 0
         if name == "timestrf":
             ts = int(float(vals[0])) if vals else 0
             fmt = str(vals[1]) if len(vals) > 1 else "%Y-%m-%d.%H:%M:%S"
             return time.strftime(fmt, time.gmtime(ts))
+        if name == "execCmdArg":
+            return shlex.quote(str(vals[0])) if vals else ""
         if name == "writeLine":
             callback.writeLine(str(vals[0]), str(vals[1]) if len(vals) > 1 else "")
             return 0

@@ -61,13 +61,20 @@ class MockCallback(server.Callback):
         return {"status": 0}
 
 
+    def _exec_genquery1(
+        self, selects: List[Any], conditions: List[Any], max_rows: int = 256
+    ) -> Tuple[List[List[str]], int]:
+        self._rpc_calls.append(("genquery1", {"selects": selects, "conditions": conditions}))
+        return ([["attr1", "val1"], ["attr2", "val2"]], 0)
+
+
 def test_irl_builtins_and_constructs() -> None:
     eng = irl.IRLEngine()
     cb = MockCallback(eng)
     rei = MockREI()
 
     # 1. Double-backtick raw strings must NOT interpolate *var or $svar
-    src = """
+    src = r"""
     testRaw(*x, *out) {
         *out = ``foo*x$userNameClient``;
     }
@@ -81,7 +88,7 @@ def test_irl_builtins_and_constructs() -> None:
         *b = bool(*a);
     }
     testTime(*ts, *out) {
-        *out = timestrf(*ts, "%Y-%m-%d");
+        *out = timestrf(datetime(int(*ts)), "%Y-%m-%d");
     }
     testErrormsg(*code, *msg) {
         *code = errormsg(failmsg(-123, "boom"), *msg);
@@ -98,6 +105,37 @@ def test_irl_builtins_and_constructs() -> None:
     testTuple(*a, *b) {
         *t = ("hello", "world");
         (*a, *b) = *t;
+    }
+    _helperAdd(*x, *out) {
+        *out = *x + 10;
+    }
+    testEval(*val, *out) {
+        *fn = "_helperAdd";
+        eval("{ *fn(\*val, \*out); }");
+    }
+    testRemote(*out) {
+        remote("localhost", "null") {
+            *out = "$otherUserZone:$clientAddr";
+        }
+    }
+    testApplyAll(*ok) {
+        applyAllRules(uuNonExistentOptionalHook("a"), "0", "0");
+        *ok = true;
+    }
+    testExecArg(*s, *out) {
+        *out = execCmdArg(*s);
+    }
+    testGenQueryLoop(*out) {
+        msiMakeGenQuery("META_DATA_ATTR_NAME, META_DATA_ATTR_VALUE", "DATA_ID = '1'", *qIn);
+        msiAddConditionToGenQuery("META_DATA_ATTR_NAME", "like", "attr%", *qIn);
+        msiExecGenQuery(*qIn, *qOut);
+        msiGetContInxFromGenQueryOut(*qOut, *cont);
+        *out = "";
+        foreach (*row in *qOut) {
+            *out = *out ++ *row.META_DATA_ATTR_NAME ++ "=" ++ *row.META_DATA_ATTR_VALUE ++ ";";
+        }
+        msiGetMoreRows(*qIn, *qOut, *cont);
+        msiCloseGenQuery(*qIn, *qOut);
     }
     """
     for r in irl.Parser(irl.tokenize(src)).parse_rulebase():
@@ -122,7 +160,7 @@ def test_irl_builtins_and_constructs() -> None:
     assert out[1] is True
 
     _, out = eng.call_rule("testTime", [0, ""], cb, rei)
-    assert out[1] == "1970-01-01", f"timestrf failed: {out}"
+    assert out[1] == "1970-01-01", f"timestrf/datetime failed: {out}"
 
     _, out = eng.call_rule("testErrormsg", [0, ""], cb, rei)
     assert out[0] == -123 and out[1] == "boom", f"errormsg failed: {out}"
@@ -137,6 +175,21 @@ def test_irl_builtins_and_constructs() -> None:
 
     _, out = eng.call_rule("testTuple", ["", ""], cb, rei)
     assert out == ["hello", "world"], f"tuple unpacking failed: {out}"
+
+    _, out = eng.call_rule("testEval", [7, 0], cb, rei)
+    assert out[1] == 17, f"eval with escaped \\*var failed: {out}"
+
+    _, out = eng.call_rule("testRemote", [""], cb, rei)
+    assert out[0] == "tempZone:127.0.0.1", f"remote/$otherUserZone/$clientAddr failed: {out}"
+
+    _, out = eng.call_rule("testApplyAll", [False], cb, rei)
+    assert out[0] is True, f"applyAllRules failed: {out}"
+
+    _, out = eng.call_rule("testExecArg", ["a b;rm", ""], cb, rei)
+    assert out[1] == "'a b;rm'", f"execCmdArg failed: {out}"
+
+    _, out = eng.call_rule("testGenQueryLoop", [""], cb, rei)
+    assert out[0] == "attr1=val1;attr2=val2;", f"GenQuery MSI loop failed: {out}"
 
     print("[PASS] IRL builtins & language constructs")
 
@@ -192,7 +245,31 @@ def test_callback_msis() -> None:
     res_all = cb.applyAllRules("succeed", "0", "0")
     assert res_all["status"] is True
 
-    print("[PASS] Callback MSIs (msiSudoObjMetaRemove 6/7-arg, delayExec, msiGetValByKey, applyAllRules)")
+    # msi_json_arrayops
+    r1 = cb.msi_json_arrayops("[]", "alice", "add", 0)
+    assert r1["arguments"][0] == '["alice"]' and r1["arguments"][3] == 1
+    r2 = cb.msi_json_arrayops(r1["arguments"][0], "bob", "add", 0)
+    assert r2["arguments"][3] == 2
+    r3 = cb.msi_json_arrayops(r2["arguments"][0], "", "get", 1)
+    assert r3["arguments"][1] == "bob"
+    r4 = cb.msi_json_arrayops(r2["arguments"][0], "alice", "rm", 0)
+    assert r4["arguments"][0] == '["bob"]' and r4["arguments"][3] == 1
+
+    # acCreateCollByAdmin / acDeleteCollByAdminIfPresent
+    cb.acCreateCollByAdmin("/tempZone/home", "research-x")
+    assert cb._rpc_calls[-1] == ("coll_create", {"path": "/tempZone/home/research-x", "recursive": True})
+    cb.acDeleteCollByAdminIfPresent("/tempZone/home", "research-x")
+    assert cb._rpc_calls[-1] == ("coll_rm", {"path": "/tempZone/home/research-x", "recursive": True})
+
+    # msiExecCmd (rejects path traversal, extracts stdout/stderr)
+    r_bad = cb.msiExecCmd("../bin/sh", "", "", "", 0, None)
+    assert r_bad["status"] is False
+    r_err = cb.msiGetStderrInExecCmdOut(r_bad["arguments"][5], "")
+    assert "invalid command name" in r_err["arguments"][1]
+    r_out = cb.msiGetStdoutInExecCmdOut({"stdout": "hello\n", "stderr": ""}, "")
+    assert r_out["arguments"][1] == "hello\n"
+
+    print("[PASS] Callback MSIs (sudo, delayExec, GenQuery, json_arrayops, acCreateCollByAdmin, msiExecCmd)")
 
 
 def test_stock_yoda_ruleset() -> None:

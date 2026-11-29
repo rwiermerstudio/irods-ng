@@ -73,7 +73,7 @@ pub(super) async fn handle_gen_query(
             r.row_offset = cur.next_offset;
             (r, Some(continue_inx))
         } else {
-            write_api_err(stream, conn, CAT_NO_ROWS_FOUND, "no more rows").await?;
+            write_genquery_no_rows(stream, conn).await?;
             return Ok(());
         }
     } else {
@@ -97,7 +97,7 @@ pub(super) async fn handle_gen_query(
                 if let Some(cid) = active_cursor {
                     conn.cursors.remove(&cid);
                 }
-                write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
+                write_genquery_no_rows(stream, conn).await?;
                 return Ok(());
             }
 
@@ -184,6 +184,28 @@ pub(super) async fn handle_gen_query(
         }
     }
     Ok(())
+}
+
+/// `CAT_NO_ROWS_FOUND` with an empty `GenQueryOut_PI`, as iRODS sends it (rsGenQuery
+/// always allocates the output struct). The 5.x iCommands free the struct they unpack from
+/// the reply, so a reply without it crashes `imeta ls`, `iqstat` and friends.
+async fn write_genquery_no_rows(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
+    if conn.native_prot {
+        let mut b = NativeBuf::new();
+        for _ in 0..4 {
+            b.put_i32(0); // rowCnt, attriCnt, continueInx, totalRowCount
+        }
+        for _ in 0..50 {
+            b.put_i32(0);
+            b.put_i32(0);
+            b.put_null_ptr();
+        }
+        write_msg_bytes(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, &b.into_bytes(), &[], &[]).await
+    } else {
+        let out = "<GenQueryOut_PI>\n<rowCnt>0</rowCnt>\n<attriCnt>0</attriCnt>\n<continueInx>0</continueInx>\n\
+                   <totalRowCount>0</totalRowCount>\n</GenQueryOut_PI>\n";
+        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, out, "", &[]).await
+    }
 }
 
 /// INPUT parameters sent by `irule` / python-irodsclient in the request's MsParamArray

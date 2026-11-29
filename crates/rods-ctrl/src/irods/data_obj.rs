@@ -47,7 +47,8 @@ async fn write_obj_stat_reply(
         b.put_cstr(&ct);
         b.put_cstr(&mt);
         b.put_null_ptr(); // specColl NULL
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await
+        // Like rsObjStat, the status is the object type (itrim relies on it).
+        write_msg_bytes(stream, "RODS_API_REPLY", obj_type, &b.into_bytes(), &[], &[]).await
     } else {
         let out = format!(
             "<RodsObjStat_PI>\n<objSize>{size}</objSize>\n<objType>{obj_type}</objType>\n<dataMode>0</dataMode>\n\
@@ -58,7 +59,7 @@ async fn write_obj_stat_reply(
             xml_escape(owner),
             xml_escape(zone)
         );
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await
+        write_msg(stream, "RODS_API_REPLY", obj_type, &out, "", &[]).await
     }
 }
 
@@ -104,6 +105,7 @@ pub(super) async fn handle_obj_stat(
                 .await
                 .unwrap_or(PermissionLevel::Null)
                 < PermissionLevel::ReadMetadata
+            && !super::ticket::ticket_allows(state, conn, path, None, false, false).await?
         {
             write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
             return Ok(());
@@ -142,6 +144,7 @@ pub(super) async fn handle_obj_stat(
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::ReadMetadata
+                && !super::ticket::ticket_allows(state, conn, path, Some(oid), false, false).await?
             {
                 write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
                 return Ok(());
@@ -325,6 +328,8 @@ pub(super) async fn open_data_obj(
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < req_perm
+                // A session ticket (iget -t) grants reads; write tickets are not supported here.
+                && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(oid), false, true).await?)
             {
                 return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }

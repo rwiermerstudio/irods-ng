@@ -24,7 +24,7 @@ fn generate_ticket_string() -> String {
 }
 
 /// Resolve a logical path to `(target_kind, target_id, normalized_path)`.
-async fn resolve_ticket_target(
+pub(crate) async fn resolve_ticket_target(
     pool: &PgPool,
     logical_path: &str,
 ) -> Result<(&'static str, Uuid, String), ApiError> {

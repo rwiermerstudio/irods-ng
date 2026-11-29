@@ -7,7 +7,7 @@
 set -euo pipefail
 W=$(realpath -m "$1"); DB=$2; BIN=${3:-$(dirname "$0")/../../target/release}; BIN=$(realpath "$BIN")
 ADMIN_PW=${ICMD_ADMIN_PASSWORD:-rodspass}
-mkdir -p "$W"/{creds,sock,vault,certs,logs}; chmod 0700 "$W/creds"
+mkdir -p "$W"/{creds,sock,vault/demoResc,certs,logs}; chmod 0700 "$W/creds"
 export CREDENTIALS_DIRECTORY="$W/creds"
 if [ ! -f "$W/creds/ctrl_private_key" ]; then
   "$BIN/rods-ctrl" keygen --out-dir "$W/creds" >/dev/null
@@ -17,9 +17,14 @@ if [ ! -f "$W/creds/ctrl_private_key" ]; then
     -keyout "$W/creds/tls.key" -out "$W/certs/tls.crt" 2>/dev/null
 fi
 "$BIN/rods-ctrl" migrate --zone-name tempZone --admin-user rods >"$W/logs/migrate.log" 2>&1
-RODS_MOVER_BIND=127.0.0.1:18450 RODS_VAULT_ROOT="$W/vault" RODS_CTRL_PUBLIC_KEY_FILE="$W/creds/ctrl_public_key" \
+# One mover per resource: replicas keep their physical path, so resources must not share one.
+RODS_MOVER_BIND=127.0.0.1:18450 RODS_VAULT_ROOT="$W/vault/demoResc" RODS_CTRL_PUBLIC_KEY_FILE="$W/creds/ctrl_public_key" \
   "$BIN/rods-mover" >"$W/logs/mover.log" 2>&1 &
 echo $! >"$W/mover.pid"
+mkdir -p "$W/vault/resc2"
+RODS_MOVER_BIND=127.0.0.1:18451 RODS_VAULT_ROOT="$W/vault/resc2" RODS_CTRL_PUBLIC_KEY_FILE="$W/creds/ctrl_public_key" \
+  "$BIN/rods-mover" >"$W/logs/mover2.log" 2>&1 &
+echo $! >"$W/mover2.pid"
 RULESET=${ICMD_RULESET_DIR:-$W/ruleset}; mkdir -p "$RULESET"
 "${ICMD_PYTHON:-python3}" "$(dirname "$0")/../../crates/rods-rule-engine/server.py" --bind "unix://$W/sock/rule-engine.sock" \
   --ctrl-url "unix://$W/sock/ctrl.sock" --workers 2 --ruleset-dir "$RULESET" >"$W/logs/rule_engine.log" 2>&1 &
@@ -31,14 +36,15 @@ RODS_MOVER_PUBLIC_KEY_FILE="$W/creds/mover_public_key" RODS_INTERNAL_UDS="$W/soc
 RODS_ZONE_NAME=tempZone RODS_ADMIN_USER=rods RUST_LOG=${RUST_LOG:-info} \
   "$BIN/rods-ctrl" serve >"$W/logs/ctrl.log" 2>&1 &
 echo $! >"$W/ctrl.pid"
-for p in 18450 18088 1247; do
+for p in 18450 18451 18088 1247; do
   for _ in $(seq 1 150); do (exec 3<>/dev/tcp/127.0.0.1/$p) 2>/dev/null && break; sleep 0.2; done
 done
 TOKEN=$(curl -sf http://127.0.0.1:18088/v1/auth/login -H 'content-type: application/json' \
   -d "{\"username\":\"rods\",\"zone_name\":\"tempZone\",\"password\":\"$ADMIN_PW\"}" | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
-for r in demoResc resc2; do
+for rp in demoResc:18450 resc2:18451; do
+  r=${rp%:*}; port=${rp#*:}
   curl -s http://127.0.0.1:18088/v1/resources -H "authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-    -d "{\"name\":\"$r\",\"kind\":\"posix\",\"mover_url\":\"http://127.0.0.1:18450\",\"vault_path\":\"$W/vault/$r\"}" >/dev/null
+    -d "{\"name\":\"$r\",\"kind\":\"posix\",\"mover_url\":\"http://127.0.0.1:$port\",\"vault_path\":\"$W/vault/$r\"}" >/dev/null
 done
 cat >"$W/irods_environment.json" <<JSON
 {"irods_host": "localhost", "irods_port": 1247, "irods_user_name": "rods", "irods_zone_name": "tempZone",

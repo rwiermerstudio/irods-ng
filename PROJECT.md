@@ -45,6 +45,7 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 | `0010_legacy_id_defaults.sql` | Numeric `legacy_id` default and backfill on every catalog table |
 | `0011_native_secret.sql` | `principals.native_secret`: opt-in encrypted password for native auth (`RODS_NATIVE_PASSWORDS`) |
 | `0012_owner_acl.sql` | Explicit `own` ACL row for the owner of every collection and data object (trigger + backfill), as in iRODS |
+| `0013_ticket_legacy_id.sql` | Numeric `tickets.legacy_id` (GenQuery `TICKET_ID`); tickets are dropped with their target |
 
 ## Security model
 

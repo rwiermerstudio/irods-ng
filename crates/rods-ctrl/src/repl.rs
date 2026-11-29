@@ -127,6 +127,27 @@ pub(crate) async fn replicate_object_to_leaf(
     let src_checksum: Option<String> = src_row.get("checksum");
     let src_mover_url: String = src_row.get("mover_url");
 
+    // Replicas keep their physical path on every resource, so a target served by the same
+    // mover as an existing replica would write onto that replica's file.
+    let shares_file: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE r.object_id = $1 AND r.physical_path = $2 AND rtrim(res.mover_url, '/') = rtrim($3, '/'))",
+    )
+    .bind(object_id)
+    .bind(&physical_path)
+    .bind(&target_leaf.mover_url)
+    .fetch_one(&state.pool)
+    .await?;
+    if shares_file {
+        return Err(ApiError(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "resource '{}' uses the same mover as an existing replica, so the copy would overwrite it",
+                target_leaf.name
+            ),
+        ));
+    }
+
     // Allocate next replica_num and insert intermediate row
     let next_num: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(replica_num), -1) + 1 FROM replicas WHERE object_id = $1",
@@ -378,7 +399,7 @@ async fn transfer_and_verify(
         ));
     }
     if let Some(expected) = expected_sha256 {
-        if receipt.sha256 != expected {
+        if !same_sha256(&receipt.sha256, expected) {
             return Err(ApiError(
                 StatusCode::BAD_GATEWAY,
                 format!(
@@ -418,10 +439,19 @@ pub(crate) async fn replicate_object(
     Json(req): Json<ReplicateRequest>,
 ) -> Result<Json<ReplicateResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
+    replicate_inner(&state, &claims, &req).await.map(Json)
+}
+
+/// `irepl` for the HTTP API and the wire protocol (`DATA_OBJ_REPL_AN`).
+pub(crate) async fn replicate_inner(
+    state: &AppState,
+    claims: &rods_core::SessionClaims,
+    req: &ReplicateRequest,
+) -> Result<ReplicateResponse, ApiError> {
     let object_id = resolve_object_id(&state.pool, &req.logical_path).await?;
     acl::require_permission(
         &state.pool,
-        &claims,
+        claims,
         "object",
         object_id,
         PermissionLevel::ModifyObject,
@@ -507,16 +537,14 @@ pub(crate) async fn replicate_object(
         })?
     };
 
-    let resp = replicate_object_to_leaf(&state, object_id, &target_leaf, &claims.username, true)
+    replicate_object_to_leaf(state, object_id, &target_leaf, &claims.username, true)
         .await?
         .ok_or_else(|| {
             ApiError(
                 StatusCode::CONFLICT,
                 "replica already exists on target resource".into(),
             )
-        })?;
-
-    Ok(Json(resp))
+        })
 }
 
 /// `POST /v1/objects/trim` (`itrim`) — safely trim redundant replicas while preserving `min_copies`.
@@ -526,10 +554,21 @@ pub(crate) async fn trim_object(
     Json(req): Json<TrimRequest>,
 ) -> Result<Json<TrimResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
+    trim_inner(&state, &claims, &req, None).await.map(Json)
+}
+
+/// `itrim` for the HTTP API and the wire protocol (`DATA_OBJ_TRIM_AN`). `replica_num`
+/// (`itrim -n`) limits the trim to that replica.
+pub(crate) async fn trim_inner(
+    state: &AppState,
+    claims: &rods_core::SessionClaims,
+    req: &TrimRequest,
+    replica_num: Option<i32>,
+) -> Result<TrimResponse, ApiError> {
     let object_id = resolve_object_id(&state.pool, &req.logical_path).await?;
     acl::require_permission(
         &state.pool,
-        &claims,
+        claims,
         "object",
         object_id,
         PermissionLevel::DeleteObject,
@@ -539,7 +578,7 @@ pub(crate) async fn trim_object(
     let min_copies = req.min_copies.unwrap_or(2).max(1);
 
     let filter_leaves: Option<Vec<Uuid>> = if let Some(ref rname) = req.resource_name {
-        let (_kind, leaves) = resc::resolve_descendant_leaves(&state, rname).await?;
+        let (_kind, leaves) = resc::resolve_descendant_leaves(state, rname).await?;
         Some(leaves)
     } else {
         None
@@ -584,12 +623,16 @@ pub(crate) async fn trim_object(
         }
 
         let replica_id: Uuid = row.get("replica_id");
-        let replica_num: i32 = row.get("replica_num");
+        let this_num: i32 = row.get("replica_num");
+        if replica_num.is_some_and(|n| n != this_num) {
+            continue;
+        }
+        let replica_num = this_num;
         let physical_path: String = row.get("physical_path");
         let mover_url: String = row.get("mover_url");
         let resource_name: String = row.get("resource_name");
 
-        delete_mover_replica(&state, replica_id, &physical_path, &mover_url).await?;
+        delete_mover_replica(state, replica_id, &physical_path, &mover_url).await?;
 
         sqlx::query("DELETE FROM replicas WHERE replica_id = $1")
             .bind(replica_id)
@@ -614,8 +657,32 @@ pub(crate) async fn trim_object(
 
     tx.commit().await?;
 
-    Ok(Json(TrimResponse {
+    Ok(TrimResponse {
         trimmed_replicas,
         remaining_good_replicas: remaining_good,
-    }))
+    })
+}
+
+/// Replica checksums are stored as hex (HTTP API) or as iRODS `sha2:<base64>` (wire
+/// protocol); compare them as digests.
+fn same_sha256(a: &str, b: &str) -> bool {
+    fn digest(s: &str) -> Option<Vec<u8>> {
+        use base64::Engine;
+        match s.trim().strip_prefix("sha2:") {
+            Some(b64) => base64::engine::general_purpose::STANDARD.decode(b64).ok(),
+            None => hex::decode(s.trim().to_ascii_lowercase()).ok(),
+        }
+    }
+    matches!((digest(a), digest(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(test)]
+mod sha_tests {
+    #[test]
+    fn hex_and_irods_sha2_compare_equal() {
+        let hex = "4c799b92b730ed3f452738b3de3d5120e3eb26174ecd5ced686801a18ed728d7";
+        assert!(super::same_sha256(hex, "sha2:THmbkrcw7T9FJziz3j1RIOPrJhdOzVztaGgBoY7XKNc="));
+        assert!(super::same_sha256(hex, &hex.to_uppercase()));
+        assert!(!super::same_sha256(hex, "sha2:AAAA"));
+    }
 }

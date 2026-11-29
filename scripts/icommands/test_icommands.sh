@@ -81,6 +81,16 @@ check "imeta ls -d (no AVUs)" "^None" imeta ls -d "$T/med.bin"
 check "imeta ls -R (no AVUs)" "^None" imeta ls -R resc2
 check "iqstat (no rules)" "No delayed rules" iqstat
 check "ils -A owner ACL" "rods#tempZone:own" ils -A "$T/med.bin"
+# Replicas: irepl, itrim, iphymv (resc2 has its own mover).
+check "irepl -R resc2" "" irepl -R resc2 "$T/med.bin"
+check "ils -l two replicas" "1 resc2 .* med.bin" ils -l "$T/med.bin"
+check "irepl again (no-op)" "" irepl -R resc2 "$T/med.bin"
+check "itrim -N 1 -S demoResc" "(objects|files) trimmed = 1" itrim -N 1 -S demoResc "$T/med.bin"
+check "iget from resc2" "" iget -f "$T/med.bin" "$WORK/med.r2"
+check "iget from resc2 content" "" cmp "$WORK/med.bin" "$WORK/med.r2"
+check "iphymv -R demoResc" "" iphymv -R demoResc "$T/med.bin"
+check "ils -l after iphymv" "demoResc .* med.bin" ils -l "$T/med.bin"
+check_fails "no replica left on resc2" bash -c "ils -l '$T/med.bin' | grep -q resc2"
 check "ichmod read" "" ichmod read public "$T/small.bin"
 check "icp" "" icp "$T/small.bin" "$T/small_cp.bin"
 check "imv" "" imv "$T/small_cp.bin" "$T/a/small_mv.bin"
@@ -95,6 +105,22 @@ U=icmd_u_$$
 check "iadmin mkuser" "" iadmin mkuser "$U" rodsuser
 check "iadmin moduser password" "" iadmin moduser "$U" password "pw-$U"
 check "iadmin lu user" "user_name: $U" iadmin lu "$U"
+# Tickets: another user reads with iget -t until the uses limit is reached.
+UH=$WORK/uhome; mkdir -p "$UH/.irods"
+sed -e "s/\"irods_user_name\": *\"[^\"]*\"/\"irods_user_name\": \"$U\"/" ~/.irods/irods_environment.json >"$UH/.irods/irods_environment.json"
+check "iinit as second user" "" bash -c "echo 'pw-$U' | HOME='$UH' iinit"
+check "iput ticket target" "" iput -f "$WORK/small.bin" "$T/tk.bin"
+check "iticket create" "" iticket create read "$T/tk.bin" "TK$$"
+check "iticket mod uses" "" iticket mod "TK$$" uses 1
+check "iticket mod expire" "" iticket mod "TK$$" expire 2099-01-01.00:00:00
+check "iticket ls" "uses limit: 1" iticket ls "TK$$"
+check_fails "iget without ticket" env HOME="$UH" iget -f "$T/tk.bin" "$WORK/tk.out"
+check "iget -t" "" env HOME="$UH" iget -f -t "TK$$" "$T/tk.bin" "$WORK/tk.out"
+check "iget -t content" "" cmp "$WORK/small.bin" "$WORK/tk.out"
+check_fails "iget -t after uses limit" env HOME="$UH" iget -f -t "TK$$" "$T/tk.bin" "$WORK/tk.out"
+check "iticket create on collection" "^ticket:" iticket create read "$T"
+check "iticket delete" "" iticket delete "TK$$"
+check_fails "deleted ticket" bash -c "iticket ls 'TK$$' | grep -q TK$$"
 check "iadmin rmuser" "" iadmin rmuser "$U"
 check_fails "iadmin rmuser unknown" iadmin rmuser "$U"
 check_fails "iadmin unsupported op is an error" iadmin mkzone "z$$" remote

@@ -1003,21 +1003,24 @@ pub(super) async fn handle_data_obj_rename(
                 .fetch_optional(&state.pool)
                 .await?
         };
+        // One transaction, so a failure cannot leave the root moved and its children not.
+        let mut tx = state.pool.begin().await?;
         sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
             .bind(dst)
             .bind(dst_parent_id)
             .bind(cid)
-            .execute(&state.pool)
+            .execute(&mut *tx)
             .await?;
-        let prefix = format!("{src}/");
         sqlx::query(
-            "UPDATE collections SET path = $1 || substring(path FROM $2), modified_at = NOW() WHERE path LIKE $3",
+            "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
+             WHERE path LIKE $3",
         )
         .bind(dst)
-        .bind((src.len() + 1) as i32)
-        .bind(format!("{prefix}%"))
-        .execute(&state.pool)
+        .bind(src)
+        .bind(format!("{}/%", crate::like_escape(src)))
+        .execute(&mut *tx)
         .await?;
+        tx.commit().await?;
         write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
         return Ok(());
     }
@@ -1055,7 +1058,7 @@ pub(super) async fn handle_data_obj_truncate(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
             write_api_err(stream, conn, code, msg).await?;
@@ -1075,22 +1078,21 @@ pub(super) async fn handle_data_obj_truncate(
     // Yoda's pep_api_data_obj_truncate_pre (can_data_write) only looks at locks on the
     // data object itself, so truncating a missing object reaches the catalog and fails
     // with CAT_NO_ROWS_FOUND even inside a locked folder. The portal relies on that.
-    let exists = match path.trim_end_matches('/').rsplit_once('/') {
-        Some((cp, name)) => sqlx::query_scalar::<_, i64>(
-            "SELECT 1::bigint FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+    let oid = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((cp, name)) => sqlx::query_scalar::<_, Uuid>(
+            "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
              WHERE c.path = $1 AND d.name = $2 LIMIT 1",
         )
         .bind(cp)
         .bind(name)
         .fetch_optional(&state.pool)
-        .await?
-        .is_some(),
-        None => false,
+        .await?,
+        None => None,
     };
-    if !exists {
+    let Some(oid) = oid else {
         write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
         return Ok(());
-    }
+    };
     if let crate::pep::PepDecision::Deny { code, reason } = state
         .pep
         .check_pre(crate::pep::PepId::ApiDataObjTruncatePre, 0, || {
@@ -1102,6 +1104,15 @@ pub(super) async fn handle_data_obj_truncate(
         .await
     {
         write_api_err(stream, conn, code, &reason).await?;
+        return Ok(());
+    }
+    // Truncating is a write, as on iRODS (and as the other write paths check).
+    if acl::effective_permission(&state.pool, claims, "object", oid)
+        .await
+        .unwrap_or(PermissionLevel::Null)
+        < PermissionLevel::ModifyObject
+    {
+        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission to truncate").await?;
         return Ok(());
     }
     if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
@@ -1129,12 +1140,13 @@ pub(super) async fn handle_data_obj_truncate(
                 exp: Utc::now().timestamp() + 120,
             };
             let tok = sign_payload(&ticket, &state.ctrl_sk)?;
-            let _ = state
-                .http
-                .post(format!("{}/v1/objects/{rid}/truncate?size={new_size}", murl.trim_end_matches('/')))
-                .header("x-rods-ticket", tok)
-                .send()
-                .await;
+            let loc = ReplicaLoc { replica_id: rid, physical_path: ticket.physical_path, mover_url: murl };
+            // The catalog size follows the stored bytes, so it only changes if the mover did.
+            if let Err(e) = mover_io::truncate(state, &loc, &tok, new_size).await {
+                tracing::warn!(path = %path, error = %format!("{e:#}"), "DATA_OBJ_TRUNCATE: mover truncate failed");
+                write_api_err(stream, conn, UNIX_FILE_TRUNCATE_ERR, "truncate failed on the storage resource").await?;
+                return Ok(());
+            }
             sqlx::query("UPDATE replicas SET size_bytes = $1, modified_at = NOW() WHERE replica_id = $2")
                 .bind(new_size as i64)
                 .bind(rid)

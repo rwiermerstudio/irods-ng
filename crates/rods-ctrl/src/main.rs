@@ -253,6 +253,13 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
+/// Escape `\\`, `%` and `_` so `s` matches only itself in a SQL `LIKE` pattern (the
+/// default escape character is the backslash). Use it for every path prefix such as
+/// `format!("{}/%", like_escape(coll))`: collection names may contain `_` and `%`.
+pub(crate) fn like_escape(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+}
+
 pub(crate) fn split_logical_path(path: &str) -> Result<(String, String), ApiError> {
     let norm = normalize_path(path)?;
     let (coll, name) = norm
@@ -1362,7 +1369,7 @@ async fn move_path(
             .await?;
 
             sqlx::query(
-                "UPDATE data_objects SET collection_id = $1, name = $2, updated_at = now() \
+                "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = now() \
                  WHERE object_id = $3",
             )
             .bind(dst_coll_id)
@@ -1418,13 +1425,13 @@ async fn move_path(
         .bind(src_cid)
         .execute(&mut *tx)
         .await?;
-    let prefix = format!("{src}/");
+    // Character offsets (not bytes) and an escaped prefix: see `like_escape`.
     sqlx::query(
-        "UPDATE collections SET path = $1 || substring(path FROM $2) WHERE path LIKE $3",
+        "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1) WHERE path LIKE $3",
     )
-    .bind(format!("{dst}/"))
-    .bind((prefix.len() + 1) as i32)
-    .bind(format!("{prefix}%"))
+    .bind(&dst)
+    .bind(&src)
+    .bind(format!("{}/%", like_escape(&src)))
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -2845,4 +2852,16 @@ async fn reload_peps_endpoint(
         "registered_peps": count,
         "version": state.pep.manifest_version(),
     })))
+}
+
+#[cfg(test)]
+mod like_escape_tests {
+    use super::like_escape;
+
+    #[test]
+    fn escapes_like_metacharacters() {
+        assert_eq!(like_escape("/z/home/run_1"), "/z/home/run\\_1");
+        assert_eq!(like_escape("50%/a\\b"), "50\\%/a\\\\b");
+        assert_eq!(like_escape("/z/ü"), "/z/ü");
+    }
 }

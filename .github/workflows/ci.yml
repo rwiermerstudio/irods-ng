@@ -218,6 +218,13 @@ jobs:
           # msiDataObjCopy), python-irodsclient multi-threaded put/get, a 20 s rule.
           /tmp/prc-venv/bin/python scripts/test_large_transfers.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
             --user alice --password ci_alice_pass_456 --with-rules
+
+          # P0 regressions of the 2026-11-29 code review: internal RPC exposure and ACLs,
+          # truncate permission, TLS preamble caps, HTTP move, LIKE-escaped renames.
+          ./target/release/rods-cli iadmin mkuser bob ci_bob_pass_789 user
+          /tmp/prc-venv/bin/python scripts/test_p0_regressions.py --http http://127.0.0.1:18088 --port 18247 \
+            --ca-file "$SOCKDIR/tls.crt" --admin-password ci_admin_pass_123 \
+            --alice-password ci_alice_pass_456 --bob-password ci_bob_pass_789
           echo "PASS: full integration test succeeded!"
 
   integration-pgbouncer:

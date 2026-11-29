@@ -69,12 +69,14 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
   and must still verify against the Argon2 hash before it is used (`native_pw.rs`).
 - **Service-to-service.** rods-ctrl signs Ed25519 capability tickets that rods-mover
   verifies with the ctrl public key; the rule engine reaches rods-ctrl over a 0600 UDS
-  checked with `SO_PEERCRED` (`RODS_RULE_ENGINE_UID`).
+  checked with `SO_PEERCRED` (`RODS_RULE_ENGINE_UID`). `/v1/internal/*` is also on the public HTTP router, where it accepts only
+  admins and callers presenting the internal secret; every internal op checks the
+  calling user's permissions unless the rule engine elevates it (`as_admin`).
 
 ## Testing
 
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (CI on Linux x86_64/ARM64 and macOS).
-- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS) and `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules).
+- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS) `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules) and `scripts/test_p0_regressions.py` (internal RPC access and ACLs, truncate, TLS preamble caps, HTTP move, renames of names with `_`/`%`/non-ASCII).
 - CI `integration-pgbouncer`: `scripts/e2e-pgbouncer.sh`.
 - CI `integration-icommands`: stock iCommands 5.1.0 (runner) and 4.3.4 (container) run `scripts/icommands/test_icommands.sh` against a fresh stack from `scripts/icommands/start-stack.sh`.
 - Local suites against Yoda / DavRODS / stock iRODS: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`.

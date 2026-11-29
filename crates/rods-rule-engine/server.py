@@ -547,11 +547,15 @@ class Callback:
         if "objPath=" in path:
             parts = dict(p.split("=", 1) for p in path.split("++++") if "=" in p)
             path = parts.get("objPath", path)
-        self._msi_rpc("unlink_object", {"path": path})
+        r = self._msi_rpc("unlink_object", {"path": path})
+        if r["status"] != 0:
+            return self._err(r["status"], inp, r["status"])
         return self._ok(inp, 0)
 
     def msiDataObjRename(self, src: str, dst: str, obj_type: Any = 0, status: int = 0) -> Dict[str, Any]:
-        self._msi_rpc("rename", {"src": str(src), "dst": str(dst)})
+        r = self._msi_rpc("rename", {"src": str(src), "dst": str(dst)})
+        if r["status"] != 0:
+            return self._err(r["status"], src, dst, obj_type, r["status"])
         return self._ok(src, dst, obj_type, 0)
 
     def msiDataObjCopy(self, src: str, dst: str, opts: str = "", status: int = 0) -> Dict[str, Any]:

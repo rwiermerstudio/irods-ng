@@ -78,3 +78,142 @@ pub(crate) async fn descendant_ids(c: &mut PgConnection, path: &LogicalPath) -> 
         .fetch_all(c)
         .await?)
 }
+
+// ---- write side ----
+
+/// Insert one collection. An existing path is `AlreadyExists`. `legacy_id` comes from the
+/// column default (the `rods_legacy_id_seq` sequence); the owner's `own` ACL row comes from
+/// the `rods_owner_acl_coll` trigger.
+pub(crate) async fn insert(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+    parent: Option<Uuid>,
+    owner: Uuid,
+) -> Result<Uuid, OpError> {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO collections (collection_id, parent_id, path, owner_id) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(parent)
+        .bind(path.as_str())
+        .bind(owner)
+        .execute(c)
+        .await
+        .map_err(|e| match OpError::from(e) {
+            OpError::AlreadyExists(_) => OpError::AlreadyExists(path.to_string()),
+            other => other,
+        })?;
+    Ok(id)
+}
+
+/// The id of the collection at `path`, inserting it under `parent` if it does not exist
+/// (concurrent creators are fine: `ON CONFLICT (path) DO NOTHING`).
+pub(crate) async fn insert_if_absent(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+    parent: Option<Uuid>,
+    owner: Uuid,
+) -> Result<Uuid, OpError> {
+    sqlx::query(
+        "INSERT INTO collections (collection_id, parent_id, path, owner_id) VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (path) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(parent)
+    .bind(path.as_str())
+    .bind(owner)
+    .execute(&mut *c)
+    .await?;
+    find_id(c, path)
+        .await?
+        .ok_or_else(|| OpError::Internal(anyhow::anyhow!("collection {path} vanished after insert")))
+}
+
+/// Create the missing collections from the top down to `path`, owned by `owner`, and
+/// return the id of `path`. For collections the server itself needs (zone, home and
+/// trash collections): no permission check and no ACL inheritance.
+pub(crate) async fn ensure_chain(c: &mut PgConnection, path: &LogicalPath, owner: Uuid) -> Result<Uuid, OpError> {
+    let mut parent: Option<Uuid> = None;
+    for cur in path.ancestors_and_self() {
+        let id = match find_id(c, &cur).await? {
+            Some(id) => id,
+            None => insert_if_absent(c, &cur, parent, owner).await?,
+        };
+        parent = Some(id);
+    }
+    parent.ok_or_else(|| OpError::Invalid("cannot create the root collection".into()))
+}
+
+/// Move the collection `id` from `from` to `to` (under `new_parent`), with everything
+/// below it. Character offsets and an escaped prefix, so names with `_`, `%` and
+/// multi-byte characters move correctly.
+pub(crate) async fn move_subtree(
+    c: &mut PgConnection,
+    id: Uuid,
+    from: &LogicalPath,
+    to: &LogicalPath,
+    new_parent: Uuid,
+) -> Result<(), OpError> {
+    sqlx::query(
+        "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
+         WHERE path LIKE $3",
+    )
+    .bind(to.as_str())
+    .bind(from.as_str())
+    .bind(from.like_prefix())
+    .execute(&mut *c)
+    .await?;
+    sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
+        .bind(to.as_str())
+        .bind(new_parent)
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    Ok(())
+}
+
+/// Delete the data objects and collections below `path` (the collection `id`), and with
+/// `keep_root == false` the collection itself. Replica files are the caller's business.
+pub(crate) async fn delete_subtree(
+    c: &mut PgConnection,
+    id: Uuid,
+    path: &LogicalPath,
+    keep_root: bool,
+) -> Result<(), OpError> {
+    let below = path.like_prefix();
+    sqlx::query(
+        "DELETE FROM data_objects WHERE collection_id IN \
+         (SELECT collection_id FROM collections WHERE collection_id = $1 OR path LIKE $2)",
+    )
+    .bind(id)
+    .bind(&below)
+    .execute(&mut *c)
+    .await?;
+    // Deepest first, so parent_id references never dangle.
+    sqlx::query(
+        "DELETE FROM collections WHERE collection_id IN \
+         (SELECT collection_id FROM collections WHERE path LIKE $1 ORDER BY length(path) DESC)",
+    )
+    .bind(&below)
+    .execute(&mut *c)
+    .await?;
+    if !keep_root {
+        sqlx::query("DELETE FROM collections WHERE collection_id = $1")
+            .bind(id)
+            .execute(&mut *c)
+            .await?;
+    }
+    Ok(())
+}
+
+/// Whether a collection or a data object is at `parent/name`.
+pub(crate) async fn name_taken(c: &mut PgConnection, parent: &CollRow, name: &str) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM data_objects WHERE collection_id = $1 AND name = $2) \
+             OR EXISTS(SELECT 1 FROM collections WHERE path = $3)",
+    )
+    .bind(parent.id)
+    .bind(name)
+    .bind(parent.path.join(name).as_str())
+    .fetch_one(c)
+    .await?)
+}

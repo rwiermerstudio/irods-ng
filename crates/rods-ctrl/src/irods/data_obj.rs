@@ -831,11 +831,12 @@ pub(super) async fn handle_data_obj_unlink(
     let purge = kvp.contains_key("forceFlag")
         || kvp.contains_key("irodsRmTrash")
         || kvp.contains_key("irodsAdminRmTrash")
-        || super::trash::is_in_trash(&state.zone_name, path.trim_end_matches('/'));
+        || crate::ops::unlink::is_in_trash(&state.zone_name, &crate::path::LogicalPath::parse(&path)?);
+    let ctx = conn.op_ctx(state)?;
     if purge {
-        super::trash::purge_object(state, oid).await?;
+        crate::ops::unlink::purge_object(&ctx, oid).await?;
     } else {
-        super::trash::trash_object(state, claims, oid, path.trim_end_matches('/')).await?;
+        crate::ops::unlink::trash_object(&ctx, oid, &crate::path::LogicalPath::parse(&path)?).await?;
     }
     write_api_ok(stream, conn).await?;
     Ok(())

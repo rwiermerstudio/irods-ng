@@ -81,3 +81,26 @@ pub(crate) async fn by_id(c: &mut PgConnection, id: Uuid) -> Result<Option<ObjRo
         .fetch_optional(c)
         .await?)
 }
+
+// ---- write side ----
+
+/// Move the data object `id` to collection `coll_id` under `name`.
+pub(crate) async fn move_to(c: &mut PgConnection, id: Uuid, coll_id: Uuid, name: &str) -> Result<(), OpError> {
+    sqlx::query("UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() WHERE object_id = $3")
+        .bind(coll_id)
+        .bind(name)
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// Delete the data object `id`. Replicas cascade and ACL rows go by trigger; AVU rows
+/// stay behind, as with every delete path except the HTTP one today.
+pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}

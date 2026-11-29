@@ -3,7 +3,6 @@ use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
 use sqlx::Row;
-use uuid::Uuid;
 
 use crate::acl;
 use crate::irods_native::{NativeBuf, NativeReader};
@@ -19,7 +18,6 @@ pub(super) async fn handle_coll_create(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     let (raw_path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let p = r.get_cstr().unwrap_or_default();
@@ -29,86 +27,10 @@ pub(super) async fn handle_coll_create(
     } else {
         (xml_tag(xml, "collName").unwrap_or_default(), xml_kvp(xml))
     };
-    let path = raw_path.trim_end_matches('/').to_string();
-    let recursive = kvp.contains_key("recursiveOpr");
-
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::AcPreprocForCollCreate, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.coll_path = path.clone();
-            ctx.obj_path = path.clone();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-
-    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    let mut cur = String::new();
-    let mut parent_id: Option<Uuid> = None;
-    for (idx, part) in parts.iter().enumerate() {
-        cur.push('/');
-        cur.push_str(part);
-        let existing: Option<Uuid> =
-            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
-                .await?;
-        if let Some(cid) = existing {
-            parent_id = Some(cid);
-        } else {
-            if idx < parts.len() - 1 && !recursive {
-                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-            }
-            if let Some(pid) = parent_id {
-                if !claims.is_admin
-                    && acl::effective_permission(&state.pool, claims, TargetKind::Collection, pid)
-                        .await
-                        .unwrap_or(PermissionLevel::Null)
-                        < PermissionLevel::CreateObject
-                {
-                    return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-                }
-            }
-            let new_id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO collections (collection_id, parent_id, path, owner_id, legacy_id) \
-                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-            )
-            .bind(new_id)
-            .bind(parent_id)
-            .bind(&cur)
-            .bind(claims.principal_id)
-            .execute(&state.pool)
-            .await?;
-            if let Some(pid) = parent_id {
-                let inh: Option<String> =
-                    sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE collection_id = $1")
-                        .bind(pid)
-                        .fetch_optional(&state.pool)
-                        .await?;
-                if inh.as_deref() == Some("1") {
-                    sqlx::query(
-                        "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
-                    )
-                    .bind(new_id)
-                    .execute(&state.pool)
-                    .await?;
-                    sqlx::query(
-                        "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
-                         SELECT 'collection', $1, principal_id, permission_level FROM acls \
-                         WHERE target_kind = 'collection' AND target_id = $2 \
-                         ON CONFLICT DO NOTHING",
-                    )
-                    .bind(new_id)
-                    .bind(pid)
-                    .execute(&state.pool)
-                    .await?;
-                }
-            }
-            parent_id = Some(new_id);
-        }
-    }
+    let ctx = conn.op_ctx(state)?;
+    let path = crate::path::LogicalPath::parse(&raw_path)?;
+    let parents = kvp.contains_key("recursiveOpr");
+    crate::ops::collection::create(&ctx, crate::ops::collection::CreateReq { path, parents }).await?;
     write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())
 }
@@ -120,7 +42,6 @@ pub(super) async fn handle_rm_coll(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     // CollInp_PI: str collName; int flags; int oprType; struct KeyValPair_PI;
     let (raw_path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
@@ -131,66 +52,13 @@ pub(super) async fn handle_rm_coll(
     } else {
         (xml_tag(xml, "collName").unwrap_or_default(), xml_kvp(xml))
     };
-    let path = raw_path.trim_end_matches('/');
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::AcPreprocForRmColl, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.coll_path = path.to_string();
-            ctx.obj_path = path.to_string();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-    let Some(cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path)
-    .await?
-    else {
-        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-    };
-    if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            < PermissionLevel::DeleteObject
-    {
-        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-    }
-    let zone = &state.zone_name;
-    let trash_home = super::trash::user_trash_home(zone, &claims.username);
-    let protected = [
-        format!("/{zone}"),
-        format!("/{zone}/home"),
-        super::trash::trash_root(zone),
-        format!("{}/home", super::trash::trash_root(zone)),
-    ];
-    if protected.iter().any(|p| p == path) {
-        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "cannot remove a zone collection").into());
-    }
-    let has_children = sqlx::query(
-        "SELECT 1 FROM collections WHERE parent_id = $1 UNION ALL SELECT 1 FROM data_objects WHERE collection_id = $1 LIMIT 1",
-    )
-    .bind(cid)
-    .fetch_optional(&state.pool)
-    .await?
-    .is_some();
-    if has_children && !kvp.contains_key("recursiveOpr") {
-        return Err(IrodsError::new(CAT_COLLECTION_NOT_EMPTY, "collection not empty").into());
-    }
-    // irmtrash empties the user's trash home but keeps it; anything else in the trash, or
-    // with -f, is deleted; otherwise the collection moves to the trash.
-    if path == trash_home {
-        super::trash::purge_collection(state, cid, path, true).await?;
-    } else if kvp.contains_key("forceFlag")
-        || kvp.contains_key("irodsRmTrash")
-        || kvp.contains_key("irodsAdminRmTrash")
-        || super::trash::is_in_trash(zone, path)
-    {
-        super::trash::purge_collection(state, cid, path, false).await?;
-    } else {
-        super::trash::trash_collection(state, claims, cid, path).await?;
-    }
+    use crate::ops::collection::{remove, RemoveMode, RemoveReq};
+    let ctx = conn.op_ctx(state)?;
+    let path = crate::path::LogicalPath::parse(&raw_path)?;
+    // irm -f and irmtrash delete for real; otherwise the collection goes to the trash.
+    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"].iter().any(|k| kvp.contains_key(*k));
+    let mode = if purge { RemoveMode::Purge } else { RemoveMode::Trash };
+    remove(&ctx, RemoveReq { path, recursive: kvp.contains_key("recursiveOpr"), mode }).await?;
     write_api_ok(stream, conn).await?;
     Ok(())
 }

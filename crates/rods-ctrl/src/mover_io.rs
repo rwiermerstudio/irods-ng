@@ -361,8 +361,12 @@ pub async fn copy_replica(state: &AppState, src: &ReplicaLoc, dst: &ReplicaLoc) 
     Ok(written)
 }
 
-/// Best-effort removal of a replica's file, for cleaning up after a failed write.
+/// Best-effort removal of a replica's file, after a failed write or once its catalog rows
+/// are gone: a file left behind is an orphan, not an error, so failures are only logged.
 pub async fn delete_quietly(state: &AppState, loc: &ReplicaLoc) {
+    if loc.mover_url.is_empty() {
+        return;
+    }
     let Ok(tok) = ticket(state, loc, TicketOp::Delete, 120) else {
         return;
     };
@@ -372,8 +376,9 @@ pub async fn delete_quietly(state: &AppState, loc: &ReplicaLoc) {
         .header("x-rods-ticket", tok)
         .send()
         .await
+        .and_then(|r| r.error_for_status())
     {
-        tracing::warn!(replica = %loc.replica_id, error = %e, "cleanup of failed write could not delete the replica file");
+        tracing::warn!(replica = %loc.replica_id, error = %e, "could not delete the replica file");
     }
 }
 

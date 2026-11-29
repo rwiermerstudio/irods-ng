@@ -902,7 +902,7 @@ pub(super) async fn handle_general_admin(
             };
             let homes = [
                 format!("/{}/home/{uname}", state.zone_name),
-                super::trash::user_trash_home(&state.zone_name, &uname),
+                crate::ops::unlink::user_trash_home(&state.zone_name, &uname).into_string(),
             ];
             let mut tx = state.pool.begin().await?;
             let mut blocked = false;

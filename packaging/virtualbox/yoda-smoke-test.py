@@ -131,7 +131,8 @@ def main() -> int:
     ap.add_argument("--davrods", default="", help="DavRODS URL, e.g. https://127.0.0.1:8446 (empty: skip)")
     ap.add_argument("--user", default="researcher")
     ap.add_argument("--datamanager", default="datamanager")
-    ap.add_argument("--groupadmin", default="functionaladmingroup")
+    ap.add_argument("--groupadmin", default="functionaladminpriv",
+                    help="user allowed to create groups in category test-automation")
     ap.add_argument("--password", default=None)
     ap.add_argument("--password-file", default=None)
     ap.add_argument("--group", default="research-smoke-test")

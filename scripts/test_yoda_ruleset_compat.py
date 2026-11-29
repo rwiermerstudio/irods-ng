@@ -374,13 +374,23 @@ def test_quoted_field_access() -> None:
     assert out[1] == "main", out
 
 
+def test_split_drops_empty_tokens() -> None:
+    eng = irl.IRLEngine()
+    for r in irl.Parser(irl.tokenize(
+            'parts(*p, *n, *e) { *l = split(*p, "/"); *n = size(*l); *e = elem(*l, 2); }\n')).parse_rulebase():
+        eng.rules.setdefault(r.name, []).append(r)
+    _, out = eng.call_rule("parts", ["/tempZone/home/vault-x/pkg", "", ""], MockCallback(eng), MockREI())
+    assert out[1:] == [4, "vault-x"], out
+
+
 def test_on_alternatives_first_match_wins() -> None:
     eng = irl.IRLEngine()
-    eng.rules.update({r.name: [r] for r in irl.Parser(irl.tokenize(
+    for r in irl.Parser(irl.tokenize(
         'canDo(*path, *allowed, *reason) {\n'
         ' on (*path like regex "/[^/]+/home/" ++ "research-" ++ ".*") { *allowed = true; *reason = "research"; }\n'
         ' on (true) { *allowed = false; *reason = "fallback"; }\n'
-        '}\n')).parse_rulebase()})
+        '}\n')).parse_rulebase():
+        eng.rules.setdefault(r.name, []).append(r)  # `on` alternatives are separate definitions
     cb = MockCallback(eng)
     _, out = eng.call_rule("canDo", ["/tempZone/home/research-x/f", "", ""], cb, MockREI())
     assert out[1:] == [True, "research"], out
@@ -390,6 +400,7 @@ def test_on_alternatives_first_match_wins() -> None:
 
 if __name__ == "__main__":
     test_on_alternatives_first_match_wins()
+    test_split_drops_empty_tokens()
     test_quoted_field_access()
     test_irl_builtins_and_constructs()
     test_callback_msis()

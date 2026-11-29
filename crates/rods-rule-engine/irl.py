@@ -1007,7 +1007,12 @@ class IRLEngine:
             idx = s.rfind(d)
             return s[:idx] if idx >= 0 else s
         if name == "split":
-            return str(vals[0]).split(str(vals[1]))
+            # iRODS split() has strtok semantics: every character of the second argument is a
+            # separator and empty tokens are dropped, so split("/z/home/g", "/") is [z, home, g].
+            seps = str(vals[1])
+            if not seps:
+                return [str(vals[0])]
+            return [t for t in re.split("[" + re.escape(seps) + "]", str(vals[0])) if t]
         if name == "str":
             v = vals[0]
             if isinstance(v, bool):

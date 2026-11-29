@@ -169,6 +169,20 @@ pub fn encode_signing_key(key: &SigningKey) -> String {
     URL_SAFE_NO_PAD.encode(key.to_bytes())
 }
 
+/// Generate a fresh Ed25519 signing key from the OS CSPRNG.
+///
+/// ed25519-dalek 3 no longer ties `SigningKey::generate` to the `rand_core`
+/// version we use, so draw the 32-byte seed ourselves and wipe it afterwards.
+pub fn generate_signing_key() -> SigningKey {
+    use rand::RngCore;
+    use zeroize::Zeroize;
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let sk = SigningKey::from_bytes(&seed);
+    seed.zeroize();
+    sk
+}
+
 pub fn encode_verifying_key(key: &VerifyingKey) -> String {
     URL_SAFE_NO_PAD.encode(key.to_bytes())
 }
@@ -176,11 +190,10 @@ pub fn encode_verifying_key(key: &VerifyingKey) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
 
     #[test]
     fn roundtrip_ticket_sign_and_verify() {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = generate_signing_key();
         let vk = sk.verifying_key();
         let ticket = CapabilityTicket {
             replica_id: Uuid::new_v4(),

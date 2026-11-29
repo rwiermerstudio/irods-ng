@@ -474,7 +474,12 @@ pub async fn internal_msi(
                     .await
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 }
-                _ => {}
+                other => {
+                    return Ok(Json(InternalMsiResp {
+                        status: err::CAT_INVALID_ARGUMENT,
+                        data: serde_json::json!({ "error": format!("unsupported mod_avu action: {other:?}") }),
+                    }));
+                }
             }
             if attr == "org_lock" {
                 match action.as_str() {
@@ -536,6 +541,12 @@ pub async fn internal_msi(
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                } else {
+                    // Dropping the transaction rolls back the operations already applied.
+                    return Ok(Json(InternalMsiResp {
+                        status: err::CAT_INVALID_ARGUMENT,
+                        data: serde_json::json!({ "error": format!("unsupported metadata operation: {op:?}") }),
+                    }));
                 }
             }
             tx.commit().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -918,10 +929,14 @@ pub async fn internal_msi(
                 data: serde_json::json!({ "rule_exec_id": id }),
             }))
         }
-        _ => Ok(Json(InternalMsiResp {
-            status: 0,
-            data: serde_json::json!({}),
-        })),
+        other => {
+            // A typo in the rule engine must not look like success.
+            tracing::warn!(op = %other, "unknown internal msi op");
+            Ok(Json(InternalMsiResp {
+                status: err::SYS_NOT_SUPPORTED,
+                data: serde_json::json!({ "error": format!("unknown op: {other:?}") }),
+            }))
+        }
     }
 }
 

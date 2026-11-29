@@ -3,11 +3,7 @@ use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use rods_core::{
-    sign_payload, verify_receipt, CapabilityTicket, FinalizeMoverResponse, PermissionLevel,
-    TicketOp,
-};
-use sha2::{Digest, Sha256};
+use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, TicketOp};
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -18,8 +14,10 @@ use crate::irods_native::{
 use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream,
 };
+use crate::mover_io::{self, ReplicaLoc};
 use crate::AppState;
 
+use super::replica_tokens;
 use super::*;
 
 #[allow(clippy::too_many_arguments)]
@@ -193,13 +191,6 @@ pub(super) async fn handle_data_obj_open(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
     let (path, open_flags, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -211,6 +202,28 @@ pub(super) async fn handle_data_obj_open(
             .unwrap_or(0);
         (p, f, xml_kvp(xml))
     };
+    match open_data_obj(state, conn, is_create, &path, open_flags, &kvp).await? {
+        Ok(fd) => write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await?,
+        Err((code, msg)) => write_api_err(stream, conn, code, &msg).await?,
+    }
+    Ok(())
+}
+
+/// Open (or create) a data object for the session and return its descriptor, or an iRODS
+/// error code. Shared by DATA_OBJ_OPEN/CREATE and DATA_OBJ_PUT/GET.
+pub(super) async fn open_data_obj(
+    state: &AppState,
+    conn: &mut ConnState,
+    is_create: bool,
+    path: &str,
+    open_flags: i32,
+    kvp: &HashMap<String, String>,
+) -> Result<std::result::Result<i32, (i32, String)>> {
+    let claims = match require_auth(conn) {
+        Ok(c) => c.clone(),
+        Err((code, msg)) => return Ok(Err((code, msg.to_string()))),
+    };
+    let path = path.to_string();
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
     let writable = is_create || (open_flags & 0x3) != 0 || (open_flags & 0x40) != 0;
     let is_creating = is_create || (open_flags & 0x40) != 0;
@@ -228,8 +241,7 @@ pub(super) async fn handle_data_obj_open(
             })
             .await
         {
-            write_api_err(stream, conn, code, &reason).await?;
-            return Ok(());
+            return Ok(Err((code, reason)));
         }
     } else if writable {
         if let crate::pep::PepDecision::Deny { code, reason } = state
@@ -244,14 +256,12 @@ pub(super) async fn handle_data_obj_open(
             })
             .await
         {
-            write_api_err(stream, conn, code, &reason).await?;
-            return Ok(());
+            return Ok(Err((code, reason)));
         }
     }
 
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
@@ -262,26 +272,40 @@ pub(super) async fn handle_data_obj_open(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
     };
 
+    // `replicaToken` (from GET_FILE_DESCRIPTOR_INFO on another connection): open exactly that
+    // replica, as one more stream of a multi-threaded transfer.
+    let token_replica = kvp
+        .get("replicaToken")
+        .filter(|t| !t.is_empty())
+        .map(|t| replica_tokens::lookup(t).ok_or(()));
+    let token_replica = match token_replica {
+        None => None,
+        Some(Ok(rid)) => Some(rid),
+        Some(Err(())) => return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token".into()))),
+    };
+    let secondary = token_replica.is_some();
     let existing = sqlx::query(
         "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes \
          FROM data_objects d \
          JOIN replicas r ON r.object_id = d.object_id \
          JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE d.collection_id = $1 AND d.name = $2 \
+         WHERE d.collection_id = $1 AND d.name = $2 AND ($3::uuid IS NULL OR r.replica_id = $3) \
          ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
     )
     .bind(coll_id)
     .bind(obj_name)
+    .bind(token_replica)
     .fetch_optional(&state.pool)
     .await?;
+    if secondary && existing.is_none() {
+        return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object".into())));
+    }
 
     if conn.open_files.len() >= MAX_OPEN_FILES {
-        write_api_err(stream, conn, SYS_INTERNAL_ERR, "too many open files").await?;
-        return Ok(());
+        return Ok(Err((SYS_INTERNAL_ERR, String::new())));
     }
 
     let (object_id, replica_id, physical_path, mover_url, initial_size, truncated) =
@@ -302,10 +326,11 @@ pub(super) async fn handle_data_obj_open(
                     .unwrap_or(PermissionLevel::Null)
                     < req_perm
             {
-                write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }
-            let trunc = is_create || (open_flags & 0x200) != 0;
+            // The other streams of a multi-threaded transfer must not truncate what the first
+            // one (and each other) wrote.
+            let trunc = !secondary && (is_create || (open_flags & 0x200) != 0);
             if trunc {
                 let up_ticket = CapabilityTicket {
                     replica_id: rid,
@@ -313,26 +338,21 @@ pub(super) async fn handle_data_obj_open(
                     physical_path: ppath.clone(),
                     max_bytes: u64::MAX,
                     mover_url: murl.clone(),
-                    exp: Utc::now().timestamp() + 3600,
+                    exp: Utc::now().timestamp() + 120,
                 };
                 let tok = sign_payload(&up_ticket, &state.ctrl_sk)?;
-                let _ = state
-                    .http
-                    .post(format!(
-                        "{}/v1/objects/{rid}/truncate?size=0",
-                        murl.trim_end_matches('/')
-                    ))
-                    .header("x-rods-ticket", tok)
-                    .send()
-                    .await;
+                let loc = ReplicaLoc { replica_id: rid, physical_path: ppath.clone(), mover_url: murl.clone() };
+                if let Err(e) = mover_io::truncate(state, &loc, &tok, 0).await {
+                    tracing::error!(path = %path, error = %format!("{e:#}"), "truncate on open failed");
+                    return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
+                }
                 (oid, rid, ppath, murl, 0u64, true)
             } else {
                 (oid, rid, ppath, murl, existing_size.max(0) as u64, false)
             }
         } else {
             if !writable {
-                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
             }
             if !claims.is_admin
                 && acl::effective_permission(&state.pool, &claims, "collection", coll_id)
@@ -340,8 +360,7 @@ pub(super) async fn handle_data_obj_open(
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::CreateObject
             {
-                write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }
             let (resc_id, murl, _vpath) = pick_default_leaf(state, resc_hint).await?;
             let oid = Uuid::new_v4();
@@ -384,35 +403,20 @@ pub(super) async fn handle_data_obj_open(
             .bind(coll_id)
             .execute(&state.pool)
             .await;
+            // Create the empty file before the descriptor is handed out. This also lets
+            // the mover hash the upload as it arrives instead of re-reading it at close.
+            let loc = ReplicaLoc { replica_id: rid, physical_path: rel_path.clone(), mover_url: murl.clone() };
+            let tok = mover_io::ticket(state, &loc, TicketOp::Upload, 120)?;
+            if let Err(e) = mover_io::truncate(state, &loc, &tok, 0).await {
+                tracing::error!(path = %path, error = %format!("{e:#}"), "creating the replica file failed");
+                mover_io::abandon_write(state, oid, &loc, true).await;
+                return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
+            }
             (oid, rid, rel_path, murl, 0u64, true)
         };
 
-    let upload_ticket = if writable {
-        Some(sign_payload(
-            &CapabilityTicket {
-                replica_id,
-                op: TicketOp::Upload,
-                physical_path: physical_path.clone(),
-                max_bytes: u64::MAX,
-                mover_url: mover_url.clone(),
-                exp: Utc::now().timestamp() + 3600,
-            },
-            &state.ctrl_sk,
-        )?)
-    } else {
-        None
-    };
-    let download_ticket = Some(sign_payload(
-        &CapabilityTicket {
-            replica_id,
-            op: TicketOp::Download,
-            physical_path: physical_path.clone(),
-            max_bytes: u64::MAX,
-            mover_url: mover_url.clone(),
-            exp: Utc::now().timestamp() + 3600,
-        },
-        &state.ctrl_sk,
-    )?);
+    let (upload_ticket, download_ticket, tickets_exp) =
+        sign_fd_tickets(state, replica_id, &physical_path, &mover_url, writable)?;
 
     let fd = conn.next_fd;
     conn.next_fd += 1;
@@ -431,9 +435,51 @@ pub(super) async fn handle_data_obj_open(
             dirty: is_create || truncated,
             upload_ticket,
             download_ticket,
+            tickets_exp,
+            replica_token: None,
+            secondary,
+            verify_chksum: None,
         },
     );
-    write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await?;
+    Ok(Ok(fd))
+}
+
+/// Lifetime of the mover tickets an open descriptor holds. They are re-signed before use
+/// when less than [`mover_io::TICKET_REFRESH_MARGIN_SECS`] is left, so a slow transfer can
+/// keep a descriptor open for as long as it needs.
+const FD_TICKET_TTL_SECS: i64 = 3600;
+
+fn sign_fd_tickets(
+    state: &AppState,
+    replica_id: Uuid,
+    physical_path: &str,
+    mover_url: &str,
+    writable: bool,
+) -> Result<(Option<String>, Option<String>, i64)> {
+    let loc = ReplicaLoc {
+        replica_id,
+        physical_path: physical_path.to_string(),
+        mover_url: mover_url.to_string(),
+    };
+    let exp = Utc::now().timestamp() + FD_TICKET_TTL_SECS;
+    let up = if writable {
+        Some(mover_io::ticket(state, &loc, TicketOp::Upload, FD_TICKET_TTL_SECS)?)
+    } else {
+        None
+    };
+    let down = Some(mover_io::ticket(state, &loc, TicketOp::Download, FD_TICKET_TTL_SECS)?);
+    Ok((up, down, exp))
+}
+
+/// Re-sign the descriptor's tickets if they are about to expire.
+pub(super) fn refresh_fd_tickets(state: &AppState, f: &mut OpenFile) -> Result<()> {
+    if f.tickets_exp - Utc::now().timestamp() < mover_io::TICKET_REFRESH_MARGIN_SECS {
+        let (up, down, exp) =
+            sign_fd_tickets(state, f.replica_id, &f.physical_path, &f.mover_url, f.writable)?;
+        f.upload_ticket = up;
+        f.download_ticket = down;
+        f.tickets_exp = exp;
+    }
     Ok(())
 }
 
@@ -453,14 +499,28 @@ pub(super) async fn handle_data_obj_read(
             xml_tag(xml, "len").and_then(|s| s.parse().ok()).unwrap_or(0),
         )
     };
+    match read_fd(state, conn, fd, len).await? {
+        Ok(slice) => write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await?,
+        Err(code) => write_api_err(stream, conn, code, "read failed").await?,
+    }
+    Ok(())
+}
+
+/// Read up to `len` bytes at the descriptor's offset, or an iRODS error code (no such
+/// descriptor, or the mover failed: a failed read is never reported as end of file).
+pub(super) async fn read_fd(
+    state: &AppState,
+    conn: &mut ConnState,
+    fd: i32,
+    len: usize,
+) -> Result<std::result::Result<bytes::Bytes, i32>> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Err(SYS_INTERNAL_ERR));
     };
     if len == 0 || f.offset >= f.size {
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Ok(bytes::Bytes::new()));
     }
+    refresh_fd_tickets(state, f)?;
     let end = (f.offset + len as u64 - 1).min(f.size - 1);
     let range_hdr = format!("bytes={}-{end}", f.offset);
     let tok = f.download_ticket.as_deref().unwrap_or_default();
@@ -473,12 +533,24 @@ pub(super) async fn handle_data_obj_read(
         .send()
         .await;
     let slice = match resp {
-        Ok(r) if r.status().is_success() => r.bytes().await?.to_vec(),
-        _ => Vec::new(),
+        Ok(r) if r.status().is_success() => match r.bytes().await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!(path = %f.logical_path, error = %e, "mover read body failed");
+                return Ok(Err(SYS_INTERNAL_ERR));
+            }
+        },
+        Ok(r) => {
+            tracing::error!(path = %f.logical_path, status = %r.status(), "mover read failed");
+            return Ok(Err(SYS_INTERNAL_ERR));
+        }
+        Err(e) => {
+            tracing::error!(path = %f.logical_path, error = %e, "mover read request failed");
+            return Ok(Err(SYS_INTERNAL_ERR));
+        }
     };
     f.offset += slice.len() as u64;
-    write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await?;
-    Ok(())
+    Ok(Ok(slice))
 }
 
 pub(super) async fn handle_data_obj_write(
@@ -494,15 +566,25 @@ pub(super) async fn handle_data_obj_write(
     } else {
         xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
     };
+    let n = write_fd(state, conn, fd, bs).await?;
+    if n < 0 {
+        write_api_err(stream, conn, n, "write failed").await?;
+    } else {
+        write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await?;
+    }
+    Ok(())
+}
+
+/// Write `bs` at the descriptor's offset. Returns the byte count or an iRODS error code.
+pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs: &[u8]) -> Result<i32> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Ok(SYS_INTERNAL_ERR);
     };
     if !f.writable {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Ok(CAT_NO_ACCESS_PERMISSION);
     }
     if !bs.is_empty() {
+        refresh_fd_tickets(state, f)?;
         let tok = f.upload_ticket.as_deref().unwrap_or_default();
         let url = format!(
             "{}/v1/chunks/{}?offset={}",
@@ -518,15 +600,13 @@ pub(super) async fn handle_data_obj_write(
             .send()
             .await?;
         if !resp.status().is_success() {
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, "mover chunk write failed").await?;
-            return Ok(());
+            return Ok(SYS_INTERNAL_ERR);
         }
         f.offset += bs.len() as u64;
         f.size = f.size.max(f.offset);
         f.dirty = true;
     }
-    write_msg(stream, "RODS_API_REPLY", bs.len() as i32, "", "", &[]).await?;
-    Ok(())
+    Ok(bs.len() as i32)
 }
 
 pub(super) async fn handle_data_obj_lseek(
@@ -579,48 +659,50 @@ pub(super) async fn handle_data_obj_close(
     } else {
         xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
     };
-    if let Some(f) = conn.open_files.remove(&fd) {
-        if f.dirty {
-            let tok = match f.upload_ticket {
-                Some(t) => t,
-                None => sign_payload(
-                    &CapabilityTicket {
-                        replica_id: f.replica_id,
-                        op: TicketOp::Upload,
-                        physical_path: f.physical_path.clone(),
-                        max_bytes: u64::MAX,
-                        mover_url: f.mover_url.clone(),
-                        exp: Utc::now().timestamp() + 300,
-                    },
-                    &state.ctrl_sk,
-                )?,
+    let status = close_data_obj(state, conn, fd).await?;
+    if status < 0 {
+        write_api_err(stream, conn, status, "close failed").await?;
+    } else {
+        write_api_ok(stream, conn).await?;
+    }
+    Ok(())
+}
+
+/// Close a descriptor: finalize a written replica (size, checksum, PEPs). Returns 0, or
+/// USER_CHKSUM_MISMATCH when the client asked to verify a checksum that does not match.
+pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<i32> {
+    let mut status = 0;
+    if let Some(mut f) = conn.open_files.remove(&fd) {
+        if let Some(tok) = f.replica_token.take() {
+            replica_tokens::release(&tok);
+        }
+        // A descriptor opened with another descriptor's replica token (a python-irodsclient
+        // transfer thread) leaves finalizing to the descriptor that owns the token.
+        if f.dirty && !f.secondary {
+            let loc = ReplicaLoc {
+                replica_id: f.replica_id,
+                physical_path: f.physical_path.clone(),
+                mover_url: f.mover_url.clone(),
             };
-            let base = f.mover_url.trim_end_matches('/');
-            // Ensure zero-byte files exist on POSIX before finalize
-            if f.size == 0 {
-                let _ = state
-                    .http
-                    .post(format!("{base}/v1/objects/{}/truncate?size=0", f.replica_id))
-                    .header("x-rods-ticket", &tok)
-                    .send()
-                    .await;
+            let tok = mover_io::ticket(state, &loc, TicketOp::Upload, 300)?;
+            // Make sure a zero-byte object has a file before finalize, without touching data
+            // that other connections may have written to the same replica.
+            let fin = async {
+                if f.size == 0 {
+                    mover_io::touch(state, &loc, &tok).await?;
+                }
+                mover_io::finalize(state, &loc, &tok).await
             }
-            let fin_resp = state
-                .http
-                .post(format!("{base}/v1/uploads/{}/finalize", f.replica_id))
-                .header("x-rods-ticket", &tok)
-                .send()
-                .await?;
-            let (final_size, sha2_irods) = if fin_resp.status().is_success() {
-                let fin: FinalizeMoverResponse = fin_resp.json().await?;
-                let receipt = verify_receipt(&fin.signed_receipt, &state.mover_vk)?;
-                let digest_bytes = hex::decode(&receipt.sha256).unwrap_or_default();
-                let sha2 = format!("sha2:{}", B64.encode(&digest_bytes));
-                (receipt.bytes_written as i64, sha2)
-            } else {
-                let empty_sha = format!("sha2:{}", B64.encode(Sha256::digest([])));
-                (f.size as i64, empty_sha)
+            .await;
+            let written = match fin {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::error!(path = %f.logical_path, error = %format!("{e:#}"), "finalize on close failed");
+                    mover_io::abandon_write(state, f.object_id, &loc, false).await;
+                    return Ok(SYS_INTERNAL_ERR);
+                }
             };
+            let (final_size, sha2_irods) = (written.bytes as i64, written.irods_checksum());
 
             sqlx::query(
                 "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3",
@@ -657,10 +739,14 @@ pub(super) async fn handle_data_obj_close(
                     ctx
                 })
                 .await;
+            if let Some(want) = f.verify_chksum.as_deref() {
+                if !want.is_empty() && want != sha2_irods {
+                    status = USER_CHKSUM_MISMATCH;
+                }
+            }
         }
     }
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-    Ok(())
+    Ok(status)
 }
 
 pub(super) async fn handle_data_obj_unlink(
@@ -677,11 +763,12 @@ pub(super) async fn handle_data_obj_unlink(
             return Ok(());
         }
     };
-    let path = if conn.native_prot {
+    let (path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
-        parse_data_obj_inp_native(&mut r).obj_path
+        let inp = parse_data_obj_inp_native(&mut r);
+        (inp.obj_path, inp.kvp)
     } else {
-        xml_tag(xml, "objPath").unwrap_or_default()
+        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
     };
     if let crate::pep::PepDecision::Deny { code, reason } = state
         .pep
@@ -723,40 +810,17 @@ pub(super) async fn handle_data_obj_unlink(
         write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
         return Ok(());
     }
-    let repls = sqlx::query(
-        "SELECT r.replica_id, r.physical_path, res.mover_url FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.object_id = $1",
-    )
-    .bind(oid)
-    .fetch_all(&state.pool)
-    .await?;
-    for r in repls {
-        let rid: Uuid = r.get(0);
-        let ppath: String = r.get(1);
-        let murl: String = r.get(2);
-        if !murl.is_empty() {
-            let ticket = CapabilityTicket {
-                replica_id: rid,
-                op: TicketOp::Delete,
-                physical_path: ppath,
-                max_bytes: 0,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
-            };
-            if let Ok(tok) = sign_payload(&ticket, &state.ctrl_sk) {
-                let _ = state
-                    .http
-                    .delete(format!("{}/v1/objects/{rid}", murl.trim_end_matches('/')))
-                    .header("x-rods-ticket", tok)
-                    .send()
-                    .await;
-            }
-        }
+    // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
+    let purge = kvp.contains_key("forceFlag")
+        || kvp.contains_key("irodsRmTrash")
+        || kvp.contains_key("irodsAdminRmTrash")
+        || super::trash::is_in_trash(&state.zone_name, path.trim_end_matches('/'));
+    if purge {
+        super::trash::purge_object(state, oid).await?;
+    } else {
+        super::trash::trash_object(state, claims, oid, path.trim_end_matches('/')).await?;
     }
-    sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
-        .bind(oid)
-        .execute(&state.pool)
-        .await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 
@@ -767,7 +831,7 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
             write_api_err(stream, conn, code, msg).await?;
@@ -812,8 +876,82 @@ pub(super) async fn handle_data_obj_rename(
         return Ok(());
     }
 
+    // Permissions as on iRODS: modify on the source, create in the destination collection,
+    // and the destination name must be free.
+    let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
+    let dst_parent = if dst_parent.is_empty() { "/" } else { dst_parent };
+    let Some(dst_parent_cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+        .bind(dst_parent)
+        .fetch_optional(&state.pool)
+        .await?
+    else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "destination collection does not exist").await?;
+        return Ok(());
+    };
+    let dst_taken = sqlx::query(
+        "SELECT 1 FROM collections WHERE path = $1 UNION ALL \
+         SELECT 1 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $2 AND d.name = $3 LIMIT 1",
+    )
+    .bind(dst)
+    .bind(dst_parent)
+    .bind(dst.rsplit_once('/').map(|x| x.1).unwrap_or(dst))
+    .fetch_optional(&state.pool)
+    .await?
+    .is_some();
+    if dst_taken {
+        write_api_err(stream, conn, CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "destination exists").await?;
+        return Ok(());
+    }
+    if src_coll_id.is_some() && (dst == src || dst.starts_with(&format!("{src}/"))) {
+        write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "cannot move a collection into itself").await?;
+        return Ok(());
+    }
+    if !claims.is_admin {
+        let src_ok = match src_coll_id {
+            Some(cid) => {
+                acl::effective_permission(&state.pool, claims, "collection", cid)
+                    .await
+                    .unwrap_or(PermissionLevel::Null)
+                    >= PermissionLevel::ModifyObject
+            }
+            None => {
+                let oid: Option<Uuid> = match src.rsplit_once('/') {
+                    Some((sc, sn)) => sqlx::query_scalar(
+                        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                         WHERE c.path = $1 AND d.name = $2",
+                    )
+                    .bind(sc)
+                    .bind(sn)
+                    .fetch_optional(&state.pool)
+                    .await?,
+                    None => None,
+                };
+                match oid {
+                    Some(oid) => {
+                        acl::effective_permission(&state.pool, claims, "object", oid)
+                            .await
+                            .unwrap_or(PermissionLevel::Null)
+                            >= PermissionLevel::ModifyObject
+                    }
+                    None => {
+                        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "source does not exist").await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let dst_ok = acl::effective_permission(&state.pool, claims, "collection", dst_parent_cid)
+            .await
+            .unwrap_or(PermissionLevel::Null)
+            >= PermissionLevel::CreateObject;
+        if !src_ok || !dst_ok {
+            write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission to move").await?;
+            return Ok(());
+        }
+    }
+
     if let Some(cid) = src_coll_id {
-        let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
         let dst_parent_id: Option<Uuid> = if dst_parent.is_empty() {
             None
         } else {
@@ -972,72 +1110,114 @@ pub(super) async fn handle_data_obj_chksum(
     state: &AppState,
     conn: &ConnState,
     xml: &str,
+    raw: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
-            let err = build_rerror_xml(code, msg);
-            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            write_api_err(stream, conn, code, msg).await?;
             return Ok(());
         }
     };
-    let path = xml_tag(xml, "objPath").unwrap_or_default();
-    if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
-        if let Some(row) = sqlx::query(
-            "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum) \
-             FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-             JOIN replicas r ON r.object_id = d.object_id \
-             JOIN resources res ON res.resource_id = r.resource_id \
-             WHERE c.path = $1 AND d.name = $2 LIMIT 1",
-        )
-        .bind(cp)
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            let rid: Uuid = row.get(0);
-            let ppath: String = row.get(1);
-            let murl: String = row.get(2);
-            let mut chksum: String = row.get(3);
-            if chksum.is_empty() && !murl.is_empty() {
-                let ticket = CapabilityTicket {
-                    replica_id: rid,
-                    op: TicketOp::Vault,
-                    physical_path: ppath,
-                    max_bytes: 0,
-                    mover_url: murl.clone(),
-                    exp: Utc::now().timestamp() + 120,
-                };
-                if let Ok(tok) = sign_payload(&ticket, &state.ctrl_sk) {
-                    if let Ok(resp) = state
-                        .http
-                        .get(format!("{}/v1/vault/checksum", murl.trim_end_matches('/')))
-                        .header("x-rods-ticket", tok)
-                        .send()
-                        .await
-                    {
-                        if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            if let Some(hex_s) = v.get("sha256_hex").and_then(|x| x.as_str()) {
-                                if let Ok(raw) = hex::decode(hex_s) {
-                                    chksum = format!("sha2:{}", B64.encode(raw));
-                                    let _ = sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
-                                        .bind(&chksum)
-                                        .bind(rid)
-                                        .execute(&state.pool)
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let out = format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(&chksum));
-            write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
+    let (path, kvp) = if conn.native_prot {
+        let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
+        (inp.obj_path, inp.kvp)
+    } else {
+        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
+    };
+    // ichksum -f recomputes, -K verifies the stored checksum against the replica.
+    let force = kvp.contains_key("forceChksum");
+    let verify = kvp.contains_key("verifyChksum");
+    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
+        return Ok(());
+    };
+    let Some(row) = sqlx::query(
+        "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum), d.object_id \
+         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE c.path = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num LIMIT 1",
+    )
+    .bind(cp)
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await?
+    else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
+        return Ok(());
+    };
+    let rid: Uuid = row.get(0);
+    let ppath: String = row.get(1);
+    let murl: String = row.get(2);
+    let stored: String = row.get(3);
+    let oid: Uuid = row.get(4);
+    if !claims.is_admin
+        && acl::effective_permission(&state.pool, claims, "object", oid)
+            .await
+            .unwrap_or(PermissionLevel::Null)
+            < PermissionLevel::ReadObject
+    {
+        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no read permission").await?;
+        return Ok(());
+    }
+    let mut chksum = stored.clone();
+    if stored.is_empty() || force || verify {
+        let Some(actual) = mover_checksum(state, rid, &ppath, &murl).await else {
+            write_api_err(stream, conn, SYS_INTERNAL_ERR, "cannot checksum the replica").await?;
             return Ok(());
+        };
+        if verify {
+            if !stored.is_empty() && stored != actual {
+                write_api_err(stream, conn, USER_CHKSUM_MISMATCH, "checksum mismatch").await?;
+                return Ok(());
+            }
+        } else {
+            let _ = sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
+                .bind(&actual)
+                .bind(rid)
+                .execute(&state.pool)
+                .await;
+            chksum = actual;
         }
     }
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    if conn.native_prot {
+        // STR_PI: str myStr[META_STR_LEN];
+        let mut b = NativeBuf::new();
+        b.put_cstr(&chksum);
+        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
+    } else {
+        let out = format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(&chksum));
+        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
+    }
     Ok(())
+}
+
+/// SHA-256 of a replica as computed by its mover, in the iRODS `sha2:<base64>` spelling.
+async fn mover_checksum(state: &AppState, rid: Uuid, ppath: &str, murl: &str) -> Option<String> {
+    if murl.is_empty() {
+        return None;
+    }
+    let ticket = CapabilityTicket {
+        replica_id: rid,
+        op: TicketOp::Vault,
+        physical_path: ppath.to_string(),
+        max_bytes: 0,
+        mover_url: murl.to_string(),
+        exp: Utc::now().timestamp() + 120,
+    };
+    let tok = sign_payload(&ticket, &state.ctrl_sk).ok()?;
+    let resp = state
+        .http
+        .get(format!("{}/v1/vault/checksum", murl.trim_end_matches('/')))
+        .header("x-rods-ticket", tok)
+        .send()
+        .await
+        .ok()?;
+    let v = resp.json::<serde_json::Value>().await.ok()?;
+    let raw = hex::decode(v.get("sha256_hex")?.as_str()?).ok()?;
+    Some(format!("sha2:{}", B64.encode(raw)))
 }
 
 
@@ -1149,42 +1329,34 @@ pub(super) async fn handle_data_obj_copy(
         return Ok(());
     }
 
-    // Download source bytes from mover
-    let dl_ticket = CapabilityTicket {
-        replica_id: src_rid,
-        op: TicketOp::Download,
-        physical_path: src_ppath,
-        max_bytes: u64::MAX,
-        mover_url: src_murl.clone(),
-        exp: Utc::now().timestamp() + 300,
-    };
-    let dl_tok = sign_payload(&dl_ticket, &state.ctrl_sk)?;
-    let data = state
-        .http
-        .get(format!("{}/v1/objects/{src_rid}", src_murl.trim_end_matches('/')))
-        .header("x-rods-ticket", dl_tok)
-        .send()
-        .await?
-        .bytes()
-        .await?
-        .to_vec();
-
-    // Upsert destination object & replica
-    let (dst_resc_id, dst_murl, _) = pick_default_leaf(state, None).await?;
-    let existing_dst: Option<(Uuid, Uuid, String)> = sqlx::query(
-        "SELECT d.object_id, r.replica_id, r.physical_path \
+    // Upsert destination object & replica. An existing destination keeps its replica (and
+    // so its resource and mover); a new one goes to the default resource.
+    let existing_dst: Option<(Uuid, Uuid, String, String)> = sqlx::query(
+        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
          FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
-         WHERE d.collection_id = $1 AND d.name = $2 LIMIT 1",
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE d.collection_id = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
     )
     .bind(dst_cid)
     .bind(dn)
     .fetch_optional(&state.pool)
     .await?
-    .map(|r| (r.get(0), r.get(1), r.get(2)));
+    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)));
 
-    let (dst_oid, dst_rid, dst_ppath) = if let Some(ex) = existing_dst {
-        ex
+    let (dst_oid, dst_loc, created) = if let Some((oid, rid, ppath, murl)) = existing_dst {
+        if !claims.is_admin
+            && acl::effective_permission(&state.pool, claims, "object", oid)
+                .await
+                .unwrap_or(PermissionLevel::Null)
+                < PermissionLevel::ModifyObject
+        {
+            write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
+            return Ok(());
+        }
+        (oid, ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, false)
     } else {
+        let (dst_resc_id, dst_murl, _) = pick_default_leaf(state, None).await?;
         let oid = Uuid::new_v4();
         let rid = Uuid::new_v4();
         let rel = format!(
@@ -1203,9 +1375,10 @@ pub(super) async fn handle_data_obj_copy(
         .bind(claims.principal_id)
         .execute(&state.pool)
         .await?;
+        // 'intermediate' until the mover has confirmed the bytes.
         sqlx::query(
             "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-             VALUES ($1, $2, $3, 0, $4, 0, 'good')",
+             VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
         )
         .bind(rid)
         .bind(oid)
@@ -1222,41 +1395,25 @@ pub(super) async fn handle_data_obj_copy(
         .bind(dst_cid)
         .execute(&state.pool)
         .await;
-        (oid, rid, rel)
+        (oid, ReplicaLoc { replica_id: rid, physical_path: rel, mover_url: dst_murl }, true)
     };
 
-    let ul_ticket = CapabilityTicket {
-        replica_id: dst_rid,
-        op: TicketOp::Upload,
-        physical_path: dst_ppath,
-        max_bytes: (data.len() as u64).max(1) + 1024,
-        mover_url: dst_murl.clone(),
-        exp: Utc::now().timestamp() + 300,
+    let src_loc = ReplicaLoc { replica_id: src_rid, physical_path: src_ppath, mover_url: src_murl };
+    let written = match mover_io::copy_replica(state, &src_loc, &dst_loc).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!(src, dst, error = %format!("{e:#}"), "DATA_OBJ_COPY failed");
+            mover_io::abandon_write(state, dst_oid, &dst_loc, created).await;
+            write_api_err(stream, conn, SYS_INTERNAL_ERR, &format!("copy failed: {e:#}")).await?;
+            return Ok(());
+        }
     };
-    let ul_tok = sign_payload(&ul_ticket, &state.ctrl_sk)?;
-    let base = dst_murl.trim_end_matches('/');
-    let _ = state
-        .http
-        .post(format!("{base}/v1/objects/{dst_rid}/truncate?size={}", data.len()))
-        .header("x-rods-ticket", &ul_tok)
-        .send()
-        .await;
-    if !data.is_empty() {
-        let _ = state
-            .http
-            .put(format!("{base}/v1/chunks/{dst_rid}?offset=0"))
-            .header("x-rods-ticket", &ul_tok)
-            .body(data.clone())
-            .send()
-            .await;
-    }
-    let sha2_irods = format!("sha2:{}", B64.encode(Sha256::digest(&data)));
     sqlx::query(
         "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3",
     )
-    .bind(data.len() as i64)
-    .bind(&sha2_irods)
-    .bind(dst_rid)
+    .bind(written.bytes as i64)
+    .bind(written.irods_checksum())
+    .bind(dst_loc.replica_id)
     .execute(&state.pool)
     .await?;
     sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
@@ -1269,7 +1426,7 @@ pub(super) async fn handle_data_obj_copy(
         .fire_post(crate::pep::PepId::AcPostProcForCopy, 0, || {
             let mut ctx = conn.base_pep_ctx(state);
             ctx.obj_path = dst.to_string();
-            ctx.data_size = data.len() as i64;
+            ctx.data_size = written.bytes as i64;
             ctx
         })
         .await;

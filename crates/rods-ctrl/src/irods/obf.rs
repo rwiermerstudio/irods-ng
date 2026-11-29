@@ -78,6 +78,15 @@ pub fn decode_new_password_v2(obf: &str, auth_password: &str, signature: &str) -
     Some(strip_padding(pw))
 }
 
+/// Decode `obfEncodeByKey` (V1: no signature, no block chaining), which the C `iadmin
+/// moduser ... password` uses. V1 carries no marker, so any key "decodes"; callers try V2
+/// first, like the iRODS server's `obfDecodeByKeyV2` fallback.
+pub fn decode_new_password_v1(obf: &str, auth_password: &str) -> Option<String> {
+    let key: Vec<u8> = auth_password.as_bytes().iter().take(100).copied().collect();
+    let plain = unscramble(obf.as_bytes(), &key, false);
+    String::from_utf8(plain).ok().map(strip_padding).filter(|p| !p.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +113,29 @@ mod tests {
             Some("a-much-longer-password-1234567")
         );
         assert_eq!(decode_new_password_v2("DFbO/eBEilk", "wrong", "sig"), None);
+    }
+
+    /// The V1 encoder from obf.cpp (`obfEncodeByKey`), to round-trip the decoder.
+    fn encode_v1(pw: &str, key: &str) -> String {
+        let ring = encoder_ring(key.as_bytes());
+        let wl = WHEEL.len();
+        pw.bytes()
+            .enumerate()
+            .map(|(i, c)| match WHEEL.iter().position(|&w| w == c) {
+                Some(pos) => WHEEL[(pos + ring[i % 61] as usize) % wl] as char,
+                None => c as char,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn v1_round_trips_with_iadmin_padding() {
+        let pw = "alicepw";
+        let padded = format!("{pw}{}", &PADDING[..MAX_PASSWORD_LEN - 10 - pw.len()]);
+        let obf = encode_v1(&padded, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(
+            decode_new_password_v1(&obf, "0123456789abcdef0123456789abcdef01234567").as_deref(),
+            Some(pw)
+        );
     }
 }

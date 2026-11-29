@@ -151,6 +151,16 @@ jobs:
             ./target/release/rods-mover &
           MOVER_PID=$!
 
+          # Rule engine with an empty ruleset, for the msiDataObjCopy / long-rule checks.
+          python3 -m venv /tmp/prc-venv
+          /tmp/prc-venv/bin/pip install --quiet python-irodsclient requests
+          mkdir -p /tmp/empty-ruleset
+          /tmp/prc-venv/bin/python crates/rods-rule-engine/server.py --bind "unix://$SOCKDIR/rule-engine.sock" \
+            --ctrl-url "unix://$SOCKDIR/ctrl-internal.sock" --ruleset-dir /tmp/empty-ruleset &
+          RE_PID=$!
+          for _ in $(seq 1 100); do [ -S "$SOCKDIR/rule-engine.sock" ] && break; sleep 0.1; done
+
+          RODS_RULE_ENGINE_URL="unix://$SOCKDIR/rule-engine.sock" \
           RODS_CTRL_BIND=127.0.0.1:18088 \
           RODS_IRODS_BIND=127.0.0.1:18247 \
           RODS_IRODS_TLS_CERT="$SOCKDIR/tls.crt" \
@@ -161,7 +171,7 @@ jobs:
             ./target/release/rods-ctrl serve &
           CTRL_PID=$!
 
-          trap 'kill $CTRL_PID $MOVER_PID 2>/dev/null || true' EXIT
+          trap 'kill $CTRL_PID $MOVER_PID $RE_PID 2>/dev/null || true' EXIT
 
           for _ in $(seq 1 50); do
             curl -sf http://127.0.0.1:18088/healthz >/dev/null && [ -S "$SOCKDIR/ctrl-internal.sock" ] && break
@@ -201,10 +211,13 @@ jobs:
 
           # iRODS wire protocol auth: PAM over TLS, native only with PAM temp passwords
           ./target/release/rods-cli iadmin mkuser alice ci_alice_pass_456 user
-          python3 -m venv /tmp/prc-venv
-          /tmp/prc-venv/bin/pip install --quiet python-irodsclient
           /tmp/prc-venv/bin/python scripts/test_auth_native.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
             --user alice --password ci_alice_pass_456
+
+          # Objects over the mover's 64 MiB body limit: server-side copies (wire and
+          # msiDataObjCopy), python-irodsclient multi-threaded put/get, a 20 s rule.
+          /tmp/prc-venv/bin/python scripts/test_large_transfers.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
+            --user alice --password ci_alice_pass_456 --with-rules
           echo "PASS: full integration test succeeded!"
 
   integration-pgbouncer:
@@ -331,6 +344,75 @@ jobs:
             target/yoda-e2e/provision-issues.json
             target/yoda-e2e/yoda-api-suite.xml
             target/yoda-e2e/run/logs/
+          if-no-files-found: ignore
+
+  integration-icommands:
+    name: Integration (stock iCommands 4.3.4 and 5.1.0 on irods-ng)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rods
+          POSTGRES_PASSWORD: rods_ci_password
+          POSTGRES_DB: rods_ng_icmd
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rods -d rods_ng_icmd"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Install stock iCommands 5.1.0
+        run: |
+          wget -qO- https://packages.irods.org/irods-signing-key.asc | sudo gpg --dearmor -o /usr/share/keyrings/irods.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/irods.gpg] https://packages.irods.org/apt/ noble main" \
+            | sudo tee /etc/apt/sources.list.d/irods.list >/dev/null
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq irods-runtime=5.1.0-0~noble irods-icommands=5.1.0-0~noble
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Start irods-ng
+        run: ./scripts/icommands/start-stack.sh "$RUNNER_TEMP/icmd" postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_icmd
+
+      - name: iCommands 5.1.0
+        run: |
+          mkdir -p ~/.irods && cp "$RUNNER_TEMP/icmd/irods_environment.json" ~/.irods/
+          ./scripts/icommands/test_icommands.sh
+
+      - name: iCommands 4.3.4 (container)
+        run: ./scripts/icommands/run-in-docker.sh "$RUNNER_TEMP/icmd"
+
+      - name: Native login with the real password is refused by default
+        run: ./scripts/icommands/test_native_password.sh off
+
+      - name: Native login with RODS_NATIVE_PASSWORDS=1 (5.1.0 and 4.3.4)
+        run: |
+          ./scripts/icommands/stop-stack.sh "$RUNNER_TEMP/icmd"
+          RODS_NATIVE_PASSWORDS=1 ./scripts/icommands/start-stack.sh "$RUNNER_TEMP/icmd" postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_icmd
+          ./scripts/icommands/test_native_password.sh on
+          ./scripts/icommands/run-in-docker.sh "$RUNNER_TEMP/icmd" test_native_password.sh on
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: icommands-logs
+          path: ${{ runner.temp }}/icmd/logs/
           if-no-files-found: ignore
 
   security-audit:

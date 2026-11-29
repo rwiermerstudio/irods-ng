@@ -58,6 +58,16 @@ impl NativeBuf {
         self.data.extend_from_slice(b);
     }
 
+    /// `BinBytesBuf_PI` (`int buflen; char *buf(buflen);`); an empty buffer packs a NULL `buf`.
+    pub fn put_bin_bytes_buf(&mut self, b: &[u8]) {
+        self.put_i32(b.len() as i32);
+        if b.is_empty() {
+            self.put_null_ptr();
+        } else {
+            self.put_bytes(b);
+        }
+    }
+
     pub fn into_bytes(self) -> Vec<u8> {
         self.data
     }
@@ -102,6 +112,21 @@ impl<'a> NativeReader<'a> {
         Some(s)
     }
 
+    /// A `str *` field: the NULL pointer marker reads as an empty string.
+    pub fn get_str_ptr(&mut self) -> String {
+        let s = self.get_cstr().unwrap_or_default();
+        if s == NULL_PTR_PACK_STR {
+            String::new()
+        } else {
+            s
+        }
+    }
+
+    /// True when the next field is a NULL pointer (`%@#ANULLSTR$%`); consumes it.
+    pub fn take_null_ptr(&mut self) -> bool {
+        self.skip_null_ptr_if_present()
+    }
+
     pub fn get_bytes(&mut self, n: usize) -> Option<&'a [u8]> {
         if self.pos + n > self.data.len() {
             return None;
@@ -113,7 +138,7 @@ impl<'a> NativeReader<'a> {
 
     pub fn skip_opt_spec_coll(&mut self) {
         let null_bytes = NULL_PTR_PACK_STR.as_bytes();
-        if self.data[self.pos..].starts_with(null_bytes) {
+        if self.data.get(self.pos..).is_some_and(|rest| rest.starts_with(null_bytes)) {
             let _ = self.get_cstr();
             return;
         }
@@ -129,7 +154,7 @@ impl<'a> NativeReader<'a> {
 
     pub fn skip_null_ptr_if_present(&mut self) -> bool {
         let null_bytes = NULL_PTR_PACK_STR.as_bytes();
-        if self.data[self.pos..].starts_with(null_bytes) {
+        if self.data.get(self.pos..).is_some_and(|rest| rest.starts_with(null_bytes)) {
             let _ = self.get_cstr();
             return true;
         }

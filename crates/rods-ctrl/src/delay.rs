@@ -133,6 +133,7 @@ async fn invoke_rule_engine(
 
     let resp = engine_client
         .post(format!("{engine_base}/v1/exec_rule"))
+        .timeout(state.pep.rule_exec_timeout())
         .json(&payload)
         .send()
         .await

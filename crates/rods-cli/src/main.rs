@@ -1574,6 +1574,30 @@ async fn cmd_imv(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Server-side copy of one data object (`POST /v1/objects/copy`): the data goes from mover
+/// to mover and never through this client. `Ok(false)` when the server does not have the
+/// endpoint (older rods-ctrl), so the caller can fall back to download + upload.
+async fn server_copy(src: &str, dst: &str, resource: Option<&str>, force: bool) -> Result<bool> {
+    let sess = load_session()?;
+    let client = http_client();
+    let resp = client
+        .post(format!("{}/v1/objects/copy", sess.endpoint))
+        .bearer_auth(&sess.token)
+        .json(&serde_json::json!({
+            "src_path": resolve_logical_path(src, &sess),
+            "dst_path": resolve_logical_path(dst, &sess),
+            "resource_name": resource,
+            "force": force,
+        }))
+        .send()
+        .await?;
+    if matches!(resp.status().as_u16(), 404 | 405) && resp.headers().get("content-type").is_none_or(|v| !v.to_str().unwrap_or("").contains("json")) {
+        return Ok(false);
+    }
+    check_resp(resp).await?;
+    Ok(true)
+}
+
 async fn cmd_icp(args: &[String]) -> Result<()> {
     let mut resource: Option<String> = None;
     let mut pos: Vec<String> = Vec::new();
@@ -1595,6 +1619,10 @@ async fn cmd_icp(args: &[String]) -> Result<()> {
     }
     if pos.len() < 2 {
         bail!("usage: icp [-R resource] <src_logical_path> <dst_logical_path>");
+    }
+    let force = args.iter().any(|a| a == "-f");
+    if server_copy(&pos[0], &pos[1], resource.as_deref(), force).await? {
+        return Ok(());
     }
     let tmp = std::env::temp_dir().join(format!(
         "rods_icp_{}_{}",
@@ -2226,6 +2254,11 @@ async fn rsync_remote_object(
         if src_checksums.iter().any(|s| dst_sums.contains(s)) {
             return Ok(());
         }
+    }
+    // The server verifies the copy against the mover's checksum of what it stored, which
+    // covers -K.
+    if server_copy(src, dst, opts.resource.as_deref(), dst_checksums.is_some()).await? {
+        return Ok(());
     }
     let tmp = std::env::temp_dir().join(format!(
         "rods_irsync_{}_{}",

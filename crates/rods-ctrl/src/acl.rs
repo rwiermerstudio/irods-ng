@@ -689,6 +689,8 @@ pub(crate) async fn modify_user_inner(
                 .bind(principal_id)
                 .execute(&state.pool)
                 .await?;
+            crate::native_pw::store(&state.pool, state.native_pw_key.as_deref().map(|k| &**k), principal_id, value)
+                .await?;
         }
         "type" | "kind" => {
             let normalized = match value.trim().to_ascii_lowercase().as_str() {

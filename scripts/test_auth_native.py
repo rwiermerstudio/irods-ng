@@ -7,7 +7,8 @@ Verifies that:
     and rejects a wrong one;
   * the `native` scheme accepts the temporary password handed out by a PAM login,
     on a fresh connection, in both legacy and 4.3 flows;
-  * the `native` scheme rejects the real password (only Argon2 hashes are stored),
+  * the `native` scheme rejects the real password (unless the server runs with
+    RODS_NATIVE_PASSWORDS=1; only Argon2 hashes are stored by default),
     random passwords, and another user's temporary password.
 
 Usage: test_auth_native.py --port 1247 --ca-file server.crt --user alice --password pw
@@ -91,7 +92,7 @@ def main() -> int:
             lambda: login("native", args.password, legacy),
             expect_ok=False,
         )
-        check(f"native ({tag}) random password rejected", lambda: login("native", "0" * 48, legacy), expect_ok=False)
+        check(f"native ({tag}) random password rejected", lambda: login("native", "0" * 40, legacy), expect_ok=False)
         check(
             f"native ({tag}) temp password of {args.user} rejected for {args.other_user}",
             lambda: login("native", temp, legacy, user=args.other_user),

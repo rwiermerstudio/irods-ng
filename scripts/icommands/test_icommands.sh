@@ -76,6 +76,11 @@ check "ichksum" "sha2:" ichksum "$T/small.bin"
 check "ichksum -K" "" ichksum -K "$T/big.bin"
 check "imeta add -d" "" imeta add -d "$T/small.bin" k1 v1 u1
 check "imeta ls -d" "value: v1" imeta ls -d "$T/small.bin"
+# Empty GenQuery results: 5.x crashed when the reply had no GenQueryOut.
+check "imeta ls -d (no AVUs)" "^None" imeta ls -d "$T/med.bin"
+check "imeta ls -R (no AVUs)" "^None" imeta ls -R resc2
+check "iqstat (no rules)" "No delayed rules" iqstat
+check "ils -A owner ACL" "rods#tempZone:own" ils -A "$T/med.bin"
 check "ichmod read" "" ichmod read public "$T/small.bin"
 check "icp" "" icp "$T/small.bin" "$T/small_cp.bin"
 check "imv" "" imv "$T/small_cp.bin" "$T/a/small_mv.bin"

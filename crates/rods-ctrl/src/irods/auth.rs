@@ -31,13 +31,40 @@ async fn verify_native_response(
     let (Some(challenge), Some(response)) = (conn.challenge.take(), response) else {
         return Ok(false);
     };
-    let matched =
+    let mut matched =
         crate::pam_temp::verify(&state.pool, &state.pam_temp_key, principal, &challenge, &response).await?;
+    if matched.is_none() {
+        matched = verify_stored_password(state, principal, &challenge, &response).await?;
+    }
     let ok = matched.is_some();
     conn.auth_passwords.extend(matched);
     // The client signature is the hex of the first 16 challenge bytes (clientLogin.cpp).
     conn.client_signature = hex::encode(&challenge[..16]);
     Ok(ok)
+}
+
+/// With `RODS_NATIVE_PASSWORDS`, check the response against the principal's stored password
+/// secret. The secret must still match the Argon2 hash, so a stale one never logs in.
+async fn verify_stored_password(
+    state: &AppState,
+    principal: &crate::auth::PrincipalRecord,
+    challenge: &[u8],
+    response: &[u8],
+) -> Result<Option<String>> {
+    let Some(key) = state.native_pw_key.as_deref() else {
+        return Ok(None);
+    };
+    if principal.password_hash.is_none() {
+        return Ok(None);
+    }
+    let Some(pw) = crate::native_pw::load(&state.pool, key, principal.principal_id).await? else {
+        return Ok(None);
+    };
+    let expected = crate::pam_temp::native_response(challenge, &pw);
+    if !rods_core::ct_eq(&expected, response) || !state.auth.verify_password(principal, &pw) {
+        return Ok(None);
+    }
+    Ok(Some(pw.to_string()))
 }
 
 pub(super) async fn handle_pam_auth(
@@ -181,12 +208,16 @@ pub(super) async fn handle_auth_plugin_json(
             is_admin: principal.is_admin(),
             exp: Utc::now().timestamp() + 86400,
         });
-        serde_json::json!({
-            "user_name": user,
-            "zone_name": zone,
-            "next_operation": "auth_flow_complete",
-        })
-        .to_string()
+        // Echo the client's request (as iRODS does): the 5.x client looks for its own
+        // `record_auth_file` flag in this reply before writing .irodsA.
+        let mut resp = req_json.clone();
+        if let Some(m) = resp.as_object_mut() {
+            m.remove("digest");
+            m.insert("user_name".into(), user.clone().into());
+            m.insert("zone_name".into(), zone.clone().into());
+            m.insert("next_operation".into(), "auth_flow_complete".into());
+        }
+        resp.to_string()
     } else if scheme == "pam_interactive" {
         // iRODS 5.1 / python-irodsclient 3.2+ multi-step PAM Interactive protocol
         let supplied_pw = req_json
@@ -239,12 +270,13 @@ pub(super) async fn handle_auth_plugin_json(
     } else if scheme == "native" && next_op == "auth_agent_auth_request" {
         let challenge = crate::pam_temp::new_challenge();
         conn.challenge = Some(challenge);
-        serde_json::json!({
-            "user_name": user,
-            "zone_name": zone,
-            "request_result": String::from_utf8_lossy(&challenge),
-        })
-        .to_string()
+        let mut resp = req_json.clone();
+        if let Some(m) = resp.as_object_mut() {
+            m.insert("user_name".into(), user.clone().into());
+            m.insert("zone_name".into(), zone.clone().into());
+            m.insert("request_result".into(), String::from_utf8_lossy(&challenge).into_owned().into());
+        }
+        resp.to_string()
     } else {
         let password = req_json
             .get("a_pw")

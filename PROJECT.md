@@ -43,6 +43,8 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 | `0008_public_group.sql` | The `public` group and its memberships |
 | `0009_irods_checksum.sql` | `irods_checksum()`: iRODS `sha2:` spelling for hex checksums |
 | `0010_legacy_id_defaults.sql` | Numeric `legacy_id` default and backfill on every catalog table |
+| `0011_native_secret.sql` | `principals.native_secret`: opt-in encrypted password for native auth (`RODS_NATIVE_PASSWORDS`) |
+| `0012_owner_acl.sql` | Explicit `own` ACL row for the owner of every collection and data object (trigger + backfill), as in iRODS |
 
 ## Security model
 
@@ -60,6 +62,10 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
   `HMAC-SHA256(key derived from ctrl_private_key, principal || nonce || password_hash)`, so the
   catalog stores no usable credential, every ctrl instance with the same key can verify it,
   and a password change revokes it. Lifetime: `RODS_PAM_PASSWORD_TTL_SECS` (14 days).
+  With `RODS_NATIVE_PASSWORDS=1`, `native` also accepts the real password: each password set
+  while the setting is on is kept in `principals.native_secret` as AES-256-GCM under
+  `SHA-256("irods-ng/native-password-key/v1" || ctrl_private_key)`, bound to the principal id,
+  and must still verify against the Argon2 hash before it is used (`native_pw.rs`).
 - **Service-to-service.** rods-ctrl signs Ed25519 capability tickets that rods-mover
   verifies with the ctrl public key; the rule engine reaches rods-ctrl over a 0600 UDS
   checked with `SO_PEERCRED` (`RODS_RULE_ENGINE_UID`).

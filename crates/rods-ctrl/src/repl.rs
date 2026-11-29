@@ -194,13 +194,14 @@ pub(crate) async fn replicate_object_to_leaf(
                 &target_leaf.mover_url,
             )
             .await;
-            let _ = sqlx::query(
-                "DELETE FROM replicas WHERE replica_id = $1 AND status = $2",
-            )
-            .bind(dst_replica_id)
-            .bind(ReplicaStatus::Intermediate)
-            .execute(&state.pool)
-            .await;
+            crate::best_effort::log_and_continue(
+                sqlx::query("DELETE FROM replicas WHERE replica_id = $1 AND status = $2")
+                    .bind(dst_replica_id)
+                    .bind(ReplicaStatus::Intermediate)
+                    .execute(&state.pool)
+                    .await,
+                "replication cleanup: drop intermediate replica",
+            );
             return Err(e);
         }
     };

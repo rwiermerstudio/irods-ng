@@ -540,26 +540,24 @@ pub(crate) async fn inherit_parent_acls(
     parent_coll_id: Uuid,
     target_kind: TargetKind,
     target_id: Uuid,
-) {
+) -> Result<(), sqlx::Error> {
     let inherited: Option<String> =
         sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE collection_id = $1")
             .bind(parent_coll_id)
             .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+            .await?;
     if inherited.as_deref() != Some("1") {
-        return;
+        return Ok(());
     }
     if target_kind == TargetKind::Collection {
-        let _ = sqlx::query(
+        sqlx::query(
             "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
         )
         .bind(target_id)
         .execute(pool)
-        .await;
+        .await?;
     }
-    let _ = sqlx::query(
+    sqlx::query(
         "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
          SELECT $1, $2, principal_id, permission_level \
          FROM acls WHERE target_kind = 'collection' AND target_id = $3 \
@@ -569,7 +567,8 @@ pub(crate) async fn inherit_parent_acls(
     .bind(target_id)
     .bind(parent_coll_id)
     .execute(pool)
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// Returns true if the caller is an admin or has the `groupadmin` role.
@@ -593,16 +592,14 @@ pub(crate) async fn ensure_home_collection(
     zone_name: &str,
     principal_id: Uuid,
     username: &str,
-) {
+) -> Result<(), sqlx::Error> {
     let home_parent: Option<Uuid> =
         sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
             .bind(format!("/{zone_name}/home"))
             .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+            .await?;
     if let Some(pid) = home_parent {
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         )
@@ -611,8 +608,9 @@ pub(crate) async fn ensure_home_collection(
         .bind(format!("/{zone_name}/home/{username}"))
         .bind(principal_id)
         .execute(pool)
-        .await;
+        .await?;
     }
+    Ok(())
 }
 
 /// `GET /v1/users` — list all users (non-group principals).

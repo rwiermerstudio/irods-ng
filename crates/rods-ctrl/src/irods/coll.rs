@@ -99,13 +99,13 @@ pub(super) async fn handle_coll_create(
                         .fetch_optional(&state.pool)
                         .await?;
                 if inh.as_deref() == Some("1") {
-                    let _ = sqlx::query(
+                    sqlx::query(
                         "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
                     )
                     .bind(new_id)
                     .execute(&state.pool)
-                    .await;
-                    let _ = sqlx::query(
+                    .await?;
+                    sqlx::query(
                         "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
                          SELECT 'collection', $1, principal_id, permission_level FROM acls \
                          WHERE target_kind = 'collection' AND target_id = $2 \
@@ -114,7 +114,7 @@ pub(super) async fn handle_coll_create(
                     .bind(new_id)
                     .bind(pid)
                     .execute(&state.pool)
-                    .await;
+                    .await?;
                 }
             }
             parent_id = Some(new_id);

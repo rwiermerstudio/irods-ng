@@ -400,7 +400,7 @@ pub(super) async fn open_data_obj(
             .execute(&state.pool)
             .await?;
             // Copy inherited ACLs from parent collection
-            let _ = sqlx::query(
+            sqlx::query(
                 "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
                  SELECT 'object', $1, principal_id, permission_level FROM acls \
                  WHERE target_kind = 'collection' AND target_id = $2 \
@@ -409,7 +409,7 @@ pub(super) async fn open_data_obj(
             .bind(oid)
             .bind(coll_id)
             .execute(&state.pool)
-            .await;
+            .await?;
             // Create the empty file before the descriptor is handed out. This also lets
             // the mover hash the upload as it arrives instead of re-reading it at close.
             let loc = ReplicaLoc { replica_id: rid, physical_path: rel_path.clone(), mover_url: murl.clone() };
@@ -627,7 +627,7 @@ pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs
             )
         });
         if wb.queue(f.offset, bs, tok).await.is_err() {
-            let _ = flush_writes(f).await;
+            crate::best_effort::log_and_continue(flush_writes(f).await, "flush after failed write");
             return Ok(SYS_INTERNAL_ERR);
         }
         f.read_ahead = None;
@@ -1220,11 +1220,11 @@ pub(super) async fn handle_data_obj_chksum(
                 return Ok(());
             }
         } else {
-            let _ = sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
+            sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
                 .bind(&actual)
                 .bind(rid)
                 .execute(&state.pool)
-                .await;
+                .await?;
             chksum = actual;
         }
     }
@@ -1433,7 +1433,7 @@ pub(super) async fn handle_data_obj_copy(
         .bind(ReplicaStatus::Intermediate)
         .execute(&state.pool)
         .await?;
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
              SELECT 'object', $1, principal_id, permission_level FROM acls \
              WHERE target_kind = 'collection' AND target_id = $2 ON CONFLICT DO NOTHING",
@@ -1441,7 +1441,7 @@ pub(super) async fn handle_data_obj_copy(
         .bind(oid)
         .bind(dst_cid)
         .execute(&state.pool)
-        .await;
+        .await?;
         (oid, ReplicaLoc { replica_id: rid, physical_path: rel, mover_url: dst_murl }, true)
     };
 

@@ -621,7 +621,10 @@ pub(super) async fn handle_mod_avu(
                 if !val.is_empty() {
                     state.pep.lock_cache.remove_lock(&val);
                 } else {
-                    let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                    crate::best_effort::log_and_continue(
+                        state.pep.lock_cache.refresh_from_db(&state.pool).await,
+                        "org_lock cache refresh",
+                    );
                 }
             }
             _ => {}
@@ -858,7 +861,7 @@ pub(super) async fn handle_general_admin(
             if kind != "group" {
                 if let Some(pid) = inserted {
                     crate::acl::ensure_home_collection(&state.pool, &state.zone_name, pid, uname)
-                        .await;
+                        .await?;
                 }
             }
         }

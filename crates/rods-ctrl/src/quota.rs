@@ -97,8 +97,8 @@ pub(crate) async fn record_logical_quota_delta(
     coll_path: &str,
     delta_objects: i64,
     delta_bytes: i64,
-) {
-    let _ = sqlx::query(
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
         "UPDATE logical_quotas q \
          SET current_objects = GREATEST(0, q.current_objects + $1), \
              current_bytes = GREATEST(0, q.current_bytes + $2), \
@@ -111,7 +111,8 @@ pub(crate) async fn record_logical_quota_delta(
     .bind(delta_bytes)
     .bind(coll_path)
     .execute(pool)
-    .await;
+    .await?;
+    Ok(())
 }
 
 /// `POST /v1/quotas` (admin-only) — start monitoring or update logical quota on a collection.

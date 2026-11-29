@@ -488,7 +488,10 @@ pub async fn internal_msi(
                         if !val.is_empty() {
                             state.pep.lock_cache.remove_lock(&val);
                         } else {
-                            let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                            crate::best_effort::log_and_continue(
+                                state.pep.lock_cache.refresh_from_db(&state.pool).await,
+                                "org_lock cache refresh",
+                            );
                         }
                     }
                     _ => {}
@@ -769,7 +772,10 @@ pub async fn internal_msi(
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             // Create /<zone>/home/<group_name> collection like iRODS does for groups
             let group_home = format!("/{}/home/{group_name}", state.zone_name);
-            let _ = create_coll_internal(&state, &claims, &group_home, true).await;
+            crate::best_effort::log_and_continue(
+                create_coll_internal(&state, &claims, &group_home, true).await,
+                "group home collection",
+            );
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
         }
         "sudo_group_remove" => {
@@ -788,26 +794,24 @@ pub async fn internal_msi(
             let gid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
                 .bind(&group_name)
                 .fetch_optional(&state.pool)
-                .await
-                .unwrap_or(None);
+                .await?;
             let uid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
                 .bind(uname)
                 .fetch_optional(&state.pool)
-                .await
-                .unwrap_or(None);
+                .await?;
             if let (Some(gid), Some(uid)) = (gid, uid) {
                 if req.op == "sudo_group_member_add" {
-                    let _ = sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                         .bind(gid)
                         .bind(uid)
                         .execute(&state.pool)
-                        .await;
+                        .await?;
                 } else {
-                    let _ = sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
+                    sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
                         .bind(gid)
                         .bind(uid)
                         .execute(&state.pool)
-                        .await;
+                        .await?;
                 }
             }
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
@@ -1036,7 +1040,7 @@ async fn dst_replica_for_write(
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, oid).await;
+    acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, oid).await.map_err(ApiError::from)?;
     // 'intermediate' until the mover has confirmed the bytes.
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
@@ -1178,7 +1182,7 @@ async fn create_coll_internal(
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             if let Some(pid) = parent_id {
-                acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, new_id).await;
+                acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, new_id).await.map_err(ApiError::from)?;
             }
             parent_id = Some(new_id);
         }

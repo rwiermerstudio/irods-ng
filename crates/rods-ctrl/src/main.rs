@@ -1,4 +1,5 @@
 mod acl;
+mod best_effort;
 mod audit;
 mod auth;
 mod delay;
@@ -207,6 +208,12 @@ pub(crate) struct ApiError(pub StatusCode, pub String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
     }
 }
 
@@ -548,7 +555,7 @@ async fn create_user(
             .fetch_optional(&state.pool)
             .await?;
     if let Some(pid) = home_parent {
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         )
@@ -557,7 +564,7 @@ async fn create_user(
         .bind(format!("/{}/home/{}", claims.zone_name, req.username))
         .bind(uid)
         .execute(&state.pool)
-        .await;
+        .await?;
     }
 
     Ok(StatusCode::CREATED)
@@ -691,7 +698,7 @@ async fn create_collection(
                 .execute(&state.pool)
                 .await?;
                 if let Some(pid) = parent_id {
-                    acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, id).await;
+                    acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, id).await?;
                 }
                 id
             });
@@ -1005,7 +1012,10 @@ async fn delete_object(
         .bind(object_id)
         .execute(&state.pool)
         .await?;
-        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
+            best_effort::log_and_continue(
+            quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
+            "logical quota counter update",
+        );
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -1034,7 +1044,10 @@ async fn delete_object(
         .await?;
     tx.commit().await?;
 
-    quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
+    best_effort::log_and_continue(
+        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
+        "logical quota counter update",
+    );
 
     if !q.unregister {
         for r in rep_rows {
@@ -1163,15 +1176,18 @@ async fn register_object(
     tx.commit().await?;
 
     if is_new {
-        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await;
+        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
-    quota::record_logical_quota_delta(
-        &state.pool,
-        &coll_path,
-        if is_new { 1 } else { 0 },
-        req.size_bytes.max(0),
-    )
-    .await;
+    best_effort::log_and_continue(
+        quota::record_logical_quota_delta(
+            &state.pool,
+            &coll_path,
+            if is_new { 1 } else { 0 },
+            req.size_bytes.max(0),
+        )
+        .await,
+        "logical quota counter update",
+    );
 
     Ok(StatusCode::CREATED)
 }
@@ -1763,7 +1779,7 @@ async fn initiate_upload(
     tx.commit().await?;
 
     if is_new_object {
-        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await;
+        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
 
     let ticket_payload = CapabilityTicket {
@@ -1871,8 +1887,11 @@ async fn complete_upload(
     .await
     {
         let obj_delta = if had_siblings { 0 } else { 1 };
-        quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
-            .await;
+        best_effort::log_and_continue(
+            quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
+                .await,
+            "logical quota counter update",
+        );
     }
 
     // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
@@ -1945,17 +1964,26 @@ async fn copy_object_endpoint(
             tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
             // Drop the new replica; an overwritten object keeps its old replicas.
             mover_io::delete_quietly(&state, &dst_loc).await;
-            let _ = sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await;
-            let _ = sqlx::query("UPDATE replicas SET status = $2 WHERE object_id = $1 AND status = $3")
-                .bind(dst_oid)
-                .bind(ReplicaStatus::Good)
-                .bind(ReplicaStatus::WriteLocked)
-                .execute(&state.pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
-                .bind(dst_oid)
-                .execute(&state.pool)
-                .await;
+            best_effort::log_and_continue(
+                sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await,
+                "copy cleanup: drop new replica",
+            );
+            best_effort::log_and_continue(
+                sqlx::query("UPDATE replicas SET status = $2 WHERE object_id = $1 AND status = $3")
+                    .bind(dst_oid)
+                    .bind(ReplicaStatus::Good)
+                    .bind(ReplicaStatus::WriteLocked)
+                    .execute(&state.pool)
+                    .await,
+                "copy cleanup: unlock old replicas",
+            );
+            best_effort::log_and_continue(
+                sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
+                    .bind(dst_oid)
+                    .execute(&state.pool)
+                    .await,
+                "copy cleanup: drop empty object",
+            );
             return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}")));
         }
     };
@@ -2051,11 +2079,14 @@ async fn initiate_download(
     let sha256: Option<String> = row.get("checksum");
     let mover_url: String = row.get("mover_url");
 
-    // Track replica access time asynchronously in DB
-    let _ = sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
-        .bind(replica_id)
-        .execute(&state.pool)
-        .await;
+    // Track replica access time; a failure must not block the download.
+    best_effort::log_and_continue(
+        sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
+            .bind(replica_id)
+            .execute(&state.pool)
+            .await,
+        "replica access time update",
+    );
 
     let ticket_payload = CapabilityTicket {
         replica_id,

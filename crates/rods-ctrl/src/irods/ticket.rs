@@ -12,7 +12,6 @@ use crate::{acl, AppState};
 
 use super::*;
 
-const CAT_TICKET_INVALID: i32 = -890000;
 
 /// `ticketAdminInp_PI`: `str *arg1; .. str *arg6; struct KeyValPair_PI condInput;`.
 fn parse_args(conn: &ConnState, xml: &str, raw: &[u8]) -> [String; 6] {
@@ -67,10 +66,7 @@ pub(super) async fn handle_ticket_admin(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let a = parse_args(conn, xml, raw);
     let r = match a[0].as_str() {
         "session" => match find_ticket(state, &a[1]).await? {
@@ -83,7 +79,7 @@ pub(super) async fn handle_ticket_admin(
         "create" => create(state, &claims, &a[1], &a[2], &a[3]).await?,
         "delete" | "mod" => {
             let Some((tid, owner)) = find_ticket(state, &a[1]).await? else {
-                return write_api_err(stream, conn, CAT_TICKET_INVALID, "no such ticket").await;
+                return Err(IrodsError::new(CAT_TICKET_INVALID, "no such ticket").into());
             };
             if owner != claims.principal_id && !claims.is_admin {
                 Err((CAT_NO_ACCESS_PERMISSION, "not the ticket owner".into()))
@@ -115,7 +111,7 @@ async fn create(
     }
     let (kind, target_id, _) = match crate::tickets::resolve_ticket_target(&state.pool, path).await {
         Ok(t) => t,
-        Err(_) => return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, format!("{path} does not exist")))),
+        Err(_) => return Ok(Err((USER_FILE_DOES_NOT_EXIST, format!("{path} does not exist")))),
     };
     let need = if ttype == "write" { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
     let have = acl::effective_permission(&state.pool, claims, kind, target_id)

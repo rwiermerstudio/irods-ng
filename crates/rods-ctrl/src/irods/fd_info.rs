@@ -69,10 +69,7 @@ pub(super) async fn handle_get_file_descriptor_info(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let fd = fd_of(&json_input(conn, xml, raw));
     match describe_fd(state, conn, fd).await? {
         Some(reply) => write_json_reply(stream, conn, &reply).await,
@@ -133,9 +130,7 @@ pub(super) async fn handle_replica_open(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        return write_api_err(stream, conn, code, msg).await;
-    }
+    require_auth(conn)?;
     let (path, flags, kvp) = if conn.native_prot {
         let inp = crate::irods_native::parse_data_obj_inp_native(&mut NativeReader::new(raw));
         (inp.obj_path, inp.open_flags, inp.kvp)
@@ -166,10 +161,7 @@ pub(super) async fn handle_replica_close(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let inp = json_input(conn, xml, raw);
     let fd = fd_of(&inp);
     let flag = |k: &str| inp.get(k).and_then(|x| x.as_bool()).unwrap_or(true);

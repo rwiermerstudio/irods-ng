@@ -18,13 +18,12 @@ const RESC_NAME_KW: &str = "rescName";
 const REPL_NUM_KW: &str = "replNum";
 const COPIES_KW: &str = "copies";
 const DEF_RESC_NAME_KW: &str = "defRescName";
-const SYS_RESC_DOES_NOT_EXIST: i32 = -78000;
 
 fn api_error_code(e: &ApiError) -> i32 {
     tracing::warn!(status = %e.0, error = %e.1, "replica operation failed");
     match e.0 {
         StatusCode::NOT_FOUND if e.1.starts_with("resource") => SYS_RESC_DOES_NOT_EXIST,
-        StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
+        StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
         StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
         _ => SYS_INTERNAL_ERR,
@@ -78,10 +77,7 @@ pub(super) async fn handle_data_obj_repl(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let inp = parse_inp(conn, xml, raw);
     let dest = kw(&inp.kvp, DEST_RESC_NAME_KW).or_else(|| kw(&inp.kvp, DEF_RESC_NAME_KW));
     match replicate(state, &claims, &inp.path, dest).await {
@@ -98,10 +94,7 @@ pub(super) async fn handle_data_obj_trim(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let inp = parse_inp(conn, xml, raw);
     let replica_num = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let req = TrimRequest {
@@ -130,13 +123,10 @@ pub(super) async fn handle_data_obj_phymv(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let inp = parse_inp(conn, xml, raw);
     let Some(dest) = kw(&inp.kvp, DEST_RESC_NAME_KW).map(str::to_string) else {
-        return write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").await;
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
     };
     // The source replica: -n, else -S, else the first good replica not on the destination.
     let rows = sqlx::query(
@@ -155,7 +145,7 @@ pub(super) async fn handle_data_obj_phymv(
         (None, None) => *res != dest,
     });
     let Some((src_num, src_resc)) = src else {
-        return write_api_err(stream, conn, CAT_NO_ROWS_FOUND, "no matching source replica").await;
+        return Err(IrodsError::new(CAT_NO_ROWS_FOUND, "no matching source replica").into());
     };
     if src_resc == dest {
         return write_transfer_stat(stream, conn, 0).await;

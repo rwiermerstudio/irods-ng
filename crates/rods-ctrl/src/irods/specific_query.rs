@@ -9,7 +9,6 @@ use crate::AppState;
 
 use super::*;
 
-const CAT_UNKNOWN_SPECIFIC_QUERY: i32 = -853000;
 
 /// The built-in specific queries: alias and the iRODS SQL they stand for (shown by `ls`).
 const BUILTIN: &[(&str, &str)] = &[
@@ -131,9 +130,7 @@ pub(super) async fn handle_specific_query(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        return write_api_err(stream, conn, code, msg).await;
-    }
+    require_auth(conn)?;
     let (sql, args): (String, Vec<String>) = if conn.native_prot {
         let mut r = NativeReader::new(raw);
         let sql = r.get_str_ptr();

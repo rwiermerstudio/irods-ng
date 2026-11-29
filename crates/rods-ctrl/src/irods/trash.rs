@@ -157,13 +157,16 @@ async fn delete_replica_files(state: &AppState, rows: Vec<sqlx::postgres::PgRow>
             mover_url: murl.clone(),
             exp: Utc::now().timestamp() + 120,
         };
-        if let Ok(tok) = sign_payload(&ticket, &state.ctrl_sk) {
-            let _ = state
+        if let Some(tok) = crate::best_effort::log_and_continue(sign_payload(&ticket, &state.ctrl_sk), "sign delete ticket") {
+            // The catalog rows are already gone; a file left behind is an orphan, not an error.
+            let res = state
                 .http
                 .delete(format!("{}/v1/objects/{rid}", murl.trim_end_matches('/')))
                 .header("x-rods-ticket", tok)
                 .send()
-                .await;
+                .await
+                .and_then(|r| r.error_for_status());
+            crate::best_effort::log_and_continue(res, "trash purge: delete replica file");
         }
     }
 }

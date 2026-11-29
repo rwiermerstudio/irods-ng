@@ -25,13 +25,7 @@ pub(super) async fn handle_gen_query(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?.clone();
 
     let (max_rows, continue_inx, row_offset, options, parsed_selects, parsed_conds) =
         if conn.native_prot {
@@ -307,13 +301,7 @@ pub(super) async fn handle_exec_rule(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?.clone();
 
     let (rule_text, params) = if conn.native_prot {
         parse_exec_my_rule_native(raw)
@@ -324,8 +312,7 @@ pub(super) async fn handle_exec_rule(
 
     let (engine_client, engine_base) = state.pep.engine_http();
     let Some(engine_base) = engine_base else {
-        write_api_err(stream, conn, SYS_INTERNAL_ERR, "rule engine not configured").await?;
-        return Ok(());
+        return Err(IrodsError::new(SYS_INTERNAL_ERR, "rule engine not configured").into());
     };
 
     let payload = RuleEngineExecReq {
@@ -403,13 +390,7 @@ pub(super) async fn handle_mod_avu(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let args = decode_mod_avu_args(conn.native_prot, xml, raw);
     let op = args[0].clone();
     let obj_type = args[1].clone();
@@ -439,15 +420,13 @@ pub(super) async fn handle_mod_avu(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
 
     let (tkind, tid) = match obj_type.as_str() {
         "-d" | "-D" => {
             let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
-                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-                return Ok(());
+                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
             };
             let id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
@@ -484,8 +463,7 @@ pub(super) async fn handle_mod_avu(
     };
 
     let Some(tid) = tid else {
-        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "target does not exist").await?;
-        return Ok(());
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "target does not exist").into());
     };
 
     // iRODS: AVUs on data objects and collections need the matching metadata permission;
@@ -496,18 +474,17 @@ pub(super) async fn handle_mod_avu(
             "rm" | "rmi" | "rmw" => PermissionLevel::DeleteMetadata,
             _ => PermissionLevel::ModifyMetadata,
         };
-        let allowed = match tkind {
-            "object" | "collection" => {
-                acl::effective_permission(&state.pool, claims, tkind, tid)
+        let allowed = match tkind.parse::<rods_core::TargetKind>() {
+            Ok(kind) => {
+                acl::effective_permission(&state.pool, claims, kind, tid)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     >= needed
             }
-            _ => false,
+            Err(_) => false,
         };
         if !allowed {
-            write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no metadata permission").await?;
-            return Ok(());
+            return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no metadata permission").into());
         }
     }
 
@@ -585,8 +562,7 @@ pub(super) async fn handle_mod_avu(
                 }
             }
             if changes.is_empty() {
-                write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "imeta mod needs n:, v: or u:").await?;
-                return Ok(());
+                return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "imeta mod needs n:, v: or u:").into());
             }
             let updated = sqlx::query(
                 "UPDATE avus SET attribute = $6, value = $7, unit = $8, modified_at = NOW()                  WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND unit = $5",
@@ -603,14 +579,12 @@ pub(super) async fn handle_mod_avu(
             .await?
             .rows_affected();
             if updated == 0 {
-                write_api_err(stream, conn, CAT_SUCCESS_BUT_WITH_NO_INFO, "no matching AVU").await?;
-                return Ok(());
+                return Err(IrodsError::new(CAT_SUCCESS_BUT_WITH_NO_INFO, "no matching AVU").into());
             }
         }
         other => {
             warn!(op = other, "unsupported imeta operation");
-            write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "unsupported metadata operation").await?;
-            return Ok(());
+            return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "unsupported metadata operation").into());
         }
     }
 
@@ -621,7 +595,10 @@ pub(super) async fn handle_mod_avu(
                 if !val.is_empty() {
                     state.pep.lock_cache.remove_lock(&val);
                 } else {
-                    let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                    crate::best_effort::log_and_continue(
+                        state.pep.lock_cache.refresh_from_db(&state.pool).await,
+                        "org_lock cache refresh",
+                    );
                 }
             }
             _ => {}
@@ -663,13 +640,7 @@ pub(super) async fn handle_mod_acl(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     // modAccessControlInp_PI: int recursiveFlag; str *accessLevel; str *userName; str *zone; str *path;
     let (recursive, access_level, user_name, zone, path) = if conn.native_prot {
         let mut r = NativeReader::new(raw);
@@ -700,8 +671,7 @@ pub(super) async fn handle_mod_acl(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
 
     // `admin:` (ichmod -M) acts with rodsadmin rights and is only open to admins.
@@ -710,8 +680,7 @@ pub(super) async fn handle_mod_acl(
         None => (access_level.clone(), false),
     };
     if admin_mode && !claims.is_admin {
-        write_api_err(stream, conn, CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "admin mode needs rodsadmin").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "admin mode needs rodsadmin").into());
     }
     let principal = if zone.is_empty() || user_name.is_empty() {
         user_name.clone()
@@ -730,9 +699,9 @@ pub(super) async fn handle_mod_acl(
             use axum::http::StatusCode;
             match e.0 {
                 StatusCode::NOT_FOUND if e.1.starts_with("principal") => CAT_INVALID_USER,
-                StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
+                StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
-                StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+                StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
                 _ => SYS_INTERNAL_ERR,
             }
         }
@@ -748,9 +717,9 @@ pub(super) async fn handle_mod_acl(
 fn map_resc_api_err(err: &crate::ApiError) -> i32 {
     use axum::http::StatusCode;
     match err.0 {
-        StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+        StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
         StatusCode::NOT_FOUND => -78000,    // SYS_RESC_DOES_NOT_EXIST
-        StatusCode::CONFLICT => -809000,    // CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
+        StatusCode::CONFLICT => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
         StatusCode::FORBIDDEN => CAT_NO_ACCESS_PERMISSION,
         _ => SYS_INTERNAL_ERR,
     }
@@ -784,16 +753,9 @@ pub(super) async fn handle_general_admin(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     if !claims.is_admin {
-        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "admin required").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "admin required").into());
     }
     let [action, target, a2, a3, a4, a5] = decode_general_admin_args(conn.native_prot, xml, raw);
 
@@ -808,32 +770,27 @@ pub(super) async fn handle_general_admin(
             if let Err(e) =
                 crate::resc::create_resource_inner(state, &a2, &a3, &mover_url, &vault_path).await
             {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("rm", "resource") => {
             if let Err(e) = crate::resc::delete_resource_inner(state, &a2).await {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("modify", "resource") => {
             if let Err(e) = crate::resc::modify_resource_inner(state, &a2, &a3, &a4).await {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("add", "childtoresc") => {
             if let Err(e) = crate::resc::add_child_inner(state, &a2, &a3).await {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("rm", "childfromresc") => {
             if let Err(e) = crate::resc::remove_child_inner(state, &a2, &a3).await {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("add", "user") => {
@@ -858,7 +815,7 @@ pub(super) async fn handle_general_admin(
             if kind != "group" {
                 if let Some(pid) = inserted {
                     crate::acl::ensure_home_collection(&state.pool, &state.zone_name, pid, uname)
-                        .await;
+                        .await?;
                 }
             }
         }
@@ -882,7 +839,7 @@ pub(super) async fn handle_general_admin(
                         write_api_err(
                             stream,
                             conn,
-                            -816000, // CAT_INVALID_ARGUMENT
+                            CAT_INVALID_ARGUMENT,
                             "cannot decode the obfuscated password (session not natively authenticated)",
                         )
                         .await?;
@@ -893,8 +850,7 @@ pub(super) async fn handle_general_admin(
                 a4.clone()
             };
             if let Err(e) = crate::acl::modify_user_inner(state, &a2, &a3, &value).await {
-                write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
-                return Ok(());
+                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
             }
         }
         ("modify", "group") if a3 == "add" => {
@@ -949,8 +905,7 @@ pub(super) async fn handle_general_admin(
                 .fetch_optional(&state.pool)
                 .await?
             else {
-                write_api_err(stream, conn, CAT_INVALID_USER, "no such user").await?;
-                return Ok(());
+                return Err(IrodsError::new(CAT_INVALID_USER, "no such user").into());
             };
             let homes = [
                 format!("/{}/home/{uname}", state.zone_name),
@@ -987,16 +942,14 @@ pub(super) async fn handle_general_admin(
             if !deleted {
                 // Rolled back: the home is not empty, or the user still owns objects elsewhere.
                 drop(tx);
-                write_api_err(stream, conn, CAT_COLLECTION_NOT_EMPTY, "user still owns data").await?;
-                return Ok(());
+                return Err(IrodsError::new(CAT_COLLECTION_NOT_EMPTY, "user still owns data").into());
             }
             tx.commit().await?;
         }
         (op, what) => {
             // Report it instead of answering success for a change that never happened.
             warn!(op, what, "unsupported GENERAL_ADMIN operation");
-            write_api_err(stream, conn, SYS_NOT_SUPPORTED, "unsupported admin operation").await?;
-            return Ok(());
+            return Err(IrodsError::new(SYS_NOT_SUPPORTED, "unsupported admin operation").into());
         }
     }
 

@@ -6,6 +6,8 @@ edition.workspace = true
 [features]
 default = []
 audit-amqp = ["dep:lapin"]
+# Database-backed tests (src/db_tests.rs); need DATABASE_URL pointing at PostgreSQL.
+db-tests = []
 
 [dependencies]
 anyhow.workspace = true
@@ -27,7 +29,7 @@ md-5.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rods-core = { path = "../rods-core" }
+rods-core = { path = "../rods-core", features = ["sqlx"] }
 rods-genquery2 = { path = "../rods-genquery2" }
 rustls.workspace = true
 serde.workspace = true

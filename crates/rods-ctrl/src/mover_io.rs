@@ -5,6 +5,7 @@
 //! what the mover actually stored) is what goes into the catalog. Bodies sent to the mover
 //! are at most [`CHUNK_SIZE`], well under its request body limit, so objects of any size can
 //! be written and copied without holding them in memory.
+use rods_core::ReplicaStatus;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -390,9 +391,10 @@ pub async fn abandon_write(state: &AppState, object_id: Uuid, loc: &ReplicaLoc, 
         }
         delete_quietly(state, loc).await;
     } else if let Err(e) = sqlx::query(
-        "UPDATE replicas SET status = 'stale', modified_at = NOW() WHERE replica_id = $1",
+        "UPDATE replicas SET status = $2, modified_at = NOW() WHERE replica_id = $1",
     )
     .bind(loc.replica_id)
+    .bind(ReplicaStatus::Stale)
     .execute(&state.pool)
     .await
     {

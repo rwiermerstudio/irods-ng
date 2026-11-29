@@ -41,7 +41,10 @@ async fn resolve(state: &AppState, path: &str) -> Result<Option<(&'static str, U
 
 async fn permitted(state: &AppState, claims: &rods_core::SessionClaims, kind: &str, id: Uuid, need: PermissionLevel) -> bool {
     claims.is_admin
-        || acl::effective_permission(&state.pool, claims, kind, id).await.unwrap_or(PermissionLevel::Null) >= need
+        || match kind.parse::<rods_core::TargetKind>() {
+            Ok(kind) => acl::effective_permission(&state.pool, claims, kind, id).await.unwrap_or(PermissionLevel::Null) >= need,
+            Err(_) => false,
+        }
 }
 
 async fn set_mtime(state: &AppState, kind: &str, id: Uuid, secs: i64, replica: Option<i64>) -> Result<()> {
@@ -87,20 +90,17 @@ pub(super) async fn handle_touch(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let inp = json_input(conn, xml, raw);
     let path = inp["logical_path"].as_str().unwrap_or("").trim_end_matches('/').to_string();
     let opts = &inp["options"];
     if path.is_empty() {
-        return write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "missing logical_path").await;
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "missing logical_path").into());
     }
     let secs = if let Some(r) = opts["reference"].as_str().filter(|s| !s.is_empty()) {
         match resolve(state, r).await? {
             Some((k, id)) => mtime_of(state, k, id).await?,
-            None => return write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "reference does not exist").await,
+            None => return write_api_err(stream, conn, USER_FILE_DOES_NOT_EXIST, "reference does not exist").await,
         }
     } else {
         opts["seconds_since_epoch"].as_i64().unwrap_or_else(|| chrono::Utc::now().timestamp())
@@ -112,7 +112,7 @@ pub(super) async fn handle_touch(
                 return write_api_ok(stream, conn).await;
             }
             if opts["replica_number"].is_i64() {
-                return write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "replica numbers cannot create objects").await;
+                return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "replica numbers cannot create objects").into());
             }
             let mut kvp = HashMap::new();
             if let Some(r) = opts["leaf_resource_name"].as_str().filter(|s| !s.is_empty()) {
@@ -124,7 +124,7 @@ pub(super) async fn handle_touch(
             };
             let status = super::data_obj::close_data_obj(state, conn, fd).await?;
             if status < 0 {
-                return write_api_err(stream, conn, status, "create failed").await;
+                return Err(IrodsError::new(status, "create failed").into());
             }
             match resolve(state, &path).await? {
                 Some(t) => t,
@@ -133,7 +133,7 @@ pub(super) async fn handle_touch(
         }
     };
     if !permitted(state, &claims, target.0, target.1, PermissionLevel::ModifyMetadata).await {
-        return write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission").await;
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission").into());
     }
     set_mtime(state, target.0, target.1, secs, opts["replica_number"].as_i64()).await?;
     write_api_ok(stream, conn).await
@@ -183,10 +183,7 @@ pub(super) async fn handle_data_object_modify_info(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let (path, kvp) = if conn.native_prot {
         parse_mod_data_obj_meta_native(raw)
     } else {
@@ -194,10 +191,10 @@ pub(super) async fn handle_data_object_modify_info(
         (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(tail))
     };
     let Some(("object", oid)) = resolve(state, &path).await? else {
-        return write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await;
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
     if !permitted(state, &claims, "object", oid, PermissionLevel::ModifyMetadata).await {
-        return write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission").await;
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission").into());
     }
     for (k, v) in &kvp {
         match k.as_str() {
@@ -224,14 +221,14 @@ pub(super) async fn handle_data_object_modify_info(
             }
             "dataModify" => {
                 let Ok(secs) = v.trim().parse::<i64>() else {
-                    return write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "invalid modify time").await;
+                    return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "invalid modify time").into());
                 };
                 set_mtime(state, "object", oid, secs, None).await?;
             }
             "irodsAdmin" | "replNum" | "allReplStatus" | "all" => {}
             other => {
                 tracing::warn!(keyword = other, "DATA_OBJECT_MODIFY_INFO: unsupported keyword");
-                return write_api_err(stream, conn, CAT_INVALID_ARGUMENT, &format!("keyword {other} cannot be modified")).await;
+                return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("keyword {other} cannot be modified")).into());
             }
         }
     }
@@ -302,10 +299,7 @@ pub(super) async fn handle_genquery2(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => return write_api_err(stream, conn, code, msg).await,
-    };
+    let claims = require_auth(conn)?.clone();
     let (query, sql_only, mappings) = if conn.native_prot {
         let mut r = NativeReader::new(raw);
         let q = r.get_str_ptr();
@@ -339,9 +333,7 @@ pub(super) async fn handle_genquery2(
 /// `ZONE_REPORT_AN` (10205, `izonereport`): a JSON description of this zone's servers and
 /// resources, in the iRODS zone report layout.
 pub(super) async fn handle_zone_report(stream: &mut IrodsStream, state: &AppState, conn: &ConnState) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        return write_api_err(stream, conn, code, msg).await;
-    }
+    require_auth(conn)?;
     let rescs: Vec<(String, String, String, String)> = sqlx::query_as(
         "SELECT name, kind, COALESCE(mover_url, ''), COALESCE(vault_path, '') FROM resources ORDER BY name",
     )

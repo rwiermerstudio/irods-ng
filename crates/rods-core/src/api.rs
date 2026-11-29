@@ -103,7 +103,7 @@ pub struct ReplicaInfo {
     pub physical_path: String,
     pub size_bytes: i64,
     pub checksum: Option<String>,
-    pub status: String,
+    pub status: crate::ReplicaStatus,
     pub modified_at: DateTime<Utc>,
 }
 

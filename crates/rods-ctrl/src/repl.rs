@@ -1,4 +1,5 @@
 use axum::extract::State;
+use rods_core::{ReplicaStatus, TargetKind};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::Utc;
@@ -159,13 +160,14 @@ pub(crate) async fn replicate_object_to_leaf(
     let dst_replica_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, $4, $5, 0, 'intermediate')",
+         VALUES ($1, $2, $3, $4, $5, 0, $6)",
     )
     .bind(dst_replica_id)
     .bind(object_id)
     .bind(target_leaf.resource_id)
     .bind(next_num)
     .bind(&physical_path)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&state.pool)
     .await?;
 
@@ -192,24 +194,28 @@ pub(crate) async fn replicate_object_to_leaf(
                 &target_leaf.mover_url,
             )
             .await;
-            let _ = sqlx::query(
-                "DELETE FROM replicas WHERE replica_id = $1 AND status = 'intermediate'",
-            )
-            .bind(dst_replica_id)
-            .execute(&state.pool)
-            .await;
+            crate::best_effort::log_and_continue(
+                sqlx::query("DELETE FROM replicas WHERE replica_id = $1 AND status = $2")
+                    .bind(dst_replica_id)
+                    .bind(ReplicaStatus::Intermediate)
+                    .execute(&state.pool)
+                    .await,
+                "replication cleanup: drop intermediate replica",
+            );
             return Err(e);
         }
     };
 
     let mut tx = state.pool.begin().await?;
     sqlx::query(
-        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() \
-         WHERE replica_id = $3 AND status = 'intermediate'",
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
+         WHERE replica_id = $3 AND status = $5",
     )
     .bind(receipt.bytes_written as i64)
     .bind(&receipt.sha256)
     .bind(dst_replica_id)
+    .bind(ReplicaStatus::Good)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&mut *tx)
     .await?;
 
@@ -452,7 +458,7 @@ pub(crate) async fn replicate_inner(
     acl::require_permission(
         &state.pool,
         claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ModifyObject,
     )
@@ -569,7 +575,7 @@ pub(crate) async fn trim_inner(
     acl::require_permission(
         &state.pool,
         claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::DeleteObject,
     )

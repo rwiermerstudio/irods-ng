@@ -1,12 +1,14 @@
 //! Fast internal HTTP RPC endpoints on rods-ctrl used by the Stock Yoda Rule Engine
 //! for GenQuery1 and all iRODS / UU / Sudo microservices.
 
+use rods_core::{ReplicaStatus, TargetKind};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
+use rods_core::irods::err;
 use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, SessionClaims, TicketOp};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -230,17 +232,15 @@ pub async fn internal_msi(
         claims.is_admin = true;
     }
     // Every operation below acts as `claims` (the rule's client user unless elevated) and
-    // checks its permissions; a denial is CAT_NO_ACCESS_PERMISSION, as on iRODS.
+    // checks its permissions; a denial is err::CAT_NO_ACCESS_PERMISSION, as on iRODS.
     match msi_op(state, claims, req).await {
         Err(ApiError(StatusCode::FORBIDDEN, msg)) => Ok(Json(InternalMsiResp {
-            status: CAT_NO_ACCESS_PERMISSION,
+            status: err::CAT_NO_ACCESS_PERMISSION,
             data: serde_json::json!({ "error": msg }),
         })),
         other => other,
     }
 }
-
-const CAT_NO_ACCESS_PERMISSION: i32 = -818000;
 
 /// Require `need` on the data object or collection at `path` if it exists. Returns its
 /// kind and id, or `None` if there is nothing at `path`.
@@ -253,7 +253,7 @@ async fn require_on_path(
 ) -> Result<Option<(&'static str, Uuid)>, ApiError> {
     let found = resolve_target_id(state, kind_flag, path).await?;
     if let Some((kind, id)) = found {
-        if kind == "object" || kind == "collection" {
+        if let Ok(kind) = kind.parse::<TargetKind>() {
             acl::require_permission(&state.pool, claims, kind, id, need).await?;
         }
     }
@@ -268,10 +268,10 @@ async fn require_avu_permission(
     id: Uuid,
     need: PermissionLevel,
 ) -> Result<(), ApiError> {
-    match kind {
-        "object" | "collection" => acl::require_permission(&state.pool, claims, kind, id, need).await,
-        _ if claims.is_admin => Ok(()),
-        _ => Err(ApiError(StatusCode::FORBIDDEN, "metadata on users and resources requires admin".into())),
+    match kind.parse::<TargetKind>() {
+        Ok(kind) => acl::require_permission(&state.pool, claims, kind, id, need).await,
+        Err(_) if claims.is_admin => Ok(()),
+        Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "metadata on users and resources requires admin".into())),
     }
 }
 
@@ -296,7 +296,7 @@ async fn msi_op(
                     data: serde_json::json!({ "obj_type": "-d" }),
                 })),
                 _ => Ok(Json(InternalMsiResp {
-                    status: -310000,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "obj_type": "" }),
                 })),
             }
@@ -362,7 +362,7 @@ async fn msi_op(
                 }
             }
             Ok(Json(InternalMsiResp {
-                status: -310000,
+                status: err::USER_FILE_DOES_NOT_EXIST,
                 data: serde_json::json!({}),
             }))
         }
@@ -374,7 +374,7 @@ async fn msi_op(
                 if claims.is_admin {
                     true
                 } else {
-                    acl::effective_permission(&state.pool, &claims, tkind, tid)
+                    acl::effective_permission(&state.pool, &claims, tkind.parse().map_err(|e: rods_core::UnknownValue| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?, tid)
                         .await
                         .unwrap_or(PermissionLevel::Null)
                         >= needed
@@ -408,7 +408,7 @@ async fn msi_op(
                     .fetch_all(&state.pool)
                     .await?;
                     for cid in cids {
-                        acl::require_permission(&state.pool, &claims, "collection", cid, PermissionLevel::Own).await?;
+                        acl::require_permission(&state.pool, &claims, TargetKind::Collection, cid, PermissionLevel::Own).await?;
                     }
                 }
                 let res = sqlx::query(
@@ -421,7 +421,7 @@ async fn msi_op(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let status = if res.rows_affected() == 0 { -310000 } else { 0 };
+                let status = if res.rows_affected() == 0 { err::USER_FILE_DOES_NOT_EXIST } else { 0 };
                 return Ok(Json(InternalMsiResp {
                     status,
                     data: serde_json::json!({}),
@@ -437,7 +437,7 @@ async fn msi_op(
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let Some(pid) = pid else {
                 return Ok(Json(InternalMsiResp {
-                    status: -827000,
+                    status: err::CAT_INVALID_USER,
                     data: serde_json::json!({ "error": "principal not found" }),
                 }));
             };
@@ -460,10 +460,10 @@ async fn msi_op(
                     .await?;
                     if !claims.is_admin {
                         for cid in &cids {
-                            acl::require_permission(&state.pool, &claims, "collection", *cid, PermissionLevel::Own).await?;
+                            acl::require_permission(&state.pool, &claims, TargetKind::Collection, *cid, PermissionLevel::Own).await?;
                         }
                         for oid in &oids {
-                            acl::require_permission(&state.pool, &claims, "object", *oid, PermissionLevel::Own).await?;
+                            acl::require_permission(&state.pool, &claims, TargetKind::Object, *oid, PermissionLevel::Own).await?;
                         }
                     }
                 }
@@ -480,7 +480,7 @@ async fn msi_op(
                 }));
             }
             Ok(Json(InternalMsiResp {
-                status: -310000,
+                status: err::USER_FILE_DOES_NOT_EXIST,
                 data: serde_json::json!({ "error": "path not found" }),
             }))
         }
@@ -493,7 +493,7 @@ async fn msi_op(
             let unit = s("unit");
             let Some((tkind, tid)) = resolve_target_id(&state, &obj_type, &target).await? else {
                 return Ok(Json(InternalMsiResp {
-                    status: -310000,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "error": "target not found" }),
                 }));
             };
@@ -555,7 +555,12 @@ async fn msi_op(
                     .await
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
                 }
-                _ => {}
+                other => {
+                    return Ok(Json(InternalMsiResp {
+                        status: err::CAT_INVALID_ARGUMENT,
+                        data: serde_json::json!({ "error": format!("unsupported mod_avu action: {other:?}") }),
+                    }));
+                }
             }
             if attr == "org_lock" {
                 match action.as_str() {
@@ -564,7 +569,10 @@ async fn msi_op(
                         if !val.is_empty() {
                             state.pep.lock_cache.remove_lock(&val);
                         } else {
-                            let _ = state.pep.lock_cache.refresh_from_db(&state.pool).await;
+                            crate::best_effort::log_and_continue(
+                                state.pep.lock_cache.refresh_from_db(&state.pool).await,
+                                "org_lock cache refresh",
+                            );
                         }
                     }
                     _ => {}
@@ -580,7 +588,7 @@ async fn msi_op(
             let entity_type = s("entity_type");
             let Some((tkind, tid)) = resolve_target_id(&state, &entity_type, &entity_name).await? else {
                 return Ok(Json(InternalMsiResp {
-                    status: -310000,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "error": "entity not found" }),
                 }));
             };
@@ -626,6 +634,12 @@ async fn msi_op(
                     .execute(&mut *tx)
                     .await
                     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                } else {
+                    // Dropping the transaction rolls back the operations already applied.
+                    return Ok(Json(InternalMsiResp {
+                        status: err::CAT_INVALID_ARGUMENT,
+                        data: serde_json::json!({ "error": format!("unsupported metadata operation: {op:?}") }),
+                    }));
                 }
             }
             tx.commit().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -663,13 +677,13 @@ async fn msi_op(
             let path = s("path");
             require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let length = p.get("length").and_then(|v| v.as_u64());
             if length.is_none() && src.size > READ_OBJECT_MAX {
                 return Ok(Json(InternalMsiResp {
-                    status: -154000,
+                    status: err::SYS_INTERNAL_ERR,
                     data: serde_json::json!({
                         "error": format!("object is {} bytes; read it in ranges (offset/length)", src.size),
                         "size": src.size,
@@ -688,17 +702,17 @@ async fn msi_op(
         "write_object" => {
             let path = s("path");
             let Ok(data) = B64.decode(s("content_b64")) else {
-                return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": "content_b64 is not valid base64" }) }));
+                return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "content_b64 is not valid base64" }) }));
             };
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let written = match mover_io::write_all(&state, &loc, bytes::Bytes::from(data)).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(path = %path, error = %format!("{e:#}"), "write_object failed");
                     mover_io::abandon_write(&state, oid, &loc, created).await;
-                    return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": format!("{e:#}") }) }));
+                    return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
             commit_rule_write(&state, &claims, &path, oid, &loc, &written).await?;
@@ -714,20 +728,20 @@ async fn msi_op(
             let dst_path = s("dst");
             require_on_path(&state, &claims, "-d", &src_path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &src_path).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/') {
-                return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
+                return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
             }
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &dst_path).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let written = match mover_io::copy_replica(&state, &src.loc, &loc).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "copy_object failed");
                     mover_io::abandon_write(&state, oid, &loc, created).await;
-                    return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": format!("{e:#}") }) }));
+                    return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
             commit_rule_write(&state, &claims, &dst_path, oid, &loc, &written).await?;
@@ -743,7 +757,7 @@ async fn msi_op(
             let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             if !force && !src.checksum.is_empty() {
                 return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": src.checksum }) }));
@@ -789,15 +803,15 @@ async fn msi_op(
                 .fetch_optional(&state.pool)
                 .await?;
             let Some(dp_id) = dp_id else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({ "error": "destination collection not found" }) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "destination collection not found" }) }));
             };
             let Some((kind, id)) = require_on_path(&state, &claims, "", src, PermissionLevel::ModifyObject).await? else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({ "error": "source not found" }) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "source not found" }) }));
             };
-            acl::require_permission(&state.pool, &claims, "collection", dp_id, PermissionLevel::CreateObject).await?;
+            acl::require_permission(&state.pool, &claims, TargetKind::Collection, dp_id, PermissionLevel::CreateObject).await?;
             if kind == "collection" {
                 if dst.starts_with(&format!("{src}/")) {
-                    return Ok(Json(InternalMsiResp { status: -816000, data: serde_json::json!({ "error": "cannot move a collection into itself" }) }));
+                    return Ok(Json(InternalMsiResp { status: err::CAT_INVALID_ARGUMENT, data: serde_json::json!({ "error": "cannot move a collection into itself" }) }));
                 }
                 let mut tx = state.pool.begin().await?;
                 sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
@@ -848,7 +862,10 @@ async fn msi_op(
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             // Create /<zone>/home/<group_name> collection like iRODS does for groups
             let group_home = format!("/{}/home/{group_name}", state.zone_name);
-            let _ = create_coll_internal(&state, &claims, &group_home, true).await;
+            crate::best_effort::log_and_continue(
+                create_coll_internal(&state, &claims, &group_home, true).await,
+                "group home collection",
+            );
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
         }
         "sudo_group_remove" => {
@@ -867,26 +884,24 @@ async fn msi_op(
             let gid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'")
                 .bind(&group_name)
                 .fetch_optional(&state.pool)
-                .await
-                .unwrap_or(None);
+                .await?;
             let uid: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
                 .bind(uname)
                 .fetch_optional(&state.pool)
-                .await
-                .unwrap_or(None);
+                .await?;
             if let (Some(gid), Some(uid)) = (gid, uid) {
                 if req.op == "sudo_group_member_add" {
-                    let _ = sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+                    sqlx::query("INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
                         .bind(gid)
                         .bind(uid)
                         .execute(&state.pool)
-                        .await;
+                        .await?;
                 } else {
-                    let _ = sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
+                    sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
                         .bind(gid)
                         .bind(uid)
                         .execute(&state.pool)
-                        .await;
+                        .await?;
                 }
             }
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
@@ -919,7 +934,7 @@ async fn msi_op(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let status = if res.rows_affected() == 0 { -827000 } else { 0 };
+            let status = if res.rows_affected() == 0 { err::CAT_INVALID_USER } else { 0 };
             Ok(Json(InternalMsiResp { status, data: serde_json::json!({}) }))
         }
         "vault_stat" | "vault_checksum" | "vault_dir_list" => {
@@ -1012,10 +1027,14 @@ async fn msi_op(
                 data: serde_json::json!({ "rule_exec_id": id }),
             }))
         }
-        _ => Ok(Json(InternalMsiResp {
-            status: 0,
-            data: serde_json::json!({}),
-        })),
+        other => {
+            // A typo in the rule engine must not look like success.
+            tracing::warn!(op = %other, "unknown internal msi op");
+            Ok(Json(InternalMsiResp {
+                status: err::SYS_NOT_SUPPORTED,
+                data: serde_json::json!({ "error": format!("unknown op: {other:?}") }),
+            }))
+        }
     }
 }
 
@@ -1082,7 +1101,7 @@ async fn dst_replica_for_write(
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(row) = existing {
-        acl::require_permission(&state.pool, claims, "object", row.get(0), PermissionLevel::ModifyObject).await?;
+        acl::require_permission(&state.pool, claims, TargetKind::Object, row.get(0), PermissionLevel::ModifyObject).await?;
         let loc = mover_io::ReplicaLoc {
             replica_id: row.get(1),
             physical_path: row.get(2),
@@ -1090,7 +1109,7 @@ async fn dst_replica_for_write(
         };
         return Ok(Some((row.get(0), loc, false)));
     }
-    acl::require_permission(&state.pool, claims, "collection", coll_id, PermissionLevel::CreateObject).await?;
+    acl::require_permission(&state.pool, claims, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
     let rrow = sqlx::query(
         "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
     )
@@ -1117,16 +1136,17 @@ async fn dst_replica_for_write(
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
+    acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, oid).await.map_err(ApiError::from)?;
     // 'intermediate' until the mover has confirmed the bytes.
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+         VALUES ($1, $2, $3, 0, $4, 0, $5)",
     )
     .bind(rid)
     .bind(oid)
     .bind(resc_id)
     .bind(&ppath)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1143,10 +1163,11 @@ async fn commit_rule_write(
     loc: &mover_io::ReplicaLoc,
     written: &mover_io::Written,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3")
+    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3")
         .bind(written.bytes as i64)
         .bind(written.irods_checksum())
         .bind(loc.replica_id)
+        .bind(ReplicaStatus::Good)
         .execute(&state.pool)
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1246,7 +1267,7 @@ async fn create_coll_internal(
             }
             match parent_id {
                 Some(pid) => {
-                    acl::require_permission(&state.pool, claims, "collection", pid, PermissionLevel::CreateObject).await?
+                    acl::require_permission(&state.pool, claims, TargetKind::Collection, pid, PermissionLevel::CreateObject).await?
                 }
                 None if !claims.is_admin => {
                     return Err(ApiError(StatusCode::FORBIDDEN, format!("cannot create {cur}")));
@@ -1266,7 +1287,7 @@ async fn create_coll_internal(
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             if let Some(pid) = parent_id {
-                acl::inherit_parent_acls(&state.pool, pid, "collection", new_id).await;
+                acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, new_id).await.map_err(ApiError::from)?;
             }
             parent_id = Some(new_id);
         }

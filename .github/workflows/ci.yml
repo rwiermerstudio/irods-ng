@@ -111,6 +111,13 @@ jobs:
         with:
           key: x86_64-unknown-linux-gnu
 
+      - name: Database-backed tests (HTTP, wire and internal RPC per operation)
+        env:
+          # sqlx::test creates (and drops) one database per test; keep its bookkeeping out
+          # of the database the end-to-end steps below migrate.
+          DATABASE_URL: postgres://rods:rods_ci_password@127.0.0.1:5432/postgres
+        run: cargo test -p rods-ctrl --features db-tests --locked db_tests
+
       - name: Build release workspace
         run: cargo build --release --workspace --locked
 

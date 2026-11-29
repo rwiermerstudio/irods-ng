@@ -539,7 +539,8 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                         // REPEAT FOREVER
                         let next_run: DateTime<Utc> =
                             Utc::now() + chrono::Duration::seconds(f.interval_secs);
-                        let _ = sqlx::query(
+                        crate::best_effort::log_and_continue(
+                            sqlx::query(
                             "UPDATE rule_exec SET exe_status = 'pending', last_exe_time = $1, \
                              next_run_at = $2, last_error = '', modified_at = NOW() \
                              WHERE rule_exec_id = $3",
@@ -548,13 +549,16 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                         .bind(next_run)
                         .bind(id)
                         .execute(&state.pool)
-                        .await;
+                        .await,
+                            "delayed rule state update",
+                        );
                     }
                     Some(f) if repeat_remaining.unwrap_or(0) > 0 => {
                         let rem = repeat_remaining.unwrap_or(1) - 1;
                         let next_run: DateTime<Utc> =
                             Utc::now() + chrono::Duration::seconds(f.interval_secs);
-                        let _ = sqlx::query(
+                        crate::best_effort::log_and_continue(
+                            sqlx::query(
                             "UPDATE rule_exec SET exe_status = 'pending', last_exe_time = $1, \
                              next_run_at = $2, repeat_remaining = $3, last_error = '', modified_at = NOW() \
                              WHERE rule_exec_id = $4",
@@ -564,20 +568,26 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                         .bind(rem)
                         .bind(id)
                         .execute(&state.pool)
-                        .await;
+                        .await,
+                            "delayed rule state update",
+                        );
                     }
                     _ => {
                         // One-shot completed — remove from queue (matches iRODS delay server)
-                        let _ = sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1")
+                        crate::best_effort::log_and_continue(
+                            sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1")
                             .bind(id)
                             .execute(&state.pool)
-                            .await;
+                            .await,
+                            "delayed rule state update",
+                        );
                     }
                 }
             }
             Ok(out) => {
                 let err_msg = format!("status={}: {}", out.status, out.stderr.trim());
-                let _ = sqlx::query(
+                crate::best_effort::log_and_continue(
+                    sqlx::query(
                     "UPDATE rule_exec SET exe_status = 'failed', last_exe_time = $1, \
                      last_error = $2, modified_at = NOW() WHERE rule_exec_id = $3",
                 )
@@ -585,10 +595,13 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                 .bind(&err_msg)
                 .bind(id)
                 .execute(&state.pool)
-                .await;
+                .await,
+                    "delayed rule state update",
+                );
             }
             Err(e) => {
-                let _ = sqlx::query(
+                crate::best_effort::log_and_continue(
+                    sqlx::query(
                     "UPDATE rule_exec SET exe_status = 'failed', last_exe_time = $1, \
                      last_error = $2, modified_at = NOW() WHERE rule_exec_id = $3",
                 )
@@ -596,7 +609,9 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                 .bind(&e.1)
                 .bind(id)
                 .execute(&state.pool)
-                .await;
+                .await,
+                    "delayed rule state update",
+                );
             }
         }
     }

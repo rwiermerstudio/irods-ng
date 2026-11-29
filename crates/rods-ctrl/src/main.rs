@@ -1,6 +1,9 @@
 mod acl;
+mod best_effort;
 mod audit;
 mod auth;
+#[cfg(all(test, feature = "db-tests"))]
+mod db_tests;
 mod delay;
 mod genquery1;
 mod internal_api;
@@ -17,6 +20,7 @@ mod repl;
 mod resc;
 mod tickets;
 
+use rods_core::{ReplicaStatus, TargetKind};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -206,6 +210,12 @@ pub(crate) struct ApiError(pub StatusCode, pub String);
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.0, self.1)
     }
 }
 
@@ -554,7 +564,7 @@ async fn create_user(
             .fetch_optional(&state.pool)
             .await?;
     if let Some(pid) = home_parent {
-        let _ = sqlx::query(
+        sqlx::query(
             "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
              VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
         )
@@ -563,7 +573,7 @@ async fn create_user(
         .bind(format!("/{}/home/{}", claims.zone_name, req.username))
         .bind(uid)
         .execute(&state.pool)
-        .await;
+        .await?;
     }
 
     Ok(StatusCode::CREATED)
@@ -665,7 +675,7 @@ async fn create_collection(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "collection",
+                TargetKind::Collection,
                 anc_id,
                 PermissionLevel::CreateObject,
             )
@@ -697,7 +707,7 @@ async fn create_collection(
                 .execute(&state.pool)
                 .await?;
                 if let Some(pid) = parent_id {
-                    acl::inherit_parent_acls(&state.pool, pid, "collection", id).await;
+                    acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, id).await?;
                 }
                 id
             });
@@ -718,7 +728,7 @@ async fn create_collection(
         acl::require_permission(
             &state.pool,
             &claims,
-            "collection",
+            TargetKind::Collection,
             parent_id,
             PermissionLevel::CreateObject,
         )
@@ -760,7 +770,7 @@ async fn list_collection(
     acl::require_permission(
         &state.pool,
         &claims,
-        "collection",
+        TargetKind::Collection,
         coll_id,
         PermissionLevel::ReadMetadata,
     )
@@ -962,7 +972,7 @@ async fn delete_object(
     acl::require_permission(
         &state.pool,
         &claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::DeleteObject,
     )
@@ -1011,7 +1021,10 @@ async fn delete_object(
         .bind(object_id)
         .execute(&state.pool)
         .await?;
-        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
+            best_effort::log_and_continue(
+            quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
+            "logical quota counter update",
+        );
         return Ok(StatusCode::NO_CONTENT);
     }
 
@@ -1040,7 +1053,10 @@ async fn delete_object(
         .await?;
     tx.commit().await?;
 
-    quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await;
+    best_effort::log_and_continue(
+        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
+        "logical quota counter update",
+    );
 
     if !q.unregister {
         for r in rep_rows {
@@ -1154,7 +1170,7 @@ async fn register_object(
     sqlx::query(
         "INSERT INTO replicas \
          (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, checksum, status) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'good')",
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
     )
     .bind(Uuid::new_v4())
     .bind(object_id)
@@ -1163,20 +1179,24 @@ async fn register_object(
     .bind(req.physical_path.trim())
     .bind(req.size_bytes.max(0))
     .bind(req.checksum.as_deref())
+    .bind(ReplicaStatus::Good)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
 
     if is_new {
-        acl::inherit_parent_acls(&state.pool, coll_id, "object", object_id).await;
+        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
-    quota::record_logical_quota_delta(
-        &state.pool,
-        &coll_path,
-        if is_new { 1 } else { 0 },
-        req.size_bytes.max(0),
-    )
-    .await;
+    best_effort::log_and_continue(
+        quota::record_logical_quota_delta(
+            &state.pool,
+            &coll_path,
+            if is_new { 1 } else { 0 },
+            req.size_bytes.max(0),
+        )
+        .await,
+        "logical quota counter update",
+    );
 
     Ok(StatusCode::CREATED)
 }
@@ -1211,7 +1231,7 @@ async fn get_sysmeta(
     acl::require_permission(
         &state.pool,
         &claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ReadMetadata,
     )
@@ -1255,7 +1275,7 @@ async fn modify_sysmeta(
     acl::require_permission(
         &state.pool,
         &claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ModifyMetadata,
     )
@@ -1328,7 +1348,7 @@ async fn move_path(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "object",
+                TargetKind::Object,
                 oid,
                 PermissionLevel::ModifyObject,
             )
@@ -1362,7 +1382,7 @@ async fn move_path(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "collection",
+                TargetKind::Collection,
                 dst_coll_id,
                 PermissionLevel::CreateObject,
             )
@@ -1392,7 +1412,7 @@ async fn move_path(
     acl::require_permission(
         &state.pool,
         &claims,
-        "collection",
+        TargetKind::Collection,
         src_cid,
         PermissionLevel::ModifyObject,
     )
@@ -1476,7 +1496,7 @@ async fn resolve_replica_for_restore(
     acl::require_permission(
         &state.pool,
         claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ReadObject,
     )
@@ -1648,7 +1668,7 @@ async fn initiate_upload(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "object",
+                TargetKind::Object,
                 id,
                 PermissionLevel::ModifyObject,
             )
@@ -1658,7 +1678,7 @@ async fn initiate_upload(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "collection",
+                TargetKind::Collection,
                 coll_id,
                 PermissionLevel::CreateObject,
             )
@@ -1672,7 +1692,7 @@ async fn initiate_upload(
             acl::require_permission(
                 &state.pool,
                 &claims,
-                "collection",
+                TargetKind::Collection,
                 coll_id,
                 PermissionLevel::CreateObject,
             )
@@ -1709,9 +1729,10 @@ async fn initiate_upload(
         Some(id) if req.force => {
             require_object_unlocked(&state.pool, id).await?;
             sqlx::query(
-                "UPDATE replicas SET status = 'write_locked', modified_at = NOW() WHERE object_id = $1",
+                "UPDATE replicas SET status = $2, modified_at = NOW() WHERE object_id = $1",
             )
             .bind(id)
+            .bind(ReplicaStatus::WriteLocked)
             .execute(&mut *tx)
             .await?;
             id
@@ -1753,20 +1774,21 @@ async fn initiate_upload(
 
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, $4, $5, 0, 'intermediate')",
+         VALUES ($1, $2, $3, $4, $5, 0, $6)",
     )
     .bind(replica_id)
     .bind(object_id)
     .bind(resource_id)
     .bind(replica_num)
     .bind(&rel_physical)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
 
     if is_new_object {
-        acl::inherit_parent_acls(&state.pool, coll_id, "object", object_id).await;
+        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
 
     let ticket_payload = CapabilityTicket {
@@ -1810,7 +1832,7 @@ async fn complete_upload(
     acl::require_permission(
         &state.pool,
         &claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ModifyObject,
     )
@@ -1818,12 +1840,14 @@ async fn complete_upload(
 
     let mut tx = state.pool.begin().await?;
     let updated = sqlx::query(
-        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() \
-         WHERE replica_id = $3 AND status = 'intermediate'",
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
+         WHERE replica_id = $3 AND status = $5",
     )
     .bind(receipt.bytes_written as i64)
     .bind(&receipt.sha256)
     .bind(receipt.replica_id)
+    .bind(ReplicaStatus::Good)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&mut *tx)
     .await?;
 
@@ -1836,11 +1860,13 @@ async fn complete_upload(
 
     // Release logical lock on overwritten siblings (mark stale)
     let had_siblings = sqlx::query(
-        "UPDATE replicas SET status = 'stale', modified_at = NOW() \
-         WHERE object_id = $1 AND replica_id <> $2 AND status = 'write_locked'",
+        "UPDATE replicas SET status = $3, modified_at = NOW() \
+         WHERE object_id = $1 AND replica_id <> $2 AND status = $4",
     )
     .bind(object_id)
     .bind(receipt.replica_id)
+    .bind(ReplicaStatus::Stale)
+    .bind(ReplicaStatus::WriteLocked)
     .execute(&mut *tx)
     .await?
     .rows_affected()
@@ -1870,8 +1896,11 @@ async fn complete_upload(
     .await
     {
         let obj_delta = if had_siblings { 0 } else { 1 };
-        quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
-            .await;
+        best_effort::log_and_continue(
+            quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
+                .await,
+            "logical quota counter update",
+        );
     }
 
     // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
@@ -1944,15 +1973,26 @@ async fn copy_object_endpoint(
             tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
             // Drop the new replica; an overwritten object keeps its old replicas.
             mover_io::delete_quietly(&state, &dst_loc).await;
-            let _ = sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await;
-            let _ = sqlx::query("UPDATE replicas SET status = 'good' WHERE object_id = $1 AND status = 'write_locked'")
-                .bind(dst_oid)
-                .execute(&state.pool)
-                .await;
-            let _ = sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
-                .bind(dst_oid)
-                .execute(&state.pool)
-                .await;
+            best_effort::log_and_continue(
+                sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await,
+                "copy cleanup: drop new replica",
+            );
+            best_effort::log_and_continue(
+                sqlx::query("UPDATE replicas SET status = $2 WHERE object_id = $1 AND status = $3")
+                    .bind(dst_oid)
+                    .bind(ReplicaStatus::Good)
+                    .bind(ReplicaStatus::WriteLocked)
+                    .execute(&state.pool)
+                    .await,
+                "copy cleanup: unlock old replicas",
+            );
+            best_effort::log_and_continue(
+                sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
+                    .bind(dst_oid)
+                    .execute(&state.pool)
+                    .await,
+                "copy cleanup: drop empty object",
+            );
             return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}")));
         }
     };
@@ -1995,7 +2035,7 @@ async fn initiate_download(
     acl::require_permission(
         &state.pool,
         &claims,
-        "object",
+        TargetKind::Object,
         object_id,
         PermissionLevel::ReadObject,
     )
@@ -2048,11 +2088,14 @@ async fn initiate_download(
     let sha256: Option<String> = row.get("checksum");
     let mover_url: String = row.get("mover_url");
 
-    // Track replica access time asynchronously in DB
-    let _ = sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
-        .bind(replica_id)
-        .execute(&state.pool)
-        .await;
+    // Track replica access time; a failure must not block the download.
+    best_effort::log_and_continue(
+        sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
+            .bind(replica_id)
+            .execute(&state.pool)
+            .await,
+        "replica access time update",
+    );
 
     let ticket_payload = CapabilityTicket {
         replica_id,
@@ -2131,7 +2174,8 @@ async fn check_avu_permission(
 ) -> Result<(), ApiError> {
     match target_kind {
         "object" | "collection" => {
-            acl::require_permission(pool, claims, target_kind, target_id, required).await
+            let kind = target_kind.parse().map_err(|e: rods_core::UnknownValue| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+            acl::require_permission(pool, claims, kind, target_id, required).await
         }
         "resource" | "principal" => {
             if is_read || claims.is_admin {

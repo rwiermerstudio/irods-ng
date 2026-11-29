@@ -127,9 +127,7 @@ pub(crate) async fn set_logical_quota(
     }
     let coll_path = normalize_path(&req.collection_path)?;
     let coll_id: Uuid =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&coll_path)
-            .fetch_optional(&state.pool)
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &coll_path)
             .await?
             .ok_or_else(|| {
                 ApiError(

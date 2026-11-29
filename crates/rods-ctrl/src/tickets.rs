@@ -31,22 +31,13 @@ pub(crate) async fn resolve_ticket_target(
 ) -> Result<(TargetKind, Uuid, String), ApiError> {
     let norm = normalize_path(logical_path)?;
     if let Some(cid) =
-        sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&norm)
-            .fetch_optional(pool)
+        crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &norm)
             .await?
     {
         return Ok((TargetKind::Collection, cid, norm));
     }
     let (coll_path, name) = split_logical_path(&norm)?;
-    let oid: Uuid = sqlx::query_scalar(
-        "SELECT d.object_id FROM data_objects d \
-         JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&name)
-    .fetch_optional(pool)
+    let oid: Uuid = crate::catalog::objects::find_id_raw(&mut *pool.acquire().await?, &coll_path, &name)
     .await?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("target not found: {norm}")))?;
     Ok((TargetKind::Object, oid, norm))

@@ -6,7 +6,7 @@ edition.workspace = true
 [features]
 default = []
 audit-amqp = ["dep:lapin"]
-# Database-backed tests (src/db_tests.rs); need DATABASE_URL pointing at PostgreSQL.
+# Database-backed tests (src/db_tests.rs, catalog/tests.rs); need DATABASE_URL pointing at PostgreSQL.
 db-tests = []
 
 [dependencies]
@@ -36,6 +36,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
+thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 tower-http.workspace = true

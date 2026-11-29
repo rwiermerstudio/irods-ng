@@ -1,0 +1,307 @@
+//! `OpCtx`: who an operation runs as, through which front end, and under which
+//! `Profile` of behaviour switches.
+//!
+//! Every adapter (HTTP, iRODS wire, internal rule-engine RPC) builds one `OpCtx` per
+//! request and passes it to the service layer. The `Profile` makes today's per-front-end
+//! differences explicit so that extracting shared code does not change behaviour; the
+//! convergence PRs then flip one switch at a time (design section 5).
+
+// The service layer is introduced in steps: the first consumers of `OpCtx` and
+// `Profile` arrive with the `ops/` PRs that follow this one.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
+use rods_core::{ReplicaStatus, SessionClaims};
+
+use crate::error::OpError;
+use crate::pep::{PepContext, PepDecision, PepId};
+use crate::AppState;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Frontend {
+    Http,
+    IrodsWire { native: bool },
+    Internal { privileged: bool },
+}
+
+/// How an existing object's data is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overwrite {
+    /// Write a new replica; the old ones are `write_locked` meanwhile and `stale` after.
+    NewReplica,
+    /// Truncate and rewrite the existing replica.
+    InPlace,
+}
+
+/// Layout of the vault-relative physical path of a new replica.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PhysPath {
+    /// `<zone>/home/alice/x` (the logical path without its leading slash).
+    WithZone,
+    /// `home/alice/x` (the `/<zone>/` prefix stripped).
+    WithoutZone,
+}
+
+/// ACL inheritance for new data objects (collections are `ByFlag` everywhere).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InheritAcl {
+    /// Copy the collection's ACLs only if it has `coll_inheritance = '1'` (as iRODS).
+    ByFlag,
+    /// Always copy the collection's ACLs.
+    Always,
+}
+
+/// Behaviour switches that differ between the front ends today (design section 5).
+/// Each "today" value was checked against the code when this was written; the
+/// convergence PRs change one field at a time, and the struct goes once all three agree.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Profile {
+    pub name: &'static str,
+    /// Check ACLs at all.
+    pub acl: bool,
+    /// Logical quota check before a write and counter update after it.
+    pub quota: bool,
+    /// Refuse writes to objects with an `intermediate` or `write_locked` replica.
+    pub locks: bool,
+    /// Fire pre-PEPs.
+    pub pre_peps: bool,
+    /// Fire post-PEPs.
+    pub post_peps: bool,
+    /// Replicate to the siblings under a `replication` resource after a write.
+    pub fanout: bool,
+    /// Insert an `outbox_events` row on put.
+    pub outbox: bool,
+    pub overwrite: Overwrite,
+    /// Status of a new replica while its data is in flight (write/open).
+    pub new_replica: ReplicaStatus,
+    /// Status of a new replica while a copy into it is in flight.
+    pub copy_replica: ReplicaStatus,
+    pub physical_path: PhysPath,
+    pub inherit_acl: InheritAcl,
+    /// Rename refuses an existing destination before touching the catalog.
+    pub rename_checks_dst: bool,
+}
+
+impl Profile {
+    /// HTTP API (`rods-cli`, Yoda portal via HTTP).
+    pub(crate) const HTTP: Profile = Profile {
+        name: "http",
+        acl: true,
+        quota: true,
+        locks: true,
+        pre_peps: false,
+        post_peps: false,
+        fanout: true,
+        outbox: true,
+        overwrite: Overwrite::NewReplica,
+        new_replica: ReplicaStatus::Intermediate,
+        copy_replica: ReplicaStatus::Intermediate,
+        physical_path: PhysPath::WithZone,
+        inherit_acl: InheritAcl::ByFlag,
+        rename_checks_dst: false,
+    };
+
+    /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
+    pub(crate) const IRODS_WIRE: Profile = Profile {
+        name: "irods_wire",
+        acl: true,
+        quota: false,
+        locks: false,
+        pre_peps: true,
+        post_peps: true,
+        fanout: false,
+        outbox: false,
+        overwrite: Overwrite::InPlace,
+        new_replica: ReplicaStatus::Good,
+        copy_replica: ReplicaStatus::Intermediate,
+        physical_path: PhysPath::WithoutZone,
+        inherit_acl: InheritAcl::Always,
+        rename_checks_dst: true,
+    };
+
+    /// Internal rule-engine RPC (microservices called from Python rules).
+    pub(crate) const INTERNAL: Profile = Profile {
+        name: "internal",
+        acl: false,
+        quota: false,
+        locks: false,
+        pre_peps: false,
+        post_peps: true,
+        fanout: false,
+        outbox: false,
+        overwrite: Overwrite::InPlace,
+        new_replica: ReplicaStatus::Intermediate,
+        copy_replica: ReplicaStatus::Intermediate,
+        physical_path: PhysPath::WithoutZone,
+        inherit_acl: InheritAcl::ByFlag,
+        rename_checks_dst: false,
+    };
+}
+
+/// What a `PepContext` needs beyond the session claims.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PepScope {
+    pub client_user: String,
+    pub client_zone: String,
+    pub proxy_user: String,
+    pub proxy_zone: String,
+    /// 0 for requests from clients, 1 for requests made by rules.
+    pub depth: u8,
+    /// Wire `KeyValPair` of the request; empty for the other front ends.
+    pub cond_input: HashMap<String, String>,
+}
+
+impl PepScope {
+    /// The scope of a client acting as itself.
+    pub(crate) fn for_claims(claims: &SessionClaims, depth: u8) -> Self {
+        PepScope {
+            client_user: claims.username.clone(),
+            client_zone: claims.zone_name.clone(),
+            proxy_user: claims.username.clone(),
+            proxy_zone: claims.zone_name.clone(),
+            depth,
+            cond_input: HashMap::new(),
+        }
+    }
+}
+
+pub(crate) struct OpCtx<'a> {
+    pub state: &'a AppState,
+    /// Who the operation runs as.
+    pub claims: &'a SessionClaims,
+    pub frontend: Frontend,
+    pub profile: &'static Profile,
+    pub pep: PepScope,
+    /// Session ticket (`iget -t`); wire only today.
+    pub ticket: Option<&'a str>,
+    /// Session token for PEP contexts, signed at most once per `OpCtx`.
+    session_token: OnceLock<String>,
+}
+
+impl<'a> OpCtx<'a> {
+    pub(crate) fn new(
+        state: &'a AppState,
+        claims: &'a SessionClaims,
+        frontend: Frontend,
+        profile: &'static Profile,
+        pep: PepScope,
+        ticket: Option<&'a str>,
+    ) -> Self {
+        OpCtx { state, claims, frontend, profile, pep, ticket, session_token: OnceLock::new() }
+    }
+
+    pub(crate) fn from_http(state: &'a AppState, claims: &'a SessionClaims) -> Self {
+        Self::new(state, claims, Frontend::Http, &Profile::HTTP, PepScope::for_claims(claims, 0), None)
+    }
+
+    /// For the internal RPC: rules call back in at PEP depth 1. `privileged` is true when
+    /// the rule asked to run as admin.
+    pub(crate) fn from_internal(state: &'a AppState, claims: &'a SessionClaims, privileged: bool) -> Self {
+        Self::new(
+            state,
+            claims,
+            Frontend::Internal { privileged },
+            &Profile::INTERNAL,
+            PepScope::for_claims(claims, 1),
+            None,
+        )
+    }
+
+    /// For the iRODS wire protocol; built by `ConnState::op_ctx`.
+    pub(crate) fn from_wire(
+        state: &'a AppState,
+        claims: &'a SessionClaims,
+        native: bool,
+        pep: PepScope,
+        ticket: Option<&'a str>,
+    ) -> Self {
+        Self::new(state, claims, Frontend::IrodsWire { native }, &Profile::IRODS_WIRE, pep, ticket)
+    }
+
+    fn session_token(&self) -> String {
+        self.session_token
+            .get_or_init(|| rods_core::sign_payload(self.claims, &self.state.ctrl_sk).unwrap_or_default())
+            .clone()
+    }
+
+    /// A `PepContext` with the caller's identity filled in. Replaces
+    /// `ConnState::base_pep_ctx` and the hand-built contexts in `internal_api`.
+    pub(crate) fn pep_ctx(&self) -> PepContext {
+        let zone = &self.state.zone_name;
+        let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+        PepContext {
+            client_user: self.pep.client_user.clone(),
+            client_zone: or(&self.pep.client_zone, zone),
+            proxy_user: or(&self.pep.proxy_user, &self.pep.client_user),
+            proxy_zone: or(&self.pep.proxy_zone, zone),
+            is_admin: self.claims.is_admin,
+            session_token: self.session_token(),
+            cond_input: self.pep.cond_input.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Run a pre-PEP. A no-op when the profile has pre-PEPs off, so ops call it
+    /// unconditionally. A deny becomes `OpError::Policy` with the PEP's own code.
+    pub(crate) async fn pre(&self, id: PepId, fill: impl FnOnce(&mut PepContext)) -> Result<(), OpError> {
+        if !self.profile.pre_peps {
+            return Ok(());
+        }
+        let decision = self
+            .state
+            .pep
+            .check_pre(id, self.pep.depth, || {
+                let mut c = self.pep_ctx();
+                fill(&mut c);
+                c
+            })
+            .await;
+        match decision {
+            PepDecision::Allow => Ok(()),
+            PepDecision::Deny { code, reason } => Err(OpError::Policy { code, reason }),
+        }
+    }
+
+    /// Fire a post-PEP. A no-op when the profile has post-PEPs off.
+    pub(crate) async fn post(&self, id: PepId, fill: impl FnOnce(&mut PepContext)) {
+        if !self.profile.post_peps {
+            return;
+        }
+        self.state
+            .pep
+            .fire_post(id, self.pep.depth, || {
+                let mut c = self.pep_ctx();
+                fill(&mut c);
+                c
+            })
+            .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn profiles_record_todays_differences() {
+        // A convergence PR changes one of these lines and nothing else.
+        let (h, w, i) = (&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL);
+        assert!(h.acl && w.acl && !i.acl);
+        assert!(h.quota && !w.quota && !i.quota);
+        assert!(h.locks && !w.locks && !i.locks);
+        assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
+        assert!(!h.post_peps && w.post_peps && i.post_peps);
+        assert!(h.fanout && !w.fanout && !i.fanout);
+        assert!(h.outbox && !w.outbox && !i.outbox);
+        assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));
+        assert_eq!(w.new_replica, ReplicaStatus::Good);
+        assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
+        assert_eq!(h.physical_path, PhysPath::WithZone);
+        assert_eq!(w.inherit_acl, InheritAcl::Always);
+        assert!(!h.rename_checks_dst && w.rename_checks_dst && !i.rename_checks_dst);
+        assert_ne!(h, w);
+        assert_ne!(w, i);
+    }
+}

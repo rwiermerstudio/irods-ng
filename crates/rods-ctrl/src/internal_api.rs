@@ -145,21 +145,13 @@ async fn resolve_target_id(
                 return Ok(None);
             };
             let cp = if cp.is_empty() { "/" } else { cp };
-            let id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                 WHERE c.path = $1 AND d.name = $2",
-            )
-            .bind(cp)
-            .bind(name)
-            .fetch_optional(&state.pool)
+            let id: Option<Uuid> = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, cp, name)
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok(id.map(|u| ("object", u)))
         }
         "-C" | "-c" | "collection" => {
-            let id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(t)
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, t)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok(id.map(|u| ("collection", u)))
@@ -183,31 +175,13 @@ async fn resolve_target_id(
             Ok(id.map(|u| ("resource", u)))
         }
         _ => {
-            // Auto-detect collection vs data object
-            if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(t)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                return Ok(Some(("collection", id)));
-            }
-            if let Some((cp, name)) = t.rsplit_once('/') {
-                let cp = if cp.is_empty() { "/" } else { cp };
-                if let Some(id) = sqlx::query_scalar::<_, Uuid>(
-                    "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                     WHERE c.path = $1 AND d.name = $2",
-                )
-                .bind(cp)
-                .bind(name)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                {
-                    return Ok(Some(("object", id)));
-                }
-            }
-            Ok(None)
+            // Auto-detect collection vs data object. A path that cannot name anything
+            // (relative, `..` segments) resolves to nothing, as before.
+            let Ok(path) = crate::path::LogicalPath::parse(t) else {
+                return Ok(None);
+            };
+            let mut c = state.pool.acquire().await?;
+            Ok(crate::catalog::resolve(&mut c, &path).await?.map(|tg| (tg.kind_str(), tg.id())))
         }
     }
 }
@@ -798,9 +772,7 @@ async fn msi_op(
             let src = src.trim_end_matches('/');
             let dst = dst.trim_end_matches('/');
             let (dp, dn) = dst.rsplit_once('/').unwrap_or(("", dst));
-            let dp_id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(if dp.is_empty() { "/" } else { dp })
-                .fetch_optional(&state.pool)
+            let dp_id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, if dp.is_empty() { "/" } else { dp })
                 .await?;
             let Some(dp_id) = dp_id else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "destination collection not found" }) }));
@@ -1254,9 +1226,7 @@ async fn create_coll_internal(
         cur.push('/');
         cur.push_str(part);
         let existing: Option<Uuid> =
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(&cur)
-                .fetch_optional(&state.pool)
+            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         if let Some(cid) = existing {

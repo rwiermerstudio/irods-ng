@@ -4,7 +4,11 @@
 # as well as Linux hosts with VirtualBox installed.
 #
 # Usage:
-#   ./packaging/virtualbox/build-yoda-ova.sh [--arch arm64|x86_64] [--ram 4096] [--cpus 2] [--dry-run]
+#   ./packaging/virtualbox/build-yoda-ova.sh [--arch arm64|x86_64] [--ram 4096] [--cpus 2]
+#       [--ref <irods-ng git ref>] [--timeout-min 60] [--dry-run]
+#
+# The guest is provisioned by provision-rocky9.sh (via cloud-init), which builds irods-ng from
+# the given git ref (default: main) and installs a ready-to-use Yoda with demo users.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -30,6 +34,10 @@ SSH_USER="yoda"
 SSH_PASS="yoda"
 OSTYPE_OVERRIDE=""
 DRY_RUN=0
+IRODS_NG_REPO="${IRODS_NG_REPO:-https://github.com/rwiermerstudio/irods-ng.git}"
+IRODS_NG_REF="${IRODS_NG_REF:-main}"
+# First boot builds irods-ng from source (Rust) and sets up Yoda; allow plenty of time.
+TIMEOUT_MIN="${TIMEOUT_MIN:-60}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -40,9 +48,12 @@ while [ $# -gt 0 ]; do
     --cpus)     CPUS="$2"; shift 2 ;;
     --disk-mb)  DISK_MB="$2"; shift 2 ;;
     --ssh-port) SSH_PORT="$2"; shift 2 ;;
+    --repo)     IRODS_NG_REPO="$2"; shift 2 ;;
+    --ref)      IRODS_NG_REF="$2"; shift 2 ;;
+    --timeout-min) TIMEOUT_MIN="$2"; shift 2 ;;
     --dry-run)  DRY_RUN=1; shift ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,12p' "$0"
       exit 0
       ;;
     *) echo "Unknown flag: $1"; exit 1 ;;
@@ -113,6 +124,12 @@ echo "  Image:    $ROCKY_URL"
 # 1. Generate cloud-init NoCloud seed (meta-data + user-data embedding provision-rocky9.sh)
 PROVISION_B64="$(base64 < "$SCRIPT_DIR/provision-rocky9.sh" | tr -d '\n')"
 
+# Throw-away SSH key used only by this build to watch provisioning; removed before export.
+BUILD_KEY="$WORKDIR/build_ssh_key"
+rm -f "$BUILD_KEY" "$BUILD_KEY.pub"
+ssh-keygen -q -t ed25519 -N '' -C yoda-ova-build -f "$BUILD_KEY"
+BUILD_PUBKEY="$(cat "$BUILD_KEY.pub")"
+
 cat >"$SEED_DIR/meta-data" <<EOF
 instance-id: ${VM_NAME}-${ROCKY_ARCH}
 local-hostname: yoda-irods-ng
@@ -131,13 +148,15 @@ users:
     shell: /bin/bash
     lock_passwd: false
     plain_text_passwd: ${SSH_PASS}
+    ssh_authorized_keys:
+      - ${BUILD_PUBKEY}
 write_files:
   - path: /usr/local/sbin/provision-rocky9.sh
     permissions: '0755'
     encoding: b64
     content: ${PROVISION_B64}
 runcmd:
-  - [ /usr/local/sbin/provision-rocky9.sh ]
+  - [ env, "IRODS_NG_REPO=${IRODS_NG_REPO}", "IRODS_NG_REF=${IRODS_NG_REF}", /usr/local/sbin/provision-rocky9.sh ]
 EOF
 
 echo "[1/6] Creating cloud-init seed ISO ($SEED_ISO)..."
@@ -237,37 +256,41 @@ VBoxManage storageattach "$VM_NAME" --storagectl "$STORAGE_CTL" --port 1 --devic
 echo "[5/6] Booting VM headless and waiting for Rocky Linux 9 provisioning..."
 VBoxManage startvm "$VM_NAME" --type headless
 
-echo "      Waiting for SSH on 127.0.0.1:${SSH_PORT} and /var/lib/irods-ng/provisioned..."
+echo "      Waiting for /var/lib/irods-ng/provisioned in the guest (up to ${TIMEOUT_MIN} min)..."
+guest() {
+  ssh -i "$BUILD_KEY" -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+      -o LogLevel=ERROR -o ConnectTimeout=5 -p "$SSH_PORT" "${SSH_USER}@127.0.0.1" "$@"
+}
 START_TS="$(date +%s)"
-DEADLINE=$(( START_TS + 1800 ))
+DEADLINE=$(( START_TS + TIMEOUT_MIN * 60 ))
 LAST_LOG=$START_TS
 while true; do
   NOW="$(date +%s)"
   if [ "$NOW" -ge "$DEADLINE" ]; then
-    echo "Error: timed out waiting for guest provisioning (30 min)."
+    echo "Error: timed out waiting for guest provisioning (${TIMEOUT_MIN} min)."
+    guest sudo tail -n 40 /var/log/irods-ng-provision.log 2>/dev/null || true
     exit 1
   fi
-  if command -v sshpass >/dev/null 2>&1; then
-    if sshpass -p "$SSH_PASS" ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-         -o ConnectTimeout=5 -p "$SSH_PORT" "${SSH_USER}@127.0.0.1" \
-         "test -f /var/lib/irods-ng/provisioned" 2>/dev/null; then
-      echo "      Guest provisioning complete!"
-      break
-    fi
-  else
-    # Fallback without sshpass: check rods-ctrl /healthz on forwarded port 8080
-    if curl -sf http://127.0.0.1:8080/healthz >/dev/null 2>&1; then
-      echo "      rods-ctrl /healthz is UP — waiting 15s for final cloud-init flush..."
-      sleep 15
-      break
-    fi
+  STATE="$(guest 'if test -f /var/lib/irods-ng/provision-failed; then echo failed; elif test -f /var/lib/irods-ng/provisioned; then echo done; fi' 2>/dev/null || true)"
+  if [ "$STATE" = "done" ]; then
+    echo "      Guest provisioning complete!"
+    break
+  elif [ "$STATE" = "failed" ]; then
+    echo "Error: guest provisioning failed. Last lines of /var/log/irods-ng-provision.log:"
+    guest sudo tail -n 60 /var/log/irods-ng-provision.log || true
+    exit 1
   fi
-  if [ $(( NOW - LAST_LOG )) -ge 30 ]; then
-    echo "      ... still provisioning ($(( (NOW - START_TS) / 60 ))m $(( (NOW - START_TS) % 60 ))s elapsed)"
+  if [ $(( NOW - LAST_LOG )) -ge 60 ]; then
+    STEP="$(guest "sudo grep '^=== ' /var/log/irods-ng-provision.log | tail -n 1" 2>/dev/null || true)"
+    echo "      ... still provisioning ($(( (NOW - START_TS) / 60 ))m $(( (NOW - START_TS) % 60 ))s elapsed) ${STEP}"
     LAST_LOG=$NOW
   fi
   sleep 10
 done
+
+# Remove the build key from the guest so the exported appliance does not trust it.
+guest "sed -i '/yoda-ova-build/d' ~/.ssh/authorized_keys" || true
+rm -f "$BUILD_KEY" "$BUILD_KEY.pub"
 
 # 5. Clean shutdown, detach cloud-init ISO, and export portable OVA
 echo "[6/6] Shutting down VM and exporting OVA -> $OVA_FILE ..."

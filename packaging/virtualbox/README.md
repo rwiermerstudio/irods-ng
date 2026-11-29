@@ -33,13 +33,71 @@ Builds a portable VirtualBox `.ova` appliance based on **Rocky Linux 9** running
 
 Output is written to `dist/yoda-irods-ng-rocky9-<arch>.ova` with a matching `.sha256` checksum.
 
+The first boot builds irods-ng from source and sets up Yoda, which takes 15 to 40 minutes
+depending on the host. The build waits up to 60 minutes (`--timeout-min` to change) and stops
+with the tail of the guest's provisioning log if provisioning fails. Use `--ref <branch|tag|sha>`
+(and `--repo <url>`) to build another irods-ng revision than `main`.
+
 ## Importing & Using on macOS VirtualBox
 
 1. Open VirtualBox → **File → Import Appliance…** → select `dist/yoda-irods-ng-rocky9-<arch>.ova` → **Start**.
 2. NAT port forwarding is preconfigured on the VM:
    - **Yoda Portal**: `https://localhost:8443`
-   - **DavRODS WebDAV**: `https://localhost:8446`
+   - **DavRODS WebDAV**: `https://localhost:8446` (x86_64 only; the DavRODS image has no arm64 build)
    - **iRODS Wire Protocol (TLS)**: `localhost:1247` (`zone: tempZone`)
    - **`rods-ctrl` HTTP API**: `http://localhost:8080`
    - **SSH**: `ssh -p 2222 yoda@localhost` (password: `yoda`)
-3. Default dev accounts: `rods` / `rods` (admin) and `researcher` / `test`.
+
+## What the provisioned appliance contains
+
+`provision-rocky9.sh` installs everything a stock Yoda server has, with irods-ng in place of
+iRODS, and sets it up the way the Yoda Ansible roles do:
+
+- Yoda ruleset and portal (`v2.1.4`), configured with the stock `rules_uu.cfg` / `flask.cfg`.
+- Yoda system data: privilege groups, `/tempZone/yoda` system collections, metadata schemas,
+  terms, licenses, file formats, templates and the system AVUs.
+- The Yoda demo users and groups (same names as the Yoda development VM):
+
+  | User | Password | Role |
+  |------|----------|------|
+  | `rods` | `rods` (stored in `/etc/irods-ng/secrets/admin_password`) | rodsadmin |
+  | `technicaladmin` | `test` | rodsadmin |
+  | `functionaladminpriv` | `test` | manager of the privilege groups |
+  | `functionaladmingroup`, `functionaladmincategory` | `test` | may create groups / categories |
+  | `groupmanager` | `test` | manager of `research-initial` |
+  | `researcher` | `test` | member of `research-initial`, `research-default-3`, `research-smoke-test`, ... |
+  | `viewer` | `test` | reader of `research-initial` |
+  | `datamanager` | `test` | data manager of category `test-automation` |
+  | `projectmanager`, `dacmember` | `test` | users |
+
+- `yoda-jobs.timer`: the Yoda cron jobs (copy to vault, embargo lifting, publication processing,
+  revisions) every minute.
+
+Passwords can be changed with `YODA_ADMIN_PASSWORD` (first run only) and `YODA_DEMO_PASSWORD`.
+No secret is passed through environment variables to the services: they live in `0600` files in
+`/etc/irods-ng/secrets` and are handed to the services with systemd `LoadCredential=`.
+
+At the end, provisioning runs `yoda-smoke-test.py`, which goes through the Yoda workflows in the
+portal: group management, folders and uploads, metadata, lock/submit/reject/accept, securing to
+the vault, the vault pages, submit for publication and cancel, copy back to research, revisions,
+search, statistics, and a WebDAV download through DavRODS. It leaves a folder and a vault package
+in `research-smoke-test`. Set `YODA_SKIP_SMOKE_TEST=1` to skip it.
+
+Not covered yet: approving a publication needs a DataCite (mock) endpoint and a public landing
+page host, which the appliance does not have.
+
+## Re-running provisioning
+
+The script is idempotent and safe to run on an existing installation:
+
+```bash
+sudo /usr/local/sbin/provision-rocky9.sh
+# or another irods-ng revision:
+sudo IRODS_NG_REF=my-branch /usr/local/sbin/provision-rocky9.sh
+```
+
+It keeps the database, secrets, keys and certificates, updates the irods-ng, ruleset and portal
+checkouts, only rebuilds irods-ng when its Rust sources changed (`FORCE_REBUILD=1` to force),
+and converges users, groups, ACLs and Yoda system data. Progress is logged to
+`/var/log/irods-ng-provision.log`; `/var/lib/irods-ng/provisioned` marks a successful run and
+`/var/lib/irods-ng/provision-failed` a failed one.

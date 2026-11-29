@@ -40,15 +40,15 @@ use crate::{
     DeleteObjectQuery, PathQuery,
 };
 
-const ZONE: &str = "tempZone";
-const ADMIN: &str = "rods";
+pub(crate) const ZONE: &str = "tempZone";
+pub(crate) const ADMIN: &str = "rods";
 const ADMIN_PW: &str = "admin-pw-123";
-const ALICE: &str = "alice";
+pub(crate) const ALICE: &str = "alice";
 const ALICE_PW: &str = "alice-pw-456";
 const HOME: &str = "/tempZone/home/rods";
 
-struct Env {
-    state: AppState,
+pub(crate) struct Env {
+    pub(crate) state: AppState,
     admin: HeaderMap,
     alice: HeaderMap,
     audit_file: PathBuf,
@@ -62,7 +62,7 @@ impl Drop for Env {
 
 /// Bootstrap the zone (admin `rods`), add user `alice`, and build an `AppState` with
 /// native passwords on (so the wire tests can log in) and a JSONL audit file.
-async fn env(pool: PgPool) -> Env {
+pub(crate) async fn env(pool: PgPool) -> Env {
     let ctrl_sk = rods_core::generate_signing_key();
     let native_key = native_pw::key_from_signing_key(&ctrl_sk);
     run_migrations_and_bootstrap(&pool, ZONE, ADMIN, Some(ADMIN_PW), Some(&native_key))

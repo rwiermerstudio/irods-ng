@@ -16,7 +16,6 @@ mod specific_query;
 mod ticket;
 mod replica_tokens;
 mod transfer;
-mod trash;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -157,6 +156,20 @@ impl ConnState {
         } else {
             WireFormat::Xml
         }
+    }
+
+    /// The service-layer context for a request on this connection.
+    pub(super) fn op_ctx<'a>(&'a self, state: &'a AppState) -> Result<crate::ctx::OpCtx<'a>, IrodsError> {
+        let claims = require_auth(self)?;
+        let pep = crate::ctx::PepScope {
+            client_user: self.client_user.clone(),
+            client_zone: self.client_zone.clone(),
+            proxy_user: self.proxy_user.clone(),
+            proxy_zone: self.proxy_zone.clone(),
+            depth: 0,
+            cond_input: Default::default(),
+        };
+        Ok(crate::ctx::OpCtx::from_wire(state, claims, self.native_prot, pep, self.ticket.as_deref()))
     }
 
     /// Build a base `PepContext` with a freshly signed short-lived session token.

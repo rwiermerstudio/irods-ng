@@ -3,15 +3,17 @@
 //! Plain async functions over `&mut PgConnection`, so the caller owns the transaction,
 //! returning typed rows. No permission checks and no policy: storage only.
 //!
-//! This first step holds the read side of collections and data objects; writes and
-//! the other tables move here with the `ops/` PRs that follow.
+//! Collections have their read and write side here; data objects and replicas their
+//! read side; the other tables move here with the `ops/` PRs that follow.
 
 // Part of the read side (typed rows, `require`, `resolve::require`) has its first callers
 // in the `ops/` PRs that follow; drop this once they are in.
 #![allow(dead_code)]
 
+pub(crate) mod acls;
 pub(crate) mod collections;
 pub(crate) mod objects;
+pub(crate) mod replicas;
 pub(crate) mod resolve;
 
 pub(crate) use resolve::resolve;

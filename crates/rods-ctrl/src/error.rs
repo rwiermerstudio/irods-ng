@@ -149,6 +149,20 @@ impl IntoResponse for OpError {
     }
 }
 
+/// Bridge for helpers that still return `ApiError` (`acl.rs`) while they are migrated.
+impl From<ApiError> for OpError {
+    fn from(e: ApiError) -> Self {
+        match e.0 {
+            StatusCode::NOT_FOUND => OpError::NotFound(e.1),
+            StatusCode::CONFLICT => OpError::AlreadyExists(e.1),
+            StatusCode::FORBIDDEN => OpError::Denied(e.1.trim_start_matches("permission denied: ").to_string()),
+            StatusCode::UNAUTHORIZED => OpError::Unauthenticated,
+            StatusCode::BAD_REQUEST => OpError::Invalid(e.1),
+            _ => OpError::Internal(anyhow::anyhow!(e.1)),
+        }
+    }
+}
+
 /// Bridge for HTTP handlers that still return `ApiError` while they are migrated.
 impl From<OpError> for ApiError {
     fn from(e: OpError) -> Self {

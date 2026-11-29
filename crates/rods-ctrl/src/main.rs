@@ -15,6 +15,7 @@ mod irods_native;
 mod irods_wire;
 mod mover_io;
 mod native_pw;
+mod ops;
 mod pam_temp;
 mod path;
 mod pep;
@@ -421,33 +422,8 @@ async fn run_migrations_and_bootstrap(
     };
 
     // Ensure /<zone>, /<zone>/home, /<zone>/home/<admin> collections exist
-    let paths = [
-        format!("/{zone_name}"),
-        format!("/{zone_name}/home"),
-        format!("/{zone_name}/home/{admin_user}"),
-    ];
-    let mut parent_id: Option<Uuid> = None;
-    for p in paths {
-        let cid: Option<Uuid> =
-            crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &p)
-                .await?;
-        parent_id = Some(if let Some(id) = cid {
-            id
-        } else {
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-                 VALUES ($1, $2, $3, $4)",
-            )
-            .bind(id)
-            .bind(parent_id)
-            .bind(&p)
-            .bind(admin_id)
-            .execute(pool)
-            .await?;
-            id
-        });
-    }
+    let admin_home = path::LogicalPath::parse(&format!("/{zone_name}/home/{admin_user}"))?;
+    catalog::collections::ensure_chain(&mut *pool.acquire().await?, &admin_home, admin_id).await?;
 
     // The built-in `public` group, with every existing user of the zone as member
     // (migration 0008 adds users created later).
@@ -555,21 +531,7 @@ async fn create_user(
     native_pw::store(&state.pool, state.native_pw_key.as_deref().map(|k| &**k), uid, &req.password).await?;
 
     // Create home collection
-    let home_parent: Option<Uuid> =
-        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &format!("/{}/home", claims.zone_name))
-            .await?;
-    if let Some(pid) = home_parent {
-        sqlx::query(
-            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(Uuid::new_v4())
-        .bind(pid)
-        .bind(format!("/{}/home/{}", claims.zone_name, req.username))
-        .bind(uid)
-        .execute(&state.pool)
-        .await?;
-    }
+    acl::ensure_home_collection(&state.pool, &claims.zone_name, uid, &req.username).await?;
 
     Ok(StatusCode::CREATED)
 }
@@ -640,100 +602,9 @@ async fn create_collection(
         ));
     }
 
-    if req.parents {
-        // First find the deepest existing ancestor and verify CreateObject permission on it.
-        let mut cur = String::new();
-        let mut deepest_existing: Option<Uuid> = None;
-        let mut all_exist = true;
-        for seg in &segments {
-            cur.push('/');
-            cur.push_str(seg);
-            let existing: Option<Uuid> =
-                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
-                    .await?;
-            if let Some(id) = existing {
-                deepest_existing = Some(id);
-            } else {
-                all_exist = false;
-                break;
-            }
-        }
-        if !all_exist {
-            let anc_id = deepest_existing.ok_or_else(|| {
-                ApiError(
-                    StatusCode::NOT_FOUND,
-                    "no existing ancestor collection found".into(),
-                )
-            })?;
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Collection,
-                anc_id,
-                PermissionLevel::CreateObject,
-            )
-            .await?;
-        }
-
-        let mut cur = String::new();
-        let mut parent_id: Option<Uuid> = None;
-        for seg in segments {
-            cur.push('/');
-            cur.push_str(seg);
-            let existing: Option<Uuid> =
-                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
-                    .await?;
-            parent_id = Some(if let Some(id) = existing {
-                id
-            } else {
-                let id = Uuid::new_v4();
-                sqlx::query(
-                    "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(id)
-                .bind(parent_id)
-                .bind(&cur)
-                .bind(claims.principal_id)
-                .execute(&state.pool)
-                .await?;
-                if let Some(pid) = parent_id {
-                    acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, id).await?;
-                }
-                id
-            });
-        }
-    } else {
-        let (parent_path, _) = split_logical_path(&target)?;
-        let parent_id: Uuid =
-            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &parent_path)
-                .await?
-                .ok_or_else(|| {
-                    ApiError(
-                        StatusCode::NOT_FOUND,
-                        format!("parent collection not found: {parent_path}"),
-                    )
-                })?;
-        acl::require_permission(
-            &state.pool,
-            &claims,
-            TargetKind::Collection,
-            parent_id,
-            PermissionLevel::CreateObject,
-        )
-        .await?;
-        sqlx::query(
-            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-             VALUES ($1, $2, $3, $4)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(parent_id)
-        .bind(&target)
-        .bind(claims.principal_id)
-        .execute(&state.pool)
-        .await?;
-    }
-
+    let ctx = ctx::OpCtx::from_http(&state, &claims);
+    let path = path::LogicalPath::parse(&target)?;
+    ops::collection::create(&ctx, ops::collection::CreateReq { path, parents: req.parents }).await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -886,50 +757,6 @@ async fn require_object_unlocked(pool: &PgPool, object_id: Uuid) -> Result<(), A
     Ok(())
 }
 
-async fn ensure_trash_collection(
-    pool: &PgPool,
-    zone_name: &str,
-    owner_id: Uuid,
-    username: &str,
-) -> Result<Uuid, ApiError> {
-    let zone_root_id: Uuid =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(format!("/{zone_name}"))
-            .fetch_one(pool)
-            .await?;
-    let segments = [
-        format!("/{zone_name}/trash"),
-        format!("/{zone_name}/trash/home"),
-        format!("/{zone_name}/trash/home/{username}"),
-    ];
-    let mut parent = zone_root_id;
-    for path in &segments {
-        if let Some(cid) =
-            crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, path)
-                .await?
-        {
-            parent = cid;
-        } else {
-            let cid = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-            )
-            .bind(cid)
-            .bind(parent)
-            .bind(path)
-            .bind(owner_id)
-            .execute(pool)
-            .await?;
-            parent = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(path)
-                .fetch_one(pool)
-                .await?;
-        }
-    }
-    Ok(parent)
-}
-
 async fn delete_object(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -972,34 +799,10 @@ async fn delete_object(
         && coll_path != trash_prefix
         && !coll_path.starts_with(&format!("{trash_prefix}/"))
     {
-        let trash_coll_id = ensure_trash_collection(
-            &state.pool,
-            &claims.zone_name,
-            claims.principal_id,
-            &claims.username,
-        )
-        .await?;
-        let mut trash_name = name.clone();
-        let exists_in_trash: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM data_objects WHERE collection_id = $1 AND name = $2)",
-        )
-        .bind(trash_coll_id)
-        .bind(&trash_name)
-        .fetch_one(&state.pool)
-        .await?;
-        if exists_in_trash {
-            trash_name = format!("{}.{}", name, Utc::now().timestamp());
-        }
-        sqlx::query(
-            "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() \
-             WHERE object_id = $3",
-        )
-        .bind(trash_coll_id)
-        .bind(&trash_name)
-        .bind(object_id)
-        .execute(&state.pool)
-        .await?;
-            best_effort::log_and_continue(
+        let ctx = ctx::OpCtx::from_http(&state, &claims);
+        let obj_path = path::LogicalPath::parse(&coll_path)?.join(&name);
+        ops::unlink::trash_object(&ctx, object_id, &obj_path).await?;
+        best_effort::log_and_continue(
             quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
             "logical quota counter update",
         );

@@ -53,6 +53,16 @@ pub(crate) enum InheritAcl {
     Always,
 }
 
+/// Where `irm` without `-f` puts a data object in the caller's trash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TrashLayout {
+    /// Keep the path below the home collection, as iRODS does
+    /// (`/z/home/u/a/b` -> `/z/trash/home/u/a/b`).
+    Mirror,
+    /// Directly in `/z/trash/home/<user>`, which `rods-cli irmtrash` lists.
+    Flat,
+}
+
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -82,6 +92,10 @@ pub(crate) struct Profile {
     pub inherit_acl: InheritAcl,
     /// Rename refuses an existing destination before touching the catalog.
     pub rename_checks_dst: bool,
+    /// Creating an existing collection without `parents` is `AlreadyExists` (iRODS:
+    /// `CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME`); otherwise it succeeds.
+    pub mkdir_existing_is_error: bool,
+    pub trash_layout: TrashLayout,
 }
 
 impl Profile {
@@ -101,6 +115,8 @@ impl Profile {
         physical_path: PhysPath::WithZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: false,
+        mkdir_existing_is_error: true,
+        trash_layout: TrashLayout::Flat,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -119,12 +135,14 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::Always,
         rename_checks_dst: true,
+        mkdir_existing_is_error: false,
+        trash_layout: TrashLayout::Mirror,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
     pub(crate) const INTERNAL: Profile = Profile {
         name: "internal",
-        acl: false,
+        acl: true,
         quota: false,
         locks: false,
         pre_peps: false,
@@ -137,6 +155,8 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: false,
+        mkdir_existing_is_error: false,
+        trash_layout: TrashLayout::Mirror,
     };
 }
 
@@ -288,7 +308,7 @@ mod tests {
     fn profiles_record_todays_differences() {
         // A convergence PR changes one of these lines and nothing else.
         let (h, w, i) = (&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL);
-        assert!(h.acl && w.acl && !i.acl);
+        assert!(h.acl && w.acl && i.acl);
         assert!(h.quota && !w.quota && !i.quota);
         assert!(h.locks && !w.locks && !i.locks);
         assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
@@ -301,6 +321,8 @@ mod tests {
         assert_eq!(h.physical_path, PhysPath::WithZone);
         assert_eq!(w.inherit_acl, InheritAcl::Always);
         assert!(!h.rename_checks_dst && w.rename_checks_dst && !i.rename_checks_dst);
+        assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
+        assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert_ne!(h, w);
         assert_ne!(w, i);
     }

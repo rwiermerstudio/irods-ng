@@ -540,35 +540,9 @@ pub(crate) async fn inherit_parent_acls(
     parent_coll_id: Uuid,
     target_kind: TargetKind,
     target_id: Uuid,
-) -> Result<(), sqlx::Error> {
-    let inherited: Option<String> =
-        sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE collection_id = $1")
-            .bind(parent_coll_id)
-            .fetch_optional(pool)
-            .await?;
-    if inherited.as_deref() != Some("1") {
-        return Ok(());
-    }
-    if target_kind == TargetKind::Collection {
-        sqlx::query(
-            "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
-        )
-        .bind(target_id)
-        .execute(pool)
-        .await?;
-    }
-    sqlx::query(
-        "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
-         SELECT $1, $2, principal_id, permission_level \
-         FROM acls WHERE target_kind = 'collection' AND target_id = $3 \
-         ON CONFLICT (target_kind, target_id, principal_id) DO NOTHING",
-    )
-    .bind(target_kind)
-    .bind(target_id)
-    .bind(parent_coll_id)
-    .execute(pool)
-    .await?;
-    Ok(())
+) -> Result<(), crate::error::OpError> {
+    let mut c = pool.acquire().await?;
+    crate::catalog::acls::inherit_from_collection(&mut c, parent_coll_id, target_kind, target_id).await
 }
 
 /// Returns true if the caller is an admin or has the `groupadmin` role.
@@ -592,23 +566,13 @@ pub(crate) async fn ensure_home_collection(
     zone_name: &str,
     principal_id: Uuid,
     username: &str,
-) -> Result<(), sqlx::Error> {
-    let home_parent: Option<Uuid> =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(format!("/{zone_name}/home"))
-            .fetch_optional(pool)
-            .await?;
-    if let Some(pid) = home_parent {
-        sqlx::query(
-            "INSERT INTO collections (collection_id, parent_id, path, owner_id) \
-             VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
-        )
-        .bind(Uuid::new_v4())
-        .bind(pid)
-        .bind(format!("/{zone_name}/home/{username}"))
-        .bind(principal_id)
-        .execute(pool)
-        .await?;
+) -> Result<(), crate::error::OpError> {
+    use crate::catalog::collections;
+    use crate::path::LogicalPath;
+    let mut c = pool.acquire().await?;
+    let homes = LogicalPath::root().join(zone_name).join("home");
+    if let Some(pid) = collections::find_id(&mut c, &homes).await? {
+        collections::insert_if_absent(&mut c, &homes.join(username), Some(pid), principal_id).await?;
     }
     Ok(())
 }

@@ -30,7 +30,6 @@ SQL_ALLOWED=(
   irods/specific_query.rs
   irods/ticket.rs
   irods/transfer.rs
-  irods/trash.rs
   main.rs
   mover_io.rs
   native_pw.rs
@@ -49,7 +48,6 @@ MOVER_ALLOWED=(
   internal_api.rs
   irods/data_obj.rs
   irods/fd_io.rs
-  irods/trash.rs
   main.rs
   repl.rs
 )

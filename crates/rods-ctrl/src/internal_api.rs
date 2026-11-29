@@ -632,13 +632,14 @@ async fn msi_op(
             }))
         }
         "rm_coll" => {
-            let path = s("path");
-            require_on_path(&state, &claims, "-C", &path, PermissionLevel::DeleteObject).await?;
-            sqlx::query("DELETE FROM collections WHERE path = $1")
-                .bind(path.trim_end_matches('/'))
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            use crate::ops::collection::{remove, RemoveMode, RemoveReq};
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let path = crate::path::LogicalPath::parse(&s("path"))?;
+            match remove(&ctx, RemoveReq { path, recursive: true, mode: RemoveMode::Purge }).await {
+                // Removing nothing has always been a success here.
+                Ok(()) | Err(crate::error::OpError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
             Ok(Json(InternalMsiResp {
                 status: 0,
                 data: serde_json::json!({}),
@@ -1218,49 +1219,7 @@ async fn create_coll_internal(
     path: &str,
     recursive: bool,
 ) -> Result<Uuid, ApiError> {
-    let clean = path.trim_end_matches('/');
-    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
-    let mut cur = String::new();
-    let mut parent_id: Option<Uuid> = None;
-    for (idx, part) in parts.iter().enumerate() {
-        cur.push('/');
-        cur.push_str(part);
-        let existing: Option<Uuid> =
-            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        if let Some(cid) = existing {
-            parent_id = Some(cid);
-        } else {
-            if idx < parts.len() - 1 && !recursive {
-                return Err(ApiError(StatusCode::NOT_FOUND, format!("parent missing: {cur}")));
-            }
-            match parent_id {
-                Some(pid) => {
-                    acl::require_permission(&state.pool, claims, TargetKind::Collection, pid, PermissionLevel::CreateObject).await?
-                }
-                None if !claims.is_admin => {
-                    return Err(ApiError(StatusCode::FORBIDDEN, format!("cannot create {cur}")));
-                }
-                None => {}
-            }
-            let new_id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO collections (collection_id, parent_id, path, owner_id, legacy_id) \
-                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-            )
-            .bind(new_id)
-            .bind(parent_id)
-            .bind(&cur)
-            .bind(claims.principal_id)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            if let Some(pid) = parent_id {
-                acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, new_id).await.map_err(ApiError::from)?;
-            }
-            parent_id = Some(new_id);
-        }
-    }
-    parent_id.ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "empty collection path".into()))
+    let ctx = crate::ctx::OpCtx::from_internal(state, claims, claims.is_admin);
+    let path = crate::path::LogicalPath::parse(path)?;
+    Ok(crate::ops::collection::create(&ctx, crate::ops::collection::CreateReq { path, parents: recursive }).await?)
 }

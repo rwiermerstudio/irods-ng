@@ -157,6 +157,14 @@ pub fn parse_range_header(range: &str, file_len: u64) -> Result<(u64, u64)> {
 
 /// Build an OpenDAL `StorageBackend` from a backend kind, key-value options map,
 /// and local staging directory.
+/// OpenDAL option names that carry credentials (never taken from env vars).
+fn is_secret_backend_opt(key: &str) -> bool {
+    const MARKERS: [&str; 5] = ["secret", "password", "token", "credential", "sas"];
+    (MARKERS.iter().any(|m| key.contains(m)) && key != "credential_path")
+        || key.ends_with("_key")
+        || key == "key"
+}
+
 pub fn build_storage_backend(
     backend: &str,
     vault_root: &Path,
@@ -180,10 +188,17 @@ pub fn build_storage_backend(
     }
 
     // Also pull any `RODS_BACKEND_OPT_<KEY>=<VALUE>` environment variables (lowest precedence
-    // so explicit CLI flags override env vars).
+    // so explicit CLI flags override env vars). Credentials are refused here: they belong
+    // in 0600 files (`--access-key-file`, `--secret-key-file`, `--password-file`).
     for (env_k, env_v) in std::env::vars() {
         if let Some(suffix) = env_k.strip_prefix("RODS_BACKEND_OPT_") {
             let key = suffix.to_ascii_lowercase();
+            if is_secret_backend_opt(&key) {
+                bail!(
+                    "{env_k} looks like a credential and is not accepted from the environment; \
+                     use --access-key-file, --secret-key-file or --password-file instead"
+                );
+            }
             if !key.is_empty() && !env_v.is_empty() {
                 opts.entry(key).or_insert(env_v);
             }
@@ -914,6 +929,25 @@ impl StorageBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backend_opt_env_rejects_credentials() {
+        for k in [
+            "secret_access_key",
+            "session_token",
+            "password",
+            "account_key",
+            "application_key",
+            "sas_token",
+            "credential",
+            "key",
+        ] {
+            assert!(is_secret_backend_opt(k), "{k} should be treated as a secret");
+        }
+        for k in ["access_key_id", "region", "credential_path", "enable_virtual_host_style", "root"] {
+            assert!(!is_secret_backend_opt(k), "{k} should be allowed");
+        }
+    }
 
     async fn exercise_backend(backend: &StorageBackend) {
         let rid = Uuid::new_v4();

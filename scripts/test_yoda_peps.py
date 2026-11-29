@@ -106,7 +106,7 @@ def main() -> int:
             assert req_pep in peps, f"Missing expected PEP {req_pep} in manifest"
         print(f"  [PASS] /v1/peps manifest discovered {len(peps)} hooks (version={manifest['version']})")
 
-    admin = make_session(args.host, args.port, "rods", "rods", args.zone, "native")
+    admin = make_session(args.host, args.port, "rods", "rods", args.zone, "pam_password")
     user = make_session(args.host, args.port, "researcher", "test", args.zone, "pam_password")
 
     ts = int(time.time())

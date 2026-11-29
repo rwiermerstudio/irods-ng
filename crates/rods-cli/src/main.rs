@@ -53,7 +53,10 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
     let mut endpoint = std::env::var("RODS_ENDPOINT").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
     let mut zone = std::env::var("RODS_ZONE_NAME").unwrap_or_else(|_| "tempZone".into());
     let mut user = std::env::var("RODS_USER_NAME").unwrap_or_else(|_| "rods".into());
-    let mut password: Option<String> = std::env::var("RODS_PASSWORD").ok();
+    if std::env::var_os("RODS_PASSWORD").is_some() {
+        bail!("RODS_PASSWORD is not supported (no secrets in environment variables); use --password-file <0600 file> or type the password at the prompt");
+    }
+    let mut password: Option<String> = None;
 
     if let Ok(raw) = fs::read_to_string(env_file_path()) {
         if let Ok(env) = serde_json::from_str::<RodsEnv>(&raw) {
@@ -80,6 +83,11 @@ async fn cmd_iinit(args: &[String]) -> Result<()> {
             }
             "--password" if i + 1 < args.len() => {
                 password = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--password-file" if i + 1 < args.len() => {
+                let pw = rods_core::load_secret_file(std::path::Path::new(&args[i + 1]))?;
+                password = Some(pw.to_string());
                 i += 2;
             }
             other => bail!("unknown iinit flag: {other}"),

@@ -149,7 +149,7 @@ class E2ERunner:
         with open(sess_file) as sf:
             self.admin_token = json.load(sf)["token"]
 
-        admin_prc = self.make_prc(self.args.admin_user, self.args.admin_password, "native")
+        admin_prc = self.make_prc(self.args.admin_user, self.args.admin_password, "pam_password")
         alice_prc: iRODSSession | None = None
 
         try:

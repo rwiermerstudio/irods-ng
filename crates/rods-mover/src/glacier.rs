@@ -74,17 +74,14 @@ impl S3GlacierClient {
         let access_key_id = opts
             .get("access_key_id")
             .cloned()
-            .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
             .unwrap_or_default();
         let secret_access_key = opts
             .get("secret_access_key")
             .cloned()
-            .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
             .unwrap_or_default();
         let session_token = opts
             .get("session_token")
             .cloned()
-            .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok())
             .filter(|s| !s.is_empty());
         let default_restore_days = opts
             .get("glacier_restore_days")

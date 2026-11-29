@@ -1,88 +1,69 @@
-# Project: rods-ng (Milestone 2)
+# Project: irods-ng (`rods-ng`)
+
+A clean-room Rust reimplementation of the iRODS server, built as a drop-in backend for
+Yoda (unmodified `yoda-ruleset`, `yoda-portal`, python-irodsclient), DavRODS and iCommands.
+User-facing docs live in [README.md](README.md); this file is the map for contributors.
 
 ## Architecture
-- **Workspace Root**: `/home/antigravity/rods-ng` (Rust Cargo workspace, edition 2021, PostgreSQL 16 via `sqlx` runtime queries, Axum HTTP servers, Ed25519 signed session tokens & capability tickets).
-- **Crate Boundaries**:
-  - `crates/rods-core`: Shared API DTOs (`api.rs`), Ed25519 tickets/receipts/sessions (`ticket.rs`, adding `TicketOp::Delete`), and 10-level iRODS 5.x ACL permissions (`permissions.rs`).
-  - `crates/rods-genquery2` *(new)*: Pure-Rust GenQuery2 compiler (lexer, recursive-descent AST parser, column catalog with multi-alias auto-joins, parameterized PostgreSQL SQL emitter with strict `EXISTS`/parenthesized-`WHERE` ACL guardrails and typed literal coercion). Zero DB dependency; heavily unit-tested.
-  - `crates/rods-mover`: Stateless POSIX chunk data mover. Adds `DELETE /v1/objects/:replica_id` authorized by `TicketOp::Delete` for physical replica removal on `itrim`/`irm`.
-  - `crates/rods-ctrl`: Stateless Control Plane (`axum` + `sqlx` + `reqwest` + `rods-genquery2`). Modularized into `acl.rs`, `resc.rs`, `repl.rs`, `query.rs`, and `main.rs`.
-  - `crates/rods-cli`: BusyBox-style single binary dispatching via `argv[0]` (`iinit`, `ienv`, `iadmin`, `imkdir`, `ils`, `iput`, `iget`, `irm`, `imeta`, plus M2 commands: `iquery`/`iquest`, `ichmod`, `irepl`, `itrim`).
-  - `migrations/`: Embedded `sqlx` SQL migrations (`0001_initial_schema.sql` + `0002_milestone2_indexes.sql`).
 
-## Code Layout
-- `Cargo.toml` — Workspace members (`rods-core`, `rods-genquery2`, `rods-ctrl`, `rods-mover`, `rods-cli`)
-- `migrations/0001_initial_schema.sql` — Existing M0/M1 11-table schema (do not modify)
-- `migrations/0002_milestone2_indexes.sql` — Additive indexes (`principal_memberships(member_id)`, `resources(parent_id)`, `acls(principal_id, target_kind, target_id)`) & coordinating resource column defaults
-- `crates/rods-core/src/{lib.rs, permissions.rs, api.rs, ticket.rs}`
-- `crates/rods-genquery2/{Cargo.toml, src/{lib.rs, lexer.rs, ast.rs, parser.rs, catalog.rs, compiler.rs}}`
-- `crates/rods-mover/src/main.rs`
-- `crates/rods-ctrl/{Cargo.toml, src/{main.rs, acl.rs, resc.rs, repl.rs, query.rs}}`
-- `crates/rods-cli/src/main.rs`
-- `scripts/install-symlinks.sh` — Creates BusyBox symlinks for all iCommands
-- `tests/e2e_milestone2.sh` — Live E2E integration test harness (PG 16 + `rods-ctrl` + 2 `rods-mover` instances + cleanup)
+| Component | Role |
+|---|---|
+| `crates/rods-ctrl` | Async control plane and catalog provider. HTTP/JSON API plus the iRODS wire protocol (port 1247, TLS, `XML_PROT` and `NATIVE_PROT`), GenQuery1/2, ACLs, AVUs, resource hierarchies, tickets, quotas, delay server, PEP dispatch, auditing. PostgreSQL 16 via `sqlx`; works through PgBouncer transaction pooling. |
+| `crates/rods-mover` | Stateless data mover. POSIX plus 14 OpenDAL backends (S3/Glacier, GCS, Azure, Swift, SFTP, WebDAV, ...). Every request carries an Ed25519 capability ticket signed by rods-ctrl. |
+| `crates/rods-rule-engine` | Python sidecar running the stock Yoda ruleset (Python rules and iRODS Rule Language). Talks to rods-ctrl over a Unix socket authenticated by `SO_PEERCRED`. |
+| `crates/rods-genquery2` | GenQuery2 lexer, parser, column catalog and SQL compiler with ACL guardrails. No DB dependency. |
+| `crates/rods-core` | Shared DTOs, 10-level permission model, Ed25519 tickets and session tokens, audit types, the file-only secret loader. |
+| `crates/rods-cli` | BusyBox-style `rods-cli` with iCommands-named symlinks (`ils`, `iput`, `iadmin`, ...) using the HTTP API. |
+| `migrations/` | Embedded `sqlx` migrations, applied by `rods-ctrl migrate` (or `serve --auto-migrate`). |
 
-## Feature Inventory
-Every Survey & `ORIGINAL_REQUEST.md` feature assigned a milestone (none unassigned).
+### rods-ctrl modules
 
-| # | Feature | Description | Milestone | Source |
-|---|---------|-------------|-----------|--------|
-| F01 | 10-Level ACL Model & Core DTOs | `PermissionLevel` enum (10 iRODS 5.x levels + aliases `read`/`write`/`own`/`null`), `TicketOp::Delete`, ACL/Group/Hierarchy/Query/Replicate/Trim DTOs, `0002` indexes | M1 | ORIGINAL_REQUEST, survey_1/2/3 |
-| F02 | GenQuery2 Grammar & AST | Full grammar: `SELECT [DISTINCT]`, `WHERE` (`AND`/`OR`/`NOT`, parens, `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `LIKE`, `NOT LIKE`, `IN`, `BETWEEN`, `IS [NOT] NULL`), `CAST(expr AS type)`, aggregates (`COUNT`/`SUM`/`MIN`/`MAX`/`AVG` + `DISTINCT`), `GROUP BY`, `ORDER BY [ASC\|DESC]`, `OFFSET`, `LIMIT` / `FETCH FIRST N ROWS ONLY` | M1 | ORIGINAL_REQUEST, survey_3 |
-| F03 | GenQuery2 Column Catalog & Auto-Joins | `COLL_*`, `DATA_*`, `RESC_*`, `USER_*`, `ZONE_*`, `META_DATA_*`, `META_COLL_*`, `META_RESC_*`, `META_USER_*`, `DATA_ACCESS_*`, `COLL_ACCESS_*` with multi-alias auto-joins | M1 | ORIGINAL_REQUEST, survey_1/3 |
-| F04 | GenQuery2 Guardrails | `EXISTS(...)` ACLs by default (`JOIN` only when `*_ACCESS_*` projected), parenthesized user `WHERE` before `AND` ACLs, typed literal coercion (`$N::bigint` etc.), parameterized bindings, default `LIMIT` cap | M1 | ORIGINAL_REQUEST, survey_3 |
-| F05 | GenQuery2 Unit Tests | Unit tests for grammar, multi-alias joins, `OR` + ACL safety, non-duplicating `COUNT`/`SUM`, typed coercion, SQL injection rejection | M1 | ORIGINAL_REQUEST, survey_3 |
-| F06 | Mover Physical Delete | `DELETE /v1/objects/:replica_id` in `rods-mover` authorized via `TicketOp::Delete` | M1 | survey_2/3 |
-| F07 | `POST /v1/query` Endpoint | Compiles via `rods-genquery2`, `--sql-only` mode, read-only tx + `SET LOCAL statement_timeout`, dynamic `sqlx` binding & JSON row decoding | M2 | ORIGINAL_REQUEST, survey_2 |
-| F08 | ACL Endpoints & Group Management | `POST /v1/acls` (incl. `recursive`), `GET /v1/acls`, `POST /v1/groups`, `POST/DELETE /v1/groups/members` | M2 | ORIGINAL_REQUEST, survey_2/3 |
-| F09 | Full ACL Enforcement | Enforce 10-level ACLs across `ils`, `imkdir`, `iput`, `iget`, `irm`, `imeta`, `iquery`, `ichmod`, `irepl`, `itrim` (admin bypass, owner implicit `own`, `principal_memberships` inheritance) | M2 | ORIGINAL_REQUEST, survey_2 |
-| F10 | Composable Resource Hierarchies | `POST/DELETE /v1/resources/children` (cycle/kind checks), recursive tree resolution for `passthru`, `random`, `replication` on upload/download (with `replication` fan-out on `complete_upload`) | M2 | ORIGINAL_REQUEST, survey_2/3 |
-| F11 | `irepl` & `itrim` Control Plane | `POST /v1/objects/replicate` (verified chunked transfer + SHA-256 receipt check), `POST /v1/objects/trim` (preserve `min_copies >= 1` + physical mover delete) | M2 | ORIGINAL_REQUEST, survey_2/3 |
-| F12 | Milestone 2 CLI Commands | `iquery`/`iquest` (`--sql-only`, `--limit`, `--json`), `ichmod [-r]`, `ils -A`, `iadmin addchildtoresc/rmchildfromresc/mkgroup/atg/rfg` + optional mover/vault on `mkresc` + parent in `lr`, `irepl [-R]`, `itrim [-N] [-S]`, `imeta -R/-u`, symlink helper | M2 | ORIGINAL_REQUEST, survey_3 |
-| F13 | Live E2E Integration Test & Cleanup | Live E2E suite against PG 16 + `rods-ctrl` + 2 `rods-mover` instances testing all M2 features across multiple users, plus full process & docker container cleanup | M3 | ORIGINAL_REQUEST, survey_2/3 |
+- `main.rs`: CLI (`keygen`, `migrate`, `set-password`, `serve`), app state, HTTP routes.
+- `auth.rs`: `AuthProvider` trait; default provider checks Argon2id hashes only.
+- `pam_temp.rs`: PAM temporary passwords for the native auth step (see Security).
+- `irods/`: wire protocol. `mod.rs` connection loop and API dispatch, `auth.rs` PAM/native/`AUTHENTICATION_APN`, `coll.rs`, `data_obj.rs`, `query.rs`.
+- `irods_wire.rs`, `irods_native.rs`: framing, TLS, `packStruct` binary codec.
+- `genquery1.rs`, `query.rs`: GenQuery1 and GenQuery2 execution.
+- `acl.rs`, `resc.rs`, `repl.rs`, `tickets.rs`, `quota.rs`, `delay.rs`: catalog features.
+- `pep.rs`, `internal_api.rs`: PEP dispatcher and the internal RPC surface for the rule engine.
+- `audit.rs`: audit sinks (JSONL file, webhook, optional AMQP).
 
-## Milestones
-| # | Name | Scope | Dependencies | Status |
-|---|------|-------|-------------|--------|
-| M1 | Foundation, GenQuery2 Compiler & Mover Delete | F01–F06 (`migrations/0002`, `rods-core`, `rods-genquery2` + 16 unit tests, `rods-mover` DELETE) | none | DONE (22/22 tests + live PG16 SQL verified) |
-| M2 | Control Plane & CLI Integration | F07–F12 (`rods-ctrl` ACLs, groups, hierarchies, `irepl`/`itrim`, `/v1/query`; `rods-cli` commands + symlink helper) | M1 | IN_PROGRESS |
-| M3 | Live E2E Integration Testing & Final Verification | F13 (Live E2E suite against PG 16 + `rods-ctrl` + 2 `rods-mover`s, full-project verification & audit, cleanup) | M2 | PLANNED |
+### Migrations
 
-## Interface Contracts
+| File | Content |
+|---|---|
+| `0001_initial_schema.sql` | Base catalog schema |
+| `0002_milestone2_indexes.sql` | Membership, resource and ACL indexes |
+| `0003_yoda_compat.sql` | Yoda / ICAT compatibility extensions |
+| `0004_storage_backends.sql` | Resource kinds for all storage backends |
+| `0005_genquery_indexes.sql` | GenQuery1 lookup and prefix indexes |
+| `0006_irods51_gaps.sql` | iRODS 5.1 parity (coordinating resources, groupadmin, delay server, ...) |
+| `0007_pam_temp_passwords.sql` | Nonces and expiry for PAM temporary passwords |
 
-### 10-Level iRODS 5.x Permission Scale (`rods-core::permissions::PermissionLevel`)
-| Level (`i16`) | Canonical Name | Aliases |
-|---:|---|---|
-| `0` | `null` | `none` |
-| `1020` | `read_metadata` | |
-| `1050` | `read_object` | `read` |
-| `1060` | `create_metadata` | |
-| `1080` | `modify_metadata` | |
-| `1090` | `delete_metadata` | |
-| `1100` | `create_object` | |
-| `1120` | `modify_object` | `write` |
-| `1130` | `delete_object` | |
-| `1200` | `own` | |
+## Security model
 
-### `rods-genquery2` Public API (`rods_genquery2`)
-- `CompileContext { principal_id: Uuid, is_admin: bool, default_limit: i64, max_limit: i64 }`
-- `SqlParam` enum: `Text(String)`, `Int64(i64)`, `Float64(f64)`, `Bool(bool)`, `Uuid(Uuid)`
-- `CompiledQuery { sql: String, params: Vec<SqlParam>, columns: Vec<String> }`
-- `compile(input: &str, ctx: &CompileContext) -> Result<CompiledQuery, GenQueryError>`
-- Note: `CompileContext` also accepts an optional `override_limit: Option<i64>` (clamped to `max_limit`) or caller passes limit in query.
+- **No secrets in environment variables.** `rods_core::secrets` loads secrets only from
+  0600 files: `--<name>-file`, `$CREDENTIALS_DIRECTORY/<name>`, `/run/secrets/<name>`. A
+  still-set legacy variable (`DATABASE_URL`, `RODS_ADMIN_PASSWORD`, ...) is a startup
+  error. The rule engine and `rods-cli` follow the same rule. See README for the list.
+- **Passwords** are Argon2id hashes in `principals.password_hash`. The admin is created by
+  `rods-ctrl migrate` from the `admin_password` file (first run only); any password can be
+  reset with `rods-ctrl set-password` or `iadmin moduser <user> password <pw>`.
+- **Wire-protocol auth.** PAM (`pam_password`, `pam_interactive`, legacy `PAM_AUTH_REQUEST_AN`)
+  verifies the hash and returns a temporary password. `native` accepts only those temporary
+  passwords, checked as `md5(challenge || password)` against a fresh 64-hex-char challenge
+  that is consumed on use. The temporary password is
+  `HMAC-SHA256(key derived from ctrl_private_key, principal || nonce || password_hash)`, so the
+  catalog stores no usable credential, every ctrl instance with the same key can verify it,
+  and a password change revokes it. Lifetime: `RODS_PAM_PASSWORD_TTL_SECS` (14 days).
+- **Service-to-service.** rods-ctrl signs Ed25519 capability tickets that rods-mover
+  verifies with the ctrl public key; the rule engine reaches rods-ctrl over a 0600 UDS
+  checked with `SO_PEERCRED` (`RODS_RULE_ENGINE_UID`).
 
-### HTTP API Contracts (`rods-ctrl` ↔ `rods-cli`)
-- `POST /v1/query`: `QueryRequest { query, sql_only, limit }` → `QueryResponse { columns, rows, sql, params }`
-- `POST /v1/acls`: `SetAclRequest { path, principal, permission, recursive }` → `200 OK`
-- `GET /v1/acls?path=...`: → `ListAclsResponse { path, target_kind, owner, acls: Vec<AclEntry> }`
-- `POST /v1/groups`: `CreateGroupRequest { name }` → `201 CREATED`
-- `POST /v1/groups/members`: `GroupMemberRequest { group_name, username }` → `200 OK`
-- `DELETE /v1/groups/members`: `GroupMemberRequest { group_name, username }` → `204 NO_CONTENT`
-- `POST /v1/resources/children`: `ResourceChildRequest { parent_name, child_name }` → `200 OK`
-- `DELETE /v1/resources/children`: `ResourceChildRequest { parent_name, child_name }` → `200 OK`
-- `POST /v1/objects/replicate`: `ReplicateRequest { logical_path, target_resource: Option<String> }` → `ReplicateResponse { replica_id, replica_num, resource_name, size_bytes, sha256 }`
-- `POST /v1/objects/trim`: `TrimRequest { logical_path, resource_name: Option<String>, min_copies: Option<usize> }` → `TrimResponse { trimmed_replicas: Vec<i32>, remaining_good_replicas: usize }`
+## Testing
 
-### Mover Delete Contract (`rods-ctrl` ↔ `rods-mover`)
-- `TicketOp::Delete` in `rods_core::ticket::TicketOp`
-- `DELETE /v1/objects/:replica_id` with `X-Rods-Ticket` (`op == TicketOp::Delete`, matching `replica_id`) → `204 NO_CONTENT` (idempotent on `NotFound`)
+- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (CI on Linux x86_64/ARM64 and macOS).
+- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, and `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS).
+- CI `integration-pgbouncer`: `scripts/e2e-pgbouncer.sh`.
+- Local suites against Yoda / DavRODS / stock iRODS: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`.
+- VirtualBox appliance (Rocky 9 + Yoda + DavRODS): `packaging/virtualbox/`.

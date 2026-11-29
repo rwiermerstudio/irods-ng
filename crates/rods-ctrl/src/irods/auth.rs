@@ -3,7 +3,6 @@ use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use rand::RngCore;
 use rods_core::SessionClaims;
 
 use crate::irods_native::{NativeBuf, NativeReader};
@@ -12,8 +11,27 @@ use crate::AppState;
 
 use super::*;
 
-fn allow_native_auth(conn: &ConnState) -> bool {
-    conn.pam_authenticated || std::env::var("RODS_ALLOW_NATIVE_DEV").as_deref() == Ok("1")
+/// Issue the temporary password returned to the client after a successful PAM login.
+async fn issue_temp_password(
+    state: &AppState,
+    principal: &crate::auth::PrincipalRecord,
+) -> Result<String> {
+    crate::pam_temp::issue(&state.pool, &state.pam_temp_key, principal, state.pam_password_ttl_secs)
+        .await
+}
+
+/// Verify a native challenge response. The challenge is single-use: it is consumed here
+/// whether or not the response matches.
+async fn verify_native_response(
+    state: &AppState,
+    conn: &mut ConnState,
+    principal: &crate::auth::PrincipalRecord,
+    response: Option<Vec<u8>>,
+) -> Result<bool> {
+    let (Some(challenge), Some(response)) = (conn.challenge.take(), response) else {
+        return Ok(false);
+    };
+    crate::pam_temp::verify(&state.pool, &state.pam_temp_key, principal, &challenge, &response).await
 }
 
 pub(super) async fn handle_pam_auth(
@@ -78,9 +96,7 @@ pub(super) async fn handle_pam_auth(
     }
 
     conn.pam_authenticated = true;
-    let mut tok = [0u8; 24];
-    rand::rngs::OsRng.fill_bytes(&mut tok);
-    let temp_pw = hex::encode(tok);
+    let temp_pw = issue_temp_password(state, &principal).await?;
 
     if conn.native_prot {
         let mut b = NativeBuf::new();
@@ -141,7 +157,11 @@ pub(super) async fn handle_auth_plugin_json(
     };
 
     let resp_json = if next_op == "auth_agent_auth_response" || req_json.get("digest").is_some() {
-        if !allow_native_auth(conn) {
+        let response = req_json
+            .get("digest")
+            .and_then(|v| v.as_str())
+            .and_then(|d| B64.decode(d.trim()).ok());
+        if !verify_native_response(state, conn, &principal, response).await? {
             write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
             return Ok(());
         }
@@ -189,9 +209,7 @@ pub(super) async fn handle_auth_plugin_json(
                 is_admin: principal.is_admin(),
                 exp: Utc::now().timestamp() + 86400,
             });
-            let mut tok = [0u8; 24];
-            rand::rngs::OsRng.fill_bytes(&mut tok);
-            let temp_pw = hex::encode(tok);
+            let temp_pw = issue_temp_password(state, &principal).await?;
             serde_json::json!({
                 "user_name": user,
                 "zone_name": zone,
@@ -211,13 +229,12 @@ pub(super) async fn handle_auth_plugin_json(
             .to_string()
         }
     } else if scheme == "native" && next_op == "auth_agent_auth_request" {
-        let mut ch = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut ch);
-        let challenge_hex = hex::encode(ch);
+        let challenge = crate::pam_temp::new_challenge();
+        conn.challenge = Some(challenge);
         serde_json::json!({
             "user_name": user,
             "zone_name": zone,
-            "request_result": challenge_hex,
+            "request_result": String::from_utf8_lossy(&challenge),
         })
         .to_string()
     } else {
@@ -231,9 +248,7 @@ pub(super) async fn handle_auth_plugin_json(
             return Ok(());
         }
         conn.pam_authenticated = true;
-        let mut tok = [0u8; 24];
-        rand::rngs::OsRng.fill_bytes(&mut tok);
-        let temp_pw = hex::encode(tok);
+        let temp_pw = issue_temp_password(state, &principal).await?;
         serde_json::json!({
             "user_name": user,
             "zone_name": zone,
@@ -266,14 +281,18 @@ pub(super) async fn handle_auth_response(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let raw_user = if conn.native_prot {
+    // authResponseInp_PI: `bin *response(RESPONSE_LEN); str *username;`
+    let (response, raw_user) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
-        let _resp = r.get_cstr();
-        r.get_cstr()
+        let resp = r.get_bytes(crate::pam_temp::RESPONSE_LEN).map(<[u8]>::to_vec);
+        let user = r
+            .get_cstr()
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| conn.client_user.clone())
+            .unwrap_or_else(|| conn.client_user.clone());
+        (resp, user)
     } else {
-        xml_tag(xml, "username").unwrap_or_else(|| conn.client_user.clone())
+        let resp = xml_tag(xml, "response").and_then(|b| B64.decode(b.trim()).ok());
+        (resp, xml_tag(xml, "username").unwrap_or_else(|| conn.client_user.clone()))
     };
     let (user, zone) = match raw_user.split_once('#') {
         Some((u, z)) => (u.to_string(), z.to_string()),
@@ -285,7 +304,7 @@ pub(super) async fn handle_auth_response(
         return Ok(());
     };
 
-    if !allow_native_auth(conn) {
+    if !verify_native_response(state, conn, &principal, response).await? {
         write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
         return Ok(());
     }

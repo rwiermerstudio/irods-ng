@@ -114,10 +114,10 @@ jobs:
       - name: Build release workspace
         run: cargo build --release --workspace --locked
 
-      - name: Verify strict env-var secret rejection
+      - name: Verify env-var secrets are rejected
         run: |
           if DATABASE_URL="postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_ci" \
-             ./target/release/rods-ctrl serve 2>&1 | grep -q "refusing to load secret from env var"; then
+             ./target/release/rods-ctrl serve 2>&1 | grep -q "secret env var DATABASE_URL is not supported"; then
             echo "PASS: strict mode rejected env-var secret"
           else
             echo "FAIL: rods-ctrl did not reject env-var secret in strict mode"
@@ -132,28 +132,30 @@ jobs:
           VAULTDIR="$(mktemp -d)"
           chmod 0700 "$CREDDIR"
 
-          KEYGEN_OUT="$(./target/release/rods-ctrl keygen)"
-          CTRL_PUB="$(echo "$KEYGEN_OUT" | awk -F= '/^RODS_CTRL_PUBLIC_KEY=/{print $2}')"
-          MOVER_PUB="$(echo "$KEYGEN_OUT" | awk -F= '/^RODS_MOVER_PUBLIC_KEY=/{print $2}')"
+          ./target/release/rods-ctrl keygen --out-dir "$CREDDIR"
           (
             umask 0177
-            echo "$KEYGEN_OUT" | awk -F= '/^RODS_CTRL_PRIVATE_KEY=/{print $2}' >"$CREDDIR/ctrl_private_key"
-            echo "$KEYGEN_OUT" | awk -F= '/^RODS_MOVER_PRIVATE_KEY=/{print $2}' >"$CREDDIR/mover_private_key"
             printf '%s\n' "postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_ci" >"$CREDDIR/database_url"
             printf '%s\n' "ci_admin_pass_123" >"$CREDDIR/admin_password"
           )
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost \
+            -keyout "$CREDDIR/tls.key" -out "$SOCKDIR/tls.crt" 2>/dev/null
 
           export CREDENTIALS_DIRECTORY="$CREDDIR"
           ./target/release/rods-ctrl migrate --zone-name tempZone --admin-user rods
 
           RODS_MOVER_BIND=127.0.0.1:18450 \
           RODS_VAULT_ROOT="$VAULTDIR" \
-          RODS_CTRL_PUBLIC_KEY="$CTRL_PUB" \
+          RODS_CTRL_PUBLIC_KEY_FILE="$CREDDIR/ctrl_public_key" \
             ./target/release/rods-mover &
           MOVER_PID=$!
 
           RODS_CTRL_BIND=127.0.0.1:18088 \
-          RODS_MOVER_PUBLIC_KEY="$MOVER_PUB" \
+          RODS_IRODS_BIND=127.0.0.1:18247 \
+          RODS_IRODS_TLS_CERT="$SOCKDIR/tls.crt" \
+          RODS_IRODS_TLS_KEY="$CREDDIR/tls.key" \
+          RODS_MOVER_PUBLIC_KEY_FILE="$CREDDIR/mover_public_key" \
           RODS_INTERNAL_UDS="$SOCKDIR/ctrl-internal.sock" \
           RODS_ZONE_NAME=tempZone \
             ./target/release/rods-ctrl serve &
@@ -172,7 +174,7 @@ jobs:
 
           # Verify zero secret env leaks in /proc/<pid>/environ
           for p in $CTRL_PID $MOVER_PID; do
-            if tr '\0' '\n' < "/proc/$p/environ" | grep -qE '^(DATABASE_URL|RODS_CTRL_PRIVATE_KEY|RODS_MOVER_PRIVATE_KEY|RODS_INTERNAL_SECRET)='; then
+            if tr '\0' '\n' < "/proc/$p/environ" | grep -qE '^(DATABASE_URL|RODS_CTRL_PRIVATE_KEY|RODS_MOVER_PRIVATE_KEY|RODS_INTERNAL_SECRET|RODS_ADMIN_PASSWORD|RODS_PAM_DEV_PASSWORD)='; then
               echo "FAIL: secret leaked into /proc/$p/environ"
               exit 1
             fi
@@ -190,12 +192,19 @@ jobs:
             -d "{\"name\":\"demoResc\",\"kind\":\"unixfilesystem\",\"mover_url\":\"http://127.0.0.1:18450\",\"vault_path\":\"$VAULTDIR\"}"
 
           printf 'hello irods-ng ci\n' > /tmp/ci_sample.txt
-          ./target/release/rods-cli iinit --endpoint http://127.0.0.1:18088 --zone tempZone --user rods --password ci_admin_pass_123
+          ./target/release/rods-cli iinit --endpoint http://127.0.0.1:18088 --zone tempZone --user rods --password-file "$CREDDIR/admin_password"
           ./target/release/rods-cli imkdir /tempZone/home/rods/ci_test
           ./target/release/rods-cli iput -R demoResc /tmp/ci_sample.txt /tempZone/home/rods/ci_test/sample.txt
           ./target/release/rods-cli iget /tempZone/home/rods/ci_test/sample.txt /tmp/ci_out.txt
           diff -u /tmp/ci_sample.txt /tmp/ci_out.txt
           ./target/release/rods-cli irm /tempZone/home/rods/ci_test/sample.txt
+
+          # iRODS wire protocol auth: PAM over TLS, native only with PAM temp passwords
+          ./target/release/rods-cli iadmin mkuser alice ci_alice_pass_456 user
+          python3 -m venv /tmp/prc-venv
+          /tmp/prc-venv/bin/pip install --quiet python-irodsclient
+          /tmp/prc-venv/bin/python scripts/test_auth_native.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
+            --user alice --password ci_alice_pass_456
           echo "PASS: full integration test succeeded!"
 
   integration-pgbouncer:

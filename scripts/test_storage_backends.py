@@ -82,16 +82,23 @@ def main() -> int:
         s3.create_bucket(Bucket="rods-s3-vault")
 
         # 2. Generate Ed25519 keys for ctrl & movers
-        keygen_out = subprocess.check_output([str(CTRL_BIN), "keygen"], text=True)
+        # Secrets live in 0600 files only (rods-ctrl/rods-mover refuse secret env vars).
+        creds = work / "creds"
+        subprocess.check_call([str(CTRL_BIN), "keygen", "--out-dir", str(creds)], stderr=subprocess.DEVNULL)
+        os.chmod(creds, 0o700)
+        for name, value in (
+            ("database_url", "postgres://rods:rods_dev_password@127.0.0.1:5433/rods_ng"),
+            ("admin_password", "rods"),
+        ):
+            fd = os.open(creds / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(value + "\n")
         env = os.environ.copy()
-        for line in keygen_out.splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                env[k.strip()] = v.strip()
-        env["DATABASE_URL"] = "postgres://rods:rods_dev_password@127.0.0.1:5433/rods_ng"
+        env["CREDENTIALS_DIRECTORY"] = str(creds)
+        env["RODS_CTRL_PUBLIC_KEY_FILE"] = str(creds / "ctrl_public_key")
+        env["RODS_MOVER_PUBLIC_KEY_FILE"] = str(creds / "mover_public_key")
         env["RODS_ZONE_NAME"] = "tempZone"
         env["RODS_ADMIN_USER"] = "rods"
-        env["RODS_ADMIN_PASSWORD"] = "rods"
 
         # Apply migrations (including 0004_storage_backends.sql)
         subprocess.check_call([str(CTRL_BIN), "migrate"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

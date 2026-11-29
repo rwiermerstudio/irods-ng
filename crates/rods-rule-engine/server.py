@@ -1088,15 +1088,13 @@ def _resolve_internal_secret(file_arg: Optional[str]) -> str:
     # 3. Docker / K8s secret volume
     if os.path.isfile("/run/secrets/internal_secret"):
         return _load_secret_file("/run/secrets/internal_secret")
-    # 4. Strict env check (only when RODS_ALLOW_ENV_SECRETS=1); always scrub from os.environ
-    env_val = os.environ.pop("RODS_INTERNAL_SECRET", "")
-    if env_val:
-        if os.environ.get("RODS_ALLOW_ENV_SECRETS", "").lower() not in ("1", "true"):
-            raise RuntimeError(
-                "refusing to load RODS_INTERNAL_SECRET from env in strict mode; "
-                "use --internal-secret-file, UDS SO_PEERCRED, or RODS_ALLOW_ENV_SECRETS=1"
-            )
-        return env_val
+    # Secrets are never read from the environment; fail loudly on the legacy variable.
+    if os.environ.pop("RODS_INTERNAL_SECRET", ""):
+        raise RuntimeError(
+            "RODS_INTERNAL_SECRET is not supported (no secrets in environment variables); "
+            "use --internal-secret-file, $CREDENTIALS_DIRECTORY/internal_secret, "
+            "/run/secrets/internal_secret, or UDS SO_PEERCRED"
+        )
     return ""
 
 

@@ -7,6 +7,7 @@ mod internal_api;
 mod irods;
 mod irods_native;
 mod irods_wire;
+mod pam_temp;
 mod pep;
 mod query;
 mod quota;
@@ -62,7 +63,28 @@ struct Cli {
 #[allow(clippy::large_enum_variant)]
 enum Command {
     /// Generate Ed25519 keypairs for rods-ctrl and rods-mover
-    Keygen,
+    Keygen {
+        /// Write the keys as files into this directory (private keys 0600:
+        /// `ctrl_private_key`, `mover_private_key`; public keys 0644:
+        /// `ctrl_public_key`, `mover_public_key`) instead of printing them
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+    },
+    /// Set (or reset) a user's password in the catalog. Reads the new password from
+    /// --password-file, or from the first line of stdin. Also revokes the user's
+    /// outstanding PAM temporary passwords.
+    SetPassword {
+        #[arg(long, env = "RODS_DATABASE_URL_FILE")]
+        database_url_file: Option<String>,
+        #[arg(long, env = "RODS_ZONE_NAME", default_value = "tempZone")]
+        zone_name: String,
+        /// User whose password is set
+        #[arg(long)]
+        user: String,
+        /// File holding the new password (must be 0600 or stricter)
+        #[arg(long)]
+        password_file: Option<String>,
+    },
     /// Run PostgreSQL migrations and idempotently bootstrap default zone & admin user
     Migrate {
         #[arg(long, env = "RODS_DATABASE_URL_FILE")]
@@ -119,6 +141,10 @@ enum Command {
         admin_password_file: Option<String>,
         #[arg(long, env = "RODS_AUTO_MIGRATE", default_value_t = false)]
         auto_migrate: bool,
+        /// Lifetime of the temporary password handed out after a PAM login and accepted
+        /// by the follow-up `native` auth step (iRODS default: 14 days)
+        #[arg(long, env = "RODS_PAM_PASSWORD_TTL_SECS", default_value_t = pam_temp::DEFAULT_TTL_SECS)]
+        pam_password_ttl_secs: i64,
         #[arg(long, env = "RODS_QUERY_TIMEOUT_MS", default_value_t = 5000)]
         query_timeout_ms: u64,
         #[arg(long, env = "RODS_QUERY_DEFAULT_LIMIT", default_value_t = 1000)]
@@ -158,6 +184,9 @@ pub(crate) struct AppState {
     pub http: reqwest::Client,
     pub zone_name: String,
     pub internal_secret: Option<std::sync::Arc<rods_core::Zeroizing<String>>>,
+    /// HMAC key for PAM temporary passwords (derived from `ctrl_sk`, see `pam_temp`).
+    pub pam_temp_key: std::sync::Arc<rods_core::Zeroizing<[u8; 32]>>,
+    pub pam_password_ttl_secs: i64,
     pub query_timeout_ms: u64,
     pub query_default_limit: i64,
     pub query_max_limit: i64,
@@ -266,11 +295,35 @@ async fn connect_db(database_url: &str, max_conns: u32, pgbouncer: bool) -> Resu
     Ok(pool)
 }
 
+fn write_keygen_files(dir: &std::path::Path, ctrl_sk: &SigningKey, mover_sk: &SigningKey) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let files = [
+        ("ctrl_private_key", encode_signing_key(ctrl_sk), 0o600),
+        ("mover_private_key", encode_signing_key(mover_sk), 0o600),
+        ("ctrl_public_key", encode_verifying_key(&ctrl_sk.verifying_key()), 0o644),
+        ("mover_public_key", encode_verifying_key(&mover_sk.verifying_key()), 0o644),
+    ];
+    for (name, value, mode) in files {
+        let path = dir.join(name);
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&path)
+            .with_context(|| format!("create {} (refusing to overwrite)", path.display()))?;
+        writeln!(f, "{value}")?;
+    }
+    info!(dir = %dir.display(), "wrote keypairs");
+    Ok(())
+}
+
 async fn run_migrations_and_bootstrap(
     pool: &PgPool,
     zone_name: &str,
     admin_user: &str,
-    admin_password: &str,
+    admin_password: Option<&str>,
 ) -> Result<()> {
     info!("Running PostgreSQL catalog migrations...");
     MIGRATOR.run(pool).await.context("run sqlx migrations")?;
@@ -304,6 +357,13 @@ async fn run_migrations_and_bootstrap(
     let admin_id = if let Some(id) = existing_admin {
         id
     } else {
+        let Some(admin_password) = admin_password else {
+            anyhow::bail!(
+                "admin user '{admin_user}' does not exist yet: provide its initial password in a \
+                 0600 file via --admin-password-file, $CREDENTIALS_DIRECTORY/admin_password or \
+                 /run/secrets/admin_password (only needed for the first bootstrap)"
+            );
+        };
         let id = Uuid::new_v4();
         let pw_hash = hash_password(admin_password)?;
         sqlx::query(
@@ -2077,9 +2137,13 @@ async fn main() -> Result<()> {
 
     let cli = Cli::parse();
     match cli.cmd {
-        Command::Keygen => {
+        Command::Keygen { out_dir } => {
             let ctrl_sk = SigningKey::generate(&mut OsRng);
             let mover_sk = SigningKey::generate(&mut OsRng);
+            if let Some(dir) = out_dir {
+                write_keygen_files(&dir, &ctrl_sk, &mover_sk)?;
+                return Ok(());
+            }
             println!("RODS_CTRL_PRIVATE_KEY={}", encode_signing_key(&ctrl_sk));
             println!(
                 "RODS_CTRL_PUBLIC_KEY={}",
@@ -2091,6 +2155,48 @@ async fn main() -> Result<()> {
                 encode_verifying_key(&mover_sk.verifying_key())
             );
         }
+        Command::SetPassword {
+            database_url_file,
+            zone_name,
+            user,
+            password_file,
+        } => {
+            let database_url = rods_core::require_secret(rods_core::SecretSpec {
+                cred_name: "database_url",
+                file_path: database_url_file.as_deref(),
+                legacy_env: "DATABASE_URL",
+            })?;
+            let password = match password_file.as_deref() {
+                Some(p) => rods_core::load_secret_file(std::path::Path::new(p))?,
+                None => {
+                    let mut line = String::new();
+                    std::io::stdin()
+                        .read_line(&mut line)
+                        .context("read new password from stdin")?;
+                    let line = rods_core::Zeroizing::new(line);
+                    rods_core::Zeroizing::new(line.trim_end_matches(['\r', '\n']).to_string())
+                }
+            };
+            if password.is_empty() {
+                anyhow::bail!("refusing to set an empty password");
+            }
+            let pool = connect_db(&database_url, 2, false).await?;
+            let pw_hash = hash_password(&password)?;
+            let updated = sqlx::query(
+                "UPDATE principals p SET password_hash = $1 FROM zones z \
+                 WHERE z.zone_id = p.zone_id AND p.name = $2 AND z.name = $3",
+            )
+            .bind(pw_hash)
+            .bind(&user)
+            .bind(&zone_name)
+            .execute(&pool)
+            .await?
+            .rows_affected();
+            if updated == 0 {
+                anyhow::bail!("no such user {user}#{zone_name}");
+            }
+            info!(user = %user, zone = %zone_name, "password updated");
+        }
         Command::Migrate {
             database_url_file,
             zone_name,
@@ -2100,15 +2206,21 @@ async fn main() -> Result<()> {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
                 file_path: database_url_file.as_deref(),
-                env_name: "DATABASE_URL",
+                legacy_env: "DATABASE_URL",
             })?;
-            let admin_password = rods_core::require_secret(rods_core::SecretSpec {
+            let admin_password = rods_core::resolve_secret(rods_core::SecretSpec {
                 cred_name: "admin_password",
                 file_path: admin_password_file.as_deref(),
-                env_name: "RODS_ADMIN_PASSWORD",
+                legacy_env: "RODS_ADMIN_PASSWORD",
             })?;
             let pool = connect_db(&database_url, 5, false).await?;
-            run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password).await?;
+            run_migrations_and_bootstrap(
+                &pool,
+                &zone_name,
+                &admin_user,
+                admin_password.as_deref().map(String::as_str),
+            )
+            .await?;
             info!("Migration and bootstrap complete.");
         }
         Command::Serve {
@@ -2129,6 +2241,7 @@ async fn main() -> Result<()> {
             admin_user,
             admin_password_file,
             auto_migrate,
+            pam_password_ttl_secs,
             query_timeout_ms,
             query_default_limit,
             query_max_limit,
@@ -2143,12 +2256,12 @@ async fn main() -> Result<()> {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
                 file_path: database_url_file.as_deref(),
-                env_name: "DATABASE_URL",
+                legacy_env: "DATABASE_URL",
             })?;
             let ctrl_private_key = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "ctrl_private_key",
                 file_path: ctrl_private_key_file.as_deref(),
-                env_name: "RODS_CTRL_PRIVATE_KEY",
+                legacy_env: "RODS_CTRL_PRIVATE_KEY",
             })?;
             let mover_public_key_str = if let Some(ref p) = mover_public_key_file {
                 std::fs::read_to_string(p)
@@ -2163,13 +2276,13 @@ async fn main() -> Result<()> {
             let internal_secret = rods_core::resolve_secret(rods_core::SecretSpec {
                 cred_name: "internal_secret",
                 file_path: internal_secret_file.as_deref(),
-                env_name: "RODS_INTERNAL_SECRET",
+                legacy_env: "RODS_INTERNAL_SECRET",
             })?
             .map(std::sync::Arc::new);
             let audit_amqp_url = rods_core::resolve_secret(rods_core::SecretSpec {
                 cred_name: "audit_amqp_url",
                 file_path: audit_amqp_url_file.as_deref(),
-                env_name: "RODS_AUDIT_AMQP_URL",
+                legacy_env: "RODS_AUDIT_AMQP_URL",
             })?;
 
             let audit_emitter = audit::AuditEmitter::start(audit::AuditConfig {
@@ -2192,13 +2305,18 @@ async fn main() -> Result<()> {
                 );
             }
             if auto_migrate {
-                let admin_password = rods_core::require_secret(rods_core::SecretSpec {
+                let admin_password = rods_core::resolve_secret(rods_core::SecretSpec {
                     cred_name: "admin_password",
                     file_path: admin_password_file.as_deref(),
-                    env_name: "RODS_ADMIN_PASSWORD",
+                    legacy_env: "RODS_ADMIN_PASSWORD",
                 })?;
-                run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password)
-                    .await?;
+                run_migrations_and_bootstrap(
+                    &pool,
+                    &zone_name,
+                    &admin_user,
+                    admin_password.as_deref().map(String::as_str),
+                )
+                .await?;
             }
 
             let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
@@ -2234,6 +2352,9 @@ async fn main() -> Result<()> {
                 }
             }
 
+            let pam_temp_key = std::sync::Arc::new(rods_core::Zeroizing::new(
+                pam_temp::key_from_signing_key(&ctrl_sk),
+            ));
             let state = AppState {
                 pool,
                 ctrl_sk,
@@ -2242,6 +2363,8 @@ async fn main() -> Result<()> {
                 http: reqwest::Client::new(),
                 zone_name: zone_name.clone(),
                 internal_secret,
+                pam_temp_key,
+                pam_password_ttl_secs,
                 query_timeout_ms,
                 query_default_limit,
                 query_max_limit,

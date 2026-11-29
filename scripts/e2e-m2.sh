@@ -11,8 +11,7 @@ WORK="$(mktemp -d /tmp/rods-e2e.XXXXXX)"
 chmod 700 "$WORK"
 CTRL_PORT=18080; M1_PORT=18443; M2_PORT=18444
 DB=rods_ng_e2e
-export DATABASE_URL="postgres://rods:rods_dev_password@127.0.0.1:5433/$DB"
-export RODS_ZONE_NAME=tempZone RODS_ADMIN_USER=rods RODS_ADMIN_PASSWORD=rods
+export RODS_ZONE_NAME=tempZone RODS_ADMIN_USER=rods
 PIDS=()
 PASS=0; FAIL=0; FAILED=()
 
@@ -39,7 +38,14 @@ wait_port() { for _ in $(seq 1 100); do (echo >/dev/tcp/127.0.0.1/$1) 2>/dev/nul
 echo "== setup ($WORK)"
 docker compose -f "$REPO/docker-compose.yml" up -d --wait postgres >/dev/null || { echo "postgres failed"; exit 1; }
 docker compose -f "$REPO/docker-compose.yml" exec -T postgres psql -U rods -d rods_ng -qc "DROP DATABASE IF EXISTS $DB WITH (FORCE)" -c "CREATE DATABASE $DB" >/dev/null
-eval "$("$BIN/rods-ctrl" keygen | sed 's/^/export /')"
+# Secrets live in 0600 files only (never in environment variables).
+mkdir -p "$WORK/creds"; chmod 700 "$WORK/creds"
+"$BIN/rods-ctrl" keygen --out-dir "$WORK/creds" 2>/dev/null
+( umask 0177
+  printf '%s\n' "postgres://rods:rods_dev_password@127.0.0.1:5433/$DB" >"$WORK/creds/database_url"
+  printf '%s\n' rods >"$WORK/creds/admin_password" )
+export CREDENTIALS_DIRECTORY="$WORK/creds"
+export RODS_CTRL_PUBLIC_KEY_FILE="$WORK/creds/ctrl_public_key" RODS_MOVER_PUBLIC_KEY_FILE="$WORK/creds/mover_public_key"
 "$BIN/rods-ctrl" migrate >"$WORK/migrate.log" 2>&1 || { cat "$WORK/migrate.log"; exit 1; }
 RODS_CTRL_BIND=127.0.0.1:$CTRL_PORT "$BIN/rods-ctrl" serve >"$WORK/ctrl.log" 2>&1 & PIDS+=($!)
 RODS_MOVER_BIND=127.0.0.1:$M1_PORT RODS_VAULT_ROOT="$WORK/vault1" "$BIN/rods-mover" >"$WORK/m1.log" 2>&1 & PIDS+=($!)

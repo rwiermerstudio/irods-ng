@@ -55,8 +55,8 @@ rods-mover \
   --bucket rods-vault \
   --endpoint https://s3.example.org \
   --region us-east-1 \
-  --access-key "$S3_ACCESS_KEY" \
-  --secret-key "$S3_SECRET_KEY" \
+  --access-key-file /etc/irods-ng/secrets/s3_access_key \
+  --secret-key-file /etc/irods-ng/secrets/s3_secret_key \
   --s3-storage-class GLACIER \
   --glacier-restore-days 7 \
   --glacier-restore-tier Standard
@@ -69,7 +69,42 @@ rods-cli irestore --status /tempZone/home/rods/archive.tar
 rods-cli irestore --days 7 --tier Expedited /tempZone/home/rods/archive.tar
 ```
 
-Any OpenDAL-specific option can also be passed via `--backend-opt KEY=VALUE` or `RODS_BACKEND_OPT_<KEY>=<VALUE>`.
+Any OpenDAL-specific option can also be passed via `--backend-opt KEY=VALUE` or `RODS_BACKEND_OPT_<KEY>=<VALUE>`. Credential-like options (`*secret*`, `*password*`, `*token*`, `*_key`, ...) are refused from the environment; use the `--*-file` flags. The AWS SDK variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`) are not read either.
+
+## Secrets and authentication
+
+**No secret is ever read from an environment variable.** Every secret comes from a file that must be `0600` (or stricter), looked up in this order:
+
+1. an explicit `--<name>-file` flag (or its `RODS_<NAME>_FILE` variable, which holds only the path),
+2. `$CREDENTIALS_DIRECTORY/<name>` (systemd `LoadCredential=`),
+3. `/run/secrets/<name>` (Docker / Kubernetes secrets).
+
+| Secret (file name) | Used by | Flag |
+|---|---|---|
+| `database_url` | `rods-ctrl` | `--database-url-file` |
+| `ctrl_private_key` | `rods-ctrl` | `--ctrl-private-key-file` |
+| `admin_password` | `rods-ctrl migrate` (first bootstrap only) | `--admin-password-file` |
+| `internal_secret` | `rods-ctrl`, `rods-rule-engine` (optional; UDS `SO_PEERCRED` needs none) | `--internal-secret-file` |
+| `audit_amqp_url` | `rods-ctrl` | `--audit-amqp-url-file` |
+| `mover_private_key` | `rods-mover` | `--mover-private-key-file` |
+| `backend_access_key`, `backend_secret_key`, `backend_password` | `rods-mover` | `--access-key-file`, `--secret-key-file`, `--password-file` |
+
+If one of the old variables (`DATABASE_URL`, `RODS_CTRL_PRIVATE_KEY`, `RODS_MOVER_PRIVATE_KEY`, `RODS_ADMIN_PASSWORD`, `RODS_INTERNAL_SECRET`, `RODS_AUDIT_AMQP_URL`, `RODS_BACKEND_*_KEY`, `RODS_BACKEND_PASSWORD`, `RODS_PASSWORD`) is still set, the service refuses to start and says which file to use instead. `RODS_ALLOW_ENV_SECRETS`, `RODS_PAM_DEV_PASSWORD` and `RODS_ALLOW_NATIVE_DEV` no longer exist.
+
+```bash
+# Keys straight into files (private 0600, public 0644)
+rods-ctrl keygen --out-dir /etc/irods-ng/secrets
+# First bootstrap: creates zone + admin from the admin_password file
+CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets rods-ctrl migrate
+# Set or reset any password (stdin or --password-file); revokes the user's PAM temp passwords
+CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets rods-ctrl set-password --user rods
+```
+
+Passwords are checked only against the Argon2id hashes in the catalog, for both the HTTP API (`/v1/auth/login`) and the iRODS wire protocol:
+
+- **`pam_password` / `pam_interactive`** (what Yoda, the portal and DavRODS use): the password is checked against the hash and the client gets a temporary password, as in iRODS.
+- **`native`**: accepts only those PAM temporary passwords (challenge/response verified per connection), so python-irodsclient's PAM-then-native flow and iCommands' cached `.irodsA` keep working. Native login with a user's real password is not possible, because only hashes are stored: use `pam_password` instead. Temporary passwords last `RODS_PAM_PASSWORD_TTL_SECS` (default 14 days), are derived with an HMAC keyed from the ctrl signing key (the catalog holds only a nonce and an expiry), and stop working when the user's password changes.
+- `rods-cli iinit` takes `--password-file` or prompts; `--password` still works but shows up in `ps`.
 
 ## Running behind PgBouncer
 
@@ -92,6 +127,7 @@ Requirements and notes:
 
 - `scripts/migrate_icat_to_rods_ng.py`: Migrates an existing iRODS ICAT PostgreSQL database to the `rods-ng` schema.
 - `scripts/e2e-pgbouncer.sh`: Runs `rods-ctrl` migrate, serve and a concurrent CLI/GenQuery2 workload through PgBouncer in transaction pooling mode.
+- `scripts/test_auth_native.py`: PAM and native wire-protocol authentication checks with python-irodsclient (run in CI).
 - `scripts/e2e-m2.sh`: End-to-end suite for `rods-cli` / iCommands, GenQuery2, ACLs, AVUs, and resource trees.
 - `scripts/test_storage_backends.py`: Live multi-backend E2E suite verifying S3 (SigV4), POSIX, Memory, and cross-backend POSIX → S3 replication.
 - `scripts/test_yoda_portal.py`: Live verification against unmodified `yoda-portal` over strict TLS.

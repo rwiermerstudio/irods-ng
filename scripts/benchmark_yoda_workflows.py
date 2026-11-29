@@ -385,7 +385,11 @@ def main() -> None:
     p.add_argument("--zone", default="tempZone")
     p.add_argument("--admin-password", default="rods")
     p.add_argument("--user-password", default="test")
-    p.add_argument("--admin-auth", default="native")
+    p.add_argument(
+        "--admin-auth",
+        default="native",
+        help="auth scheme for rods; use pam_password against irods-ng, whose native scheme only accepts PAM temporary passwords",
+    )
     p.add_argument("--user-auth", default="pam_password")
     p.add_argument("--revs-per-file", type=int, default=5)
     p.add_argument("--out", required=True)

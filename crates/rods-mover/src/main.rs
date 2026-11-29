@@ -152,7 +152,7 @@ impl Args {
         if let Some(ak) = rods_core::resolve_secret(rods_core::SecretSpec {
             cred_name: "backend_access_key",
             file_path: self.access_key_file.as_deref(),
-            env_name: "RODS_BACKEND_ACCESS_KEY",
+            legacy_env: "RODS_BACKEND_ACCESS_KEY",
         })? {
             match kind.as_str() {
                 "azblob" | "azdls" | "azfile" => {
@@ -169,7 +169,7 @@ impl Args {
         if let Some(sk) = rods_core::resolve_secret(rods_core::SecretSpec {
             cred_name: "backend_secret_key",
             file_path: self.secret_key_file.as_deref(),
-            env_name: "RODS_BACKEND_SECRET_KEY",
+            legacy_env: "RODS_BACKEND_SECRET_KEY",
         })? {
             match kind.as_str() {
                 "azblob" | "azdls" | "azfile" => {
@@ -196,7 +196,7 @@ impl Args {
         if let Some(p) = rods_core::resolve_secret(rods_core::SecretSpec {
             cred_name: "backend_password",
             file_path: self.password_file.as_deref(),
-            env_name: "RODS_BACKEND_PASSWORD",
+            legacy_env: "RODS_BACKEND_PASSWORD",
         })? {
             match kind.as_str() {
                 "swift" => {
@@ -594,7 +594,7 @@ async fn main() -> Result<()> {
     let mover_priv = rods_core::require_secret(rods_core::SecretSpec {
         cred_name: "mover_private_key",
         file_path: args.mover_private_key_file.as_deref(),
-        env_name: "RODS_MOVER_PRIVATE_KEY",
+        legacy_env: "RODS_MOVER_PRIVATE_KEY",
     })?;
 
     let ctrl_vk = verifying_key_from_b64(&ctrl_pub_str)?;

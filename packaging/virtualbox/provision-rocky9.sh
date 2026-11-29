@@ -320,8 +320,6 @@ Environment=RODS_RULE_ENGINE_URL=unix:///run/irods-ng/rule-engine.sock
 Environment=RODS_INTERNAL_UDS=/run/irods-ng/ctrl-internal.sock
 Environment=RODS_YODA_FAST_PEPS=1
 Environment=RODS_ZONE_NAME=tempZone
-Environment=RODS_PAM_DEV_PASSWORD=test
-Environment=RODS_ALLOW_NATIVE_DEV=1
 ExecStart=/opt/irods-ng/bin/rods-ctrl serve
 Restart=always
 RestartSec=2
@@ -436,7 +434,7 @@ systemctl restart yoda-davrods || true
 
 # 11. Bootstrap default irodsResc, Yoda system collections, metadata schemas & demo researcher
 sleep 3
-/usr/local/bin/rods-cli iinit --endpoint http://127.0.0.1:8080 --zone tempZone --user rods --password "$ADMIN_PASS" || true
+/usr/local/bin/rods-cli iinit --endpoint http://127.0.0.1:8080 --zone tempZone --user rods --password-file /etc/irods-ng/secrets/admin_password || true
 /usr/local/bin/iadmin mkresc irodsResc unixfilesystem 127.0.0.1:8450:/var/lib/irods-ng/vault || true
 /usr/local/bin/iadmin mkgroup public || true
 /usr/local/bin/iadmin mkgroup rodsadmin || true
@@ -509,8 +507,10 @@ cat >/etc/motd <<'MOTD'
     rods-ctrl HTTP API:   http://localhost:8080
     SSH:                  ssh -p 2222 yoda@localhost
 
-  Default dev accounts (Portal PAM password: test):
-    rods / rods (or test)      (rodsadmin)
+  Default dev accounts (Argon2 hashes in the catalog; change with
+  sudo -u rods CREDENTIALS_DIRECTORY=/etc/irods-ng/secrets \
+    /opt/irods-ng/bin/rods-ctrl set-password --user <name>   # reads stdin):
+    rods / rods (or $YODA_ADMIN_PASSWORD at provisioning)    (rodsadmin)
     technicaladmin / test      (rodsadmin + priv-admin + priv-category-add; can create groups)
     datamanager / test         (groupadmin + priv-category-add + datamanager-test-automation)
     researcher / test          (member of research-initial)

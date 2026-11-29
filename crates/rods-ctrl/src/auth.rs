@@ -38,8 +38,7 @@ pub trait AuthProvider: Send + Sync {
     fn verify_password(&self, principal: &PrincipalRecord, password: &str) -> bool;
 }
 
-/// Default provider: verifies Argon2id password hashes stored in PostgreSQL,
-/// with optional constant-time dev/admin env fallbacks for local testing.
+/// Default provider: verifies Argon2id password hashes stored in PostgreSQL.
 #[derive(Debug, Default, Clone)]
 pub struct DefaultAuthProvider;
 
@@ -83,25 +82,12 @@ impl AuthProvider for DefaultAuthProvider {
     }
 
     fn verify_password(&self, principal: &PrincipalRecord, password: &str) -> bool {
-        if let Some(ref hash) = principal.password_hash {
-            if Self::verify_argon2(password, hash) {
-                return true;
-            }
+        // Only the Argon2id hash stored in the catalog is accepted. There is deliberately
+        // no environment-variable override (shared dev password, admin password): set
+        // passwords with `rods-ctrl set-password` or `iadmin moduser <user> password`.
+        match principal.password_hash.as_deref() {
+            Some(hash) if !password.is_empty() => Self::verify_argon2(password, hash),
+            _ => false,
         }
-        if let Ok(dev_pw) = std::env::var("RODS_PAM_DEV_PASSWORD") {
-            if !dev_pw.is_empty() && rods_core::ct_eq(password.as_bytes(), dev_pw.as_bytes()) {
-                return true;
-            }
-        }
-        if principal.username == "rods" {
-            if let Ok(admin_pw) = std::env::var("RODS_ADMIN_PASSWORD") {
-                if !admin_pw.is_empty()
-                    && rods_core::ct_eq(password.as_bytes(), admin_pw.as_bytes())
-                {
-                    return true;
-                }
-            }
-        }
-        false
     }
 }

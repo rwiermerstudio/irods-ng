@@ -16,7 +16,6 @@ use anyhow::{anyhow, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
-use rand::RngCore;
 use rods_core::{
     AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
     SessionClaims, AUDIT_SCHEMA_VERSION,
@@ -233,16 +232,6 @@ pub async fn serve_irods_protocol(
     state: AppState,
     tls_acceptor: Option<TlsAcceptor>,
 ) -> Result<()> {
-    if std::env::var("RODS_ALLOW_NATIVE_DEV").as_deref() == Ok("1") {
-        warn!("SECURITY WARNING: RODS_ALLOW_NATIVE_DEV=1 is enabled; native iRODS auth bypasses password verification!");
-    }
-    if std::env::var("RODS_PAM_DEV_PASSWORD")
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
-    {
-        warn!("SECURITY WARNING: RODS_PAM_DEV_PASSWORD is set; all users accept the dev password!");
-    }
-
     let max_conns: usize = std::env::var("RODS_IRODS_MAX_CONNS")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -434,8 +423,7 @@ async fn handle_connection(
                 auth::handle_auth_plugin_json(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             AUTH_REQUEST_AN => {
-                let mut challenge = [0u8; 64];
-                rand::rngs::OsRng.fill_bytes(&mut challenge);
+                let challenge = crate::pam_temp::new_challenge();
                 conn.challenge = Some(challenge);
                 if conn.native_prot {
                     write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &challenge, &[], &[]).await?;

@@ -1,11 +1,14 @@
-//! Strict file-first secret loader with Unix permission enforcement and memory zeroization.
+//! Strict file-only secret loader with Unix permission enforcement and memory zeroization.
 //!
 //! Resolution order for [`resolve_secret`]:
 //! 1. Explicit file path (`--<name>-file` / `RODS_<NAME>_FILE`)
 //! 2. `$CREDENTIALS_DIRECTORY/<cred_name>` (systemd `LoadCredential=`)
 //! 3. `/run/secrets/<cred_name>` (Docker Secrets / Kubernetes tmpfs Secret volume)
-//! 4. Legacy environment variable `env_name` — **rejected by default** unless
-//!    `RODS_ALLOW_ENV_SECRETS=1` is explicitly set for local development.
+//!
+//! Secrets are never read from environment variables. If the legacy variable named in
+//! [`SecretSpec::legacy_env`] is still set, resolution fails with an error telling the
+//! operator to move the value into a file, so a stale deployment cannot silently run
+//! with a secret sitting in `/proc/<pid>/environ`.
 
 use std::path::{Path, PathBuf};
 
@@ -15,14 +18,9 @@ pub use zeroize::Zeroizing;
 pub struct SecretSpec<'a> {
     pub cred_name: &'a str,
     pub file_path: Option<&'a str>,
-    pub env_name: &'a str,
-}
-
-/// Returns true only when `RODS_ALLOW_ENV_SECRETS` is explicitly set to `1` or `true`.
-pub fn env_secrets_allowed() -> bool {
-    std::env::var("RODS_ALLOW_ENV_SECRETS")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    /// Environment variable that older releases read this secret from. Only used to
+    /// reject the value with an actionable error; it is never read as a secret.
+    pub legacy_env: &'a str,
 }
 
 /// Read a secret from `path`, enforcing strict Unix permissions (`mode & 0o077 == 0`)
@@ -51,6 +49,8 @@ pub fn load_secret_file(path: &Path) -> Result<Zeroizing<String>> {
 
 /// Resolve an optional secret using strict file-first precedence.
 pub fn resolve_secret(spec: SecretSpec<'_>) -> Result<Option<Zeroizing<String>>> {
+    reject_legacy_env(&spec)?;
+
     // 1. Explicit file path
     if let Some(p) = spec.file_path.filter(|s| !s.is_empty()) {
         return Ok(Some(load_secret_file(Path::new(p))?));
@@ -70,42 +70,39 @@ pub fn resolve_secret(spec: SecretSpec<'_>) -> Result<Option<Zeroizing<String>>>
         return Ok(Some(load_secret_file(&run_secret)?));
     }
 
-    // 4. Legacy env var (strictly rejected unless RODS_ALLOW_ENV_SECRETS=1)
-    if let Ok(val) = std::env::var(spec.env_name) {
-        if !val.is_empty() {
-            if !env_secrets_allowed() {
-                bail!(
-                    "refusing to load secret from env var {} in strict mode; provide a 0600 file via \
-                     --{}-file, $CREDENTIALS_DIRECTORY/{}, /run/secrets/{}, or set RODS_ALLOW_ENV_SECRETS=1 for local dev",
-                    spec.env_name,
-                    spec.cred_name.replace('_', "-"),
-                    spec.cred_name,
-                    spec.cred_name,
-                );
-            }
-            return Ok(Some(Zeroizing::new(val)));
-        }
-    }
-
     Ok(None)
+}
+
+/// Fail if the secret is still configured through its legacy environment variable.
+fn reject_legacy_env(spec: &SecretSpec<'_>) -> Result<()> {
+    if spec.legacy_env.is_empty() {
+        return Ok(());
+    }
+    if std::env::var_os(spec.legacy_env).is_some_and(|v| !v.is_empty()) {
+        bail!(
+            "secret env var {} is not supported; unset it and provide a 0600 file via --{}-file, \
+             $CREDENTIALS_DIRECTORY/{} or /run/secrets/{}",
+            spec.legacy_env,
+            spec.cred_name.replace('_', "-"),
+            spec.cred_name,
+            spec.cred_name,
+        );
+    }
+    Ok(())
 }
 
 /// Resolve a required secret, returning an actionable error if missing.
 pub fn require_secret(spec: SecretSpec<'_>) -> Result<Zeroizing<String>> {
-    match resolve_secret(SecretSpec {
-        cred_name: spec.cred_name,
-        file_path: spec.file_path,
-        env_name: spec.env_name,
-    })? {
+    let cred_name = spec.cred_name;
+    match resolve_secret(spec)? {
         Some(v) if !v.is_empty() => Ok(v),
         _ => bail!(
             "missing required secret '{}': provide a 0600 file via --{}-file, \
-             $CREDENTIALS_DIRECTORY/{}, /run/secrets/{} (or {} with RODS_ALLOW_ENV_SECRETS=1)",
-            spec.cred_name,
-            spec.cred_name.replace('_', "-"),
-            spec.cred_name,
-            spec.cred_name,
-            spec.env_name,
+             $CREDENTIALS_DIRECTORY/{} or /run/secrets/{}",
+            cred_name,
+            cred_name.replace('_', "-"),
+            cred_name,
+            cred_name,
         ),
     }
 }
@@ -136,30 +133,29 @@ mod tests {
     }
 
     #[test]
-    fn resolve_secret_strict_rejects_env_unless_opted_in() {
+    fn resolve_secret_rejects_legacy_env_and_never_reads_it() {
         let env_k = format!("RODS_TEST_SEC_{}", uuid::Uuid::new_v4().simple());
-        std::env::set_var(&env_k, "from-env");
-        std::env::remove_var("RODS_ALLOW_ENV_SECRETS");
+        let cred = format!("test_sec_{}", uuid::Uuid::new_v4().simple());
 
-        let err = resolve_secret(SecretSpec {
-            cred_name: "test_sec",
+        // Unset legacy var: nothing configured -> None.
+        assert!(resolve_secret(SecretSpec {
+            cred_name: &cred,
             file_path: None,
-            env_name: &env_k,
-        })
-        .unwrap_err();
-        assert!(err.to_string().contains("strict mode"));
-
-        std::env::set_var("RODS_ALLOW_ENV_SECRETS", "1");
-        let val = resolve_secret(SecretSpec {
-            cred_name: "test_sec",
-            file_path: None,
-            env_name: &env_k,
+            legacy_env: &env_k,
         })
         .unwrap()
-        .unwrap();
-        assert_eq!(val.as_str(), "from-env");
+        .is_none());
 
+        // Set legacy var: hard error, the value is never returned.
+        std::env::set_var(&env_k, "from-env");
+        let err = resolve_secret(SecretSpec {
+            cred_name: &cred,
+            file_path: None,
+            legacy_env: &env_k,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("is not supported"));
+        assert!(!err.to_string().contains("from-env"));
         std::env::remove_var(&env_k);
-        std::env::remove_var("RODS_ALLOW_ENV_SECRETS");
     }
 }

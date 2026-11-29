@@ -137,11 +137,15 @@ pub(super) async fn handle_rm_coll(
             return Ok(());
         }
     };
-    let raw_path = if conn.native_prot {
+    // CollInp_PI: str collName; int flags; int oprType; struct KeyValPair_PI;
+    let (raw_path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
-        r.get_cstr().unwrap_or_default()
+        let p = r.get_cstr().unwrap_or_default();
+        let _flags = r.get_i32();
+        let _opr = r.get_i32();
+        (p, r.get_kvp())
     } else {
-        xml_tag(xml, "collName").unwrap_or_default()
+        (xml_tag(xml, "collName").unwrap_or_default(), xml_kvp(xml))
     };
     let path = raw_path.trim_end_matches('/');
     if let crate::pep::PepDecision::Deny { code, reason } = state
@@ -176,11 +180,43 @@ pub(super) async fn handle_rm_coll(
         write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
         return Ok(());
     }
-    sqlx::query("DELETE FROM collections WHERE collection_id = $1")
-        .bind(cid)
-        .execute(&state.pool)
-        .await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    let zone = &state.zone_name;
+    let trash_home = super::trash::user_trash_home(zone, &claims.username);
+    let protected = [
+        format!("/{zone}"),
+        format!("/{zone}/home"),
+        super::trash::trash_root(zone),
+        format!("{}/home", super::trash::trash_root(zone)),
+    ];
+    if protected.iter().any(|p| p == path) {
+        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "cannot remove a zone collection").await?;
+        return Ok(());
+    }
+    let has_children = sqlx::query(
+        "SELECT 1 FROM collections WHERE parent_id = $1 UNION ALL SELECT 1 FROM data_objects WHERE collection_id = $1 LIMIT 1",
+    )
+    .bind(cid)
+    .fetch_optional(&state.pool)
+    .await?
+    .is_some();
+    if has_children && !kvp.contains_key("recursiveOpr") {
+        write_api_err(stream, conn, CAT_COLLECTION_NOT_EMPTY, "collection not empty").await?;
+        return Ok(());
+    }
+    // irmtrash empties the user's trash home but keeps it; anything else in the trash, or
+    // with -f, is deleted; otherwise the collection moves to the trash.
+    if path == trash_home {
+        super::trash::purge_collection(state, cid, path, true).await?;
+    } else if kvp.contains_key("forceFlag")
+        || kvp.contains_key("irodsRmTrash")
+        || kvp.contains_key("irodsAdminRmTrash")
+        || super::trash::is_in_trash(zone, path)
+    {
+        super::trash::purge_collection(state, cid, path, false).await?;
+    } else {
+        super::trash::trash_collection(state, claims, cid, path).await?;
+    }
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 

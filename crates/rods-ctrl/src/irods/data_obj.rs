@@ -193,13 +193,6 @@ pub(super) async fn handle_data_obj_open(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
     let (path, open_flags, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -211,6 +204,28 @@ pub(super) async fn handle_data_obj_open(
             .unwrap_or(0);
         (p, f, xml_kvp(xml))
     };
+    match open_data_obj(state, conn, is_create, &path, open_flags, &kvp).await? {
+        Ok(fd) => write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await?,
+        Err((code, msg)) => write_api_err(stream, conn, code, &msg).await?,
+    }
+    Ok(())
+}
+
+/// Open (or create) a data object for the session and return its descriptor, or an iRODS
+/// error code. Shared by DATA_OBJ_OPEN/CREATE and DATA_OBJ_PUT/GET.
+pub(super) async fn open_data_obj(
+    state: &AppState,
+    conn: &mut ConnState,
+    is_create: bool,
+    path: &str,
+    open_flags: i32,
+    kvp: &HashMap<String, String>,
+) -> Result<std::result::Result<i32, (i32, String)>> {
+    let claims = match require_auth(conn) {
+        Ok(c) => c.clone(),
+        Err((code, msg)) => return Ok(Err((code, msg.to_string()))),
+    };
+    let path = path.to_string();
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
     let writable = is_create || (open_flags & 0x3) != 0 || (open_flags & 0x40) != 0;
     let is_creating = is_create || (open_flags & 0x40) != 0;
@@ -228,8 +243,7 @@ pub(super) async fn handle_data_obj_open(
             })
             .await
         {
-            write_api_err(stream, conn, code, &reason).await?;
-            return Ok(());
+            return Ok(Err((code, reason)));
         }
     } else if writable {
         if let crate::pep::PepDecision::Deny { code, reason } = state
@@ -244,14 +258,12 @@ pub(super) async fn handle_data_obj_open(
             })
             .await
         {
-            write_api_err(stream, conn, code, &reason).await?;
-            return Ok(());
+            return Ok(Err((code, reason)));
         }
     }
 
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
@@ -262,8 +274,7 @@ pub(super) async fn handle_data_obj_open(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
     };
 
     let existing = sqlx::query(
@@ -280,8 +291,7 @@ pub(super) async fn handle_data_obj_open(
     .await?;
 
     if conn.open_files.len() >= MAX_OPEN_FILES {
-        write_api_err(stream, conn, SYS_INTERNAL_ERR, "too many open files").await?;
-        return Ok(());
+        return Ok(Err((SYS_INTERNAL_ERR, String::new())));
     }
 
     let (object_id, replica_id, physical_path, mover_url, initial_size, truncated) =
@@ -302,8 +312,7 @@ pub(super) async fn handle_data_obj_open(
                     .unwrap_or(PermissionLevel::Null)
                     < req_perm
             {
-                write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }
             let trunc = is_create || (open_flags & 0x200) != 0;
             if trunc {
@@ -331,8 +340,7 @@ pub(super) async fn handle_data_obj_open(
             }
         } else {
             if !writable {
-                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
             }
             if !claims.is_admin
                 && acl::effective_permission(&state.pool, &claims, "collection", coll_id)
@@ -340,8 +348,7 @@ pub(super) async fn handle_data_obj_open(
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::CreateObject
             {
-                write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-                return Ok(());
+                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }
             let (resc_id, murl, _vpath) = pick_default_leaf(state, resc_hint).await?;
             let oid = Uuid::new_v4();
@@ -431,10 +438,10 @@ pub(super) async fn handle_data_obj_open(
             dirty: is_create || truncated,
             upload_ticket,
             download_ticket,
+            verify_chksum: None,
         },
     );
-    write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await?;
-    Ok(())
+    Ok(Ok(fd))
 }
 
 pub(super) async fn handle_data_obj_read(
@@ -453,13 +460,25 @@ pub(super) async fn handle_data_obj_read(
             xml_tag(xml, "len").and_then(|s| s.parse().ok()).unwrap_or(0),
         )
     };
+    match read_fd(state, conn, fd, len).await? {
+        Some(slice) => write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await?,
+        None => write_api_err(stream, conn, SYS_INTERNAL_ERR, "bad descriptor").await?,
+    }
+    Ok(())
+}
+
+/// Read up to `len` bytes at the descriptor's offset (None: no such descriptor).
+pub(super) async fn read_fd(
+    state: &AppState,
+    conn: &mut ConnState,
+    fd: i32,
+    len: usize,
+) -> Result<Option<Vec<u8>>> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Ok(None);
     };
     if len == 0 || f.offset >= f.size {
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-        return Ok(());
+        return Ok(Some(Vec::new()));
     }
     let end = (f.offset + len as u64 - 1).min(f.size - 1);
     let range_hdr = format!("bytes={}-{end}", f.offset);
@@ -477,8 +496,7 @@ pub(super) async fn handle_data_obj_read(
         _ => Vec::new(),
     };
     f.offset += slice.len() as u64;
-    write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await?;
-    Ok(())
+    Ok(Some(slice))
 }
 
 pub(super) async fn handle_data_obj_write(
@@ -494,13 +512,22 @@ pub(super) async fn handle_data_obj_write(
     } else {
         xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
     };
+    let n = write_fd(state, conn, fd, bs).await?;
+    if n < 0 {
+        write_api_err(stream, conn, n, "write failed").await?;
+    } else {
+        write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await?;
+    }
+    Ok(())
+}
+
+/// Write `bs` at the descriptor's offset. Returns the byte count or an iRODS error code.
+pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs: &[u8]) -> Result<i32> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Ok(SYS_INTERNAL_ERR);
     };
     if !f.writable {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Ok(CAT_NO_ACCESS_PERMISSION);
     }
     if !bs.is_empty() {
         let tok = f.upload_ticket.as_deref().unwrap_or_default();
@@ -518,15 +545,13 @@ pub(super) async fn handle_data_obj_write(
             .send()
             .await?;
         if !resp.status().is_success() {
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, "mover chunk write failed").await?;
-            return Ok(());
+            return Ok(SYS_INTERNAL_ERR);
         }
         f.offset += bs.len() as u64;
         f.size = f.size.max(f.offset);
         f.dirty = true;
     }
-    write_msg(stream, "RODS_API_REPLY", bs.len() as i32, "", "", &[]).await?;
-    Ok(())
+    Ok(bs.len() as i32)
 }
 
 pub(super) async fn handle_data_obj_lseek(
@@ -579,6 +604,19 @@ pub(super) async fn handle_data_obj_close(
     } else {
         xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
     };
+    let status = close_data_obj(state, conn, fd).await?;
+    if status < 0 {
+        write_api_err(stream, conn, status, "close failed").await?;
+    } else {
+        write_api_ok(stream, conn).await?;
+    }
+    Ok(())
+}
+
+/// Close a descriptor: finalize a written replica (size, checksum, PEPs). Returns 0, or
+/// USER_CHKSUM_MISMATCH when the client asked to verify a checksum that does not match.
+pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<i32> {
+    let mut status = 0;
     if let Some(f) = conn.open_files.remove(&fd) {
         if f.dirty {
             let tok = match f.upload_ticket {
@@ -657,10 +695,14 @@ pub(super) async fn handle_data_obj_close(
                     ctx
                 })
                 .await;
+            if let Some(want) = f.verify_chksum.as_deref() {
+                if !want.is_empty() && want != sha2_irods {
+                    status = USER_CHKSUM_MISMATCH;
+                }
+            }
         }
     }
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-    Ok(())
+    Ok(status)
 }
 
 pub(super) async fn handle_data_obj_unlink(
@@ -677,11 +719,12 @@ pub(super) async fn handle_data_obj_unlink(
             return Ok(());
         }
     };
-    let path = if conn.native_prot {
+    let (path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
-        parse_data_obj_inp_native(&mut r).obj_path
+        let inp = parse_data_obj_inp_native(&mut r);
+        (inp.obj_path, inp.kvp)
     } else {
-        xml_tag(xml, "objPath").unwrap_or_default()
+        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
     };
     if let crate::pep::PepDecision::Deny { code, reason } = state
         .pep
@@ -723,40 +766,17 @@ pub(super) async fn handle_data_obj_unlink(
         write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
         return Ok(());
     }
-    let repls = sqlx::query(
-        "SELECT r.replica_id, r.physical_path, res.mover_url FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.object_id = $1",
-    )
-    .bind(oid)
-    .fetch_all(&state.pool)
-    .await?;
-    for r in repls {
-        let rid: Uuid = r.get(0);
-        let ppath: String = r.get(1);
-        let murl: String = r.get(2);
-        if !murl.is_empty() {
-            let ticket = CapabilityTicket {
-                replica_id: rid,
-                op: TicketOp::Delete,
-                physical_path: ppath,
-                max_bytes: 0,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
-            };
-            if let Ok(tok) = sign_payload(&ticket, &state.ctrl_sk) {
-                let _ = state
-                    .http
-                    .delete(format!("{}/v1/objects/{rid}", murl.trim_end_matches('/')))
-                    .header("x-rods-ticket", tok)
-                    .send()
-                    .await;
-            }
-        }
+    // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
+    let purge = kvp.contains_key("forceFlag")
+        || kvp.contains_key("irodsRmTrash")
+        || kvp.contains_key("irodsAdminRmTrash")
+        || super::trash::is_in_trash(&state.zone_name, path.trim_end_matches('/'));
+    if purge {
+        super::trash::purge_object(state, oid).await?;
+    } else {
+        super::trash::trash_object(state, claims, oid, path.trim_end_matches('/')).await?;
     }
-    sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
-        .bind(oid)
-        .execute(&state.pool)
-        .await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 
@@ -767,7 +787,7 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
             write_api_err(stream, conn, code, msg).await?;
@@ -812,8 +832,82 @@ pub(super) async fn handle_data_obj_rename(
         return Ok(());
     }
 
+    // Permissions as on iRODS: modify on the source, create in the destination collection,
+    // and the destination name must be free.
+    let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
+    let dst_parent = if dst_parent.is_empty() { "/" } else { dst_parent };
+    let Some(dst_parent_cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
+        .bind(dst_parent)
+        .fetch_optional(&state.pool)
+        .await?
+    else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "destination collection does not exist").await?;
+        return Ok(());
+    };
+    let dst_taken = sqlx::query(
+        "SELECT 1 FROM collections WHERE path = $1 UNION ALL \
+         SELECT 1 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $2 AND d.name = $3 LIMIT 1",
+    )
+    .bind(dst)
+    .bind(dst_parent)
+    .bind(dst.rsplit_once('/').map(|x| x.1).unwrap_or(dst))
+    .fetch_optional(&state.pool)
+    .await?
+    .is_some();
+    if dst_taken {
+        write_api_err(stream, conn, CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "destination exists").await?;
+        return Ok(());
+    }
+    if src_coll_id.is_some() && (dst == src || dst.starts_with(&format!("{src}/"))) {
+        write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "cannot move a collection into itself").await?;
+        return Ok(());
+    }
+    if !claims.is_admin {
+        let src_ok = match src_coll_id {
+            Some(cid) => {
+                acl::effective_permission(&state.pool, claims, "collection", cid)
+                    .await
+                    .unwrap_or(PermissionLevel::Null)
+                    >= PermissionLevel::ModifyObject
+            }
+            None => {
+                let oid: Option<Uuid> = match src.rsplit_once('/') {
+                    Some((sc, sn)) => sqlx::query_scalar(
+                        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+                         WHERE c.path = $1 AND d.name = $2",
+                    )
+                    .bind(sc)
+                    .bind(sn)
+                    .fetch_optional(&state.pool)
+                    .await?,
+                    None => None,
+                };
+                match oid {
+                    Some(oid) => {
+                        acl::effective_permission(&state.pool, claims, "object", oid)
+                            .await
+                            .unwrap_or(PermissionLevel::Null)
+                            >= PermissionLevel::ModifyObject
+                    }
+                    None => {
+                        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "source does not exist").await?;
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let dst_ok = acl::effective_permission(&state.pool, claims, "collection", dst_parent_cid)
+            .await
+            .unwrap_or(PermissionLevel::Null)
+            >= PermissionLevel::CreateObject;
+        if !src_ok || !dst_ok {
+            write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission to move").await?;
+            return Ok(());
+        }
+    }
+
     if let Some(cid) = src_coll_id {
-        let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
         let dst_parent_id: Option<Uuid> = if dst_parent.is_empty() {
             None
         } else {
@@ -972,72 +1066,114 @@ pub(super) async fn handle_data_obj_chksum(
     state: &AppState,
     conn: &ConnState,
     xml: &str,
+    raw: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
-            let err = build_rerror_xml(code, msg);
-            write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await?;
+            write_api_err(stream, conn, code, msg).await?;
             return Ok(());
         }
     };
-    let path = xml_tag(xml, "objPath").unwrap_or_default();
-    if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
-        if let Some(row) = sqlx::query(
-            "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum) \
-             FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-             JOIN replicas r ON r.object_id = d.object_id \
-             JOIN resources res ON res.resource_id = r.resource_id \
-             WHERE c.path = $1 AND d.name = $2 LIMIT 1",
-        )
-        .bind(cp)
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            let rid: Uuid = row.get(0);
-            let ppath: String = row.get(1);
-            let murl: String = row.get(2);
-            let mut chksum: String = row.get(3);
-            if chksum.is_empty() && !murl.is_empty() {
-                let ticket = CapabilityTicket {
-                    replica_id: rid,
-                    op: TicketOp::Vault,
-                    physical_path: ppath,
-                    max_bytes: 0,
-                    mover_url: murl.clone(),
-                    exp: Utc::now().timestamp() + 120,
-                };
-                if let Ok(tok) = sign_payload(&ticket, &state.ctrl_sk) {
-                    if let Ok(resp) = state
-                        .http
-                        .get(format!("{}/v1/vault/checksum", murl.trim_end_matches('/')))
-                        .header("x-rods-ticket", tok)
-                        .send()
-                        .await
-                    {
-                        if let Ok(v) = resp.json::<serde_json::Value>().await {
-                            if let Some(hex_s) = v.get("sha256_hex").and_then(|x| x.as_str()) {
-                                if let Ok(raw) = hex::decode(hex_s) {
-                                    chksum = format!("sha2:{}", B64.encode(raw));
-                                    let _ = sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
-                                        .bind(&chksum)
-                                        .bind(rid)
-                                        .execute(&state.pool)
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            let out = format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(&chksum));
-            write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
+    let (path, kvp) = if conn.native_prot {
+        let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
+        (inp.obj_path, inp.kvp)
+    } else {
+        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
+    };
+    // ichksum -f recomputes, -K verifies the stored checksum against the replica.
+    let force = kvp.contains_key("forceChksum");
+    let verify = kvp.contains_key("verifyChksum");
+    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
+        return Ok(());
+    };
+    let Some(row) = sqlx::query(
+        "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum), d.object_id \
+         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE c.path = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num LIMIT 1",
+    )
+    .bind(cp)
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await?
+    else {
+        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
+        return Ok(());
+    };
+    let rid: Uuid = row.get(0);
+    let ppath: String = row.get(1);
+    let murl: String = row.get(2);
+    let stored: String = row.get(3);
+    let oid: Uuid = row.get(4);
+    if !claims.is_admin
+        && acl::effective_permission(&state.pool, claims, "object", oid)
+            .await
+            .unwrap_or(PermissionLevel::Null)
+            < PermissionLevel::ReadObject
+    {
+        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no read permission").await?;
+        return Ok(());
+    }
+    let mut chksum = stored.clone();
+    if stored.is_empty() || force || verify {
+        let Some(actual) = mover_checksum(state, rid, &ppath, &murl).await else {
+            write_api_err(stream, conn, SYS_INTERNAL_ERR, "cannot checksum the replica").await?;
             return Ok(());
+        };
+        if verify {
+            if !stored.is_empty() && stored != actual {
+                write_api_err(stream, conn, USER_CHKSUM_MISMATCH, "checksum mismatch").await?;
+                return Ok(());
+            }
+        } else {
+            let _ = sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
+                .bind(&actual)
+                .bind(rid)
+                .execute(&state.pool)
+                .await;
+            chksum = actual;
         }
     }
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    if conn.native_prot {
+        // STR_PI: str myStr[META_STR_LEN];
+        let mut b = NativeBuf::new();
+        b.put_cstr(&chksum);
+        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
+    } else {
+        let out = format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(&chksum));
+        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
+    }
     Ok(())
+}
+
+/// SHA-256 of a replica as computed by its mover, in the iRODS `sha2:<base64>` spelling.
+async fn mover_checksum(state: &AppState, rid: Uuid, ppath: &str, murl: &str) -> Option<String> {
+    if murl.is_empty() {
+        return None;
+    }
+    let ticket = CapabilityTicket {
+        replica_id: rid,
+        op: TicketOp::Vault,
+        physical_path: ppath.to_string(),
+        max_bytes: 0,
+        mover_url: murl.to_string(),
+        exp: Utc::now().timestamp() + 120,
+    };
+    let tok = sign_payload(&ticket, &state.ctrl_sk).ok()?;
+    let resp = state
+        .http
+        .get(format!("{}/v1/vault/checksum", murl.trim_end_matches('/')))
+        .header("x-rods-ticket", tok)
+        .send()
+        .await
+        .ok()?;
+    let v = resp.json::<serde_json::Value>().await.ok()?;
+    let raw = hex::decode(v.get("sha256_hex")?.as_str()?).ok()?;
+    Some(format!("sha2:{}", B64.encode(raw)))
 }
 
 

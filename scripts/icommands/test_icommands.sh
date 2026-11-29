@@ -37,6 +37,63 @@ check "ils -r" "$T/a/b" ils -r "$T"
 check "iadmin lu" "^rods#tempZone" iadmin lu
 check "iadmin lr" "demoResc" iadmin lr
 check "iquest GenQuery1" "COLL_NAME = $T/a" iquest "select COLL_NAME where COLL_NAME = '$T/a'"
+check "imeta add -C" "" imeta add -C "$T/a" ck cv cu
+check "imeta ls -C" "value: cv" imeta ls -C "$T/a"
+check "imeta add -u" "" imeta add -u rods icmd_uk_$$ uv
+check "imeta ls -u" "icmd_uk_$$" imeta ls -u rods
+check "imeta rm -u" "" imeta rm -u rods icmd_uk_$$ uv
+check "imeta rm -C" "" imeta rm -C "$T/a" ck cv cu
+check "ichmod inherit" "" ichmod inherit "$T/a"
+check "ils -A inheritance" "Inheritance - Enabled" ils -A "$T/a"
+check "ichmod read public" "" ichmod read public "$T/a"
+check "irule inline" "^hello$" irule 'writeLine("stdout","hello")' null ruleExecOut
+printf 'main { writeLine("stdout", "x=*x"); }\nINPUT *x="abc"\nOUTPUT ruleExecOut\n' >"$WORK/t.r"
+check "irule -F with INPUT override" "^x=zz$" irule -F "$WORK/t.r" '*x="zz"'
+# Data transfer: in-message (< 32 MiB) and streamed (> 32 MiB) put/get, recursive, irsync.
+head -c 1000 /dev/urandom >"$WORK/small.bin"
+head -c 5M /dev/urandom >"$WORK/med.bin"
+head -c 40M /dev/urandom >"$WORK/big.bin"
+mkdir -p "$WORK/tree/sub"; echo a >"$WORK/tree/a.txt"; echo b >"$WORK/tree/sub/b.txt"
+check "iput small" "" iput "$WORK/small.bin" "$T/small.bin"
+check "iput medium -K" "" iput -K "$WORK/med.bin" "$T/med.bin"
+check "iput 40 MB -N 4" "" iput -N 4 "$WORK/big.bin" "$T/big.bin"
+check_fails "iput existing without -f" iput "$WORK/small.bin" "$T/small.bin"
+check "iput -f" "" iput -f "$WORK/small.bin" "$T/small.bin"
+check "iput -r" "" iput -r "$WORK/tree" "$T/tree"
+check "ils -l sizes" "41943040 .* big.bin" ils -l "$T"
+check "ils -L checksum" "sha2:" ils -L "$T/med.bin"
+for n in small med big; do
+  check "iget $n" "" iget -f "$T/$n.bin" "$WORK/$n.out"
+  check "iget $n content" "" cmp "$WORK/$n.bin" "$WORK/$n.out"
+done
+check "iget -K" "" iget -f -K "$T/med.bin" "$WORK/med.k"
+check "iget -r" "" iget -r -f "$T/tree" "$WORK/tree.out"
+check "iget -r content" "" diff -r "$WORK/tree" "$WORK/tree.out"
+check "irsync dir to coll" "" irsync -r "$WORK/tree" "i:$T/tree_rs"
+check "irsync coll to file" "" irsync "i:$T/med.bin" "$WORK/med.rs"
+check "irsync content" "" cmp "$WORK/med.bin" "$WORK/med.rs"
+check "ichksum" "sha2:" ichksum "$T/small.bin"
+check "ichksum -K" "" ichksum -K "$T/big.bin"
+check "imeta add -d" "" imeta add -d "$T/small.bin" k1 v1 u1
+check "imeta ls -d" "value: v1" imeta ls -d "$T/small.bin"
+check "ichmod read" "" ichmod read public "$T/small.bin"
+check "icp" "" icp "$T/small.bin" "$T/small_cp.bin"
+check "imv" "" imv "$T/small_cp.bin" "$T/a/small_mv.bin"
+check "irm -f object" "" irm -f "$T/a/small_mv.bin"
+check "irm to trash" "" irm "$T/med.bin"
+check "trash has it" "med.bin" ils -r /tempZone/trash/home/rods
+check_fails "irm collection without -r" irm "$T/tree"
+check "irm -r collection to trash" "" irm -r "$T/tree"
+check "irmtrash" "" irmtrash
+check_fails "trash emptied" bash -c "ils -r /tempZone/trash/home/rods | grep -q med.bin"
+U=icmd_u_$$
+check "iadmin mkuser" "" iadmin mkuser "$U" rodsuser
+check "iadmin moduser password" "" iadmin moduser "$U" password "pw-$U"
+check "iadmin lu user" "user_name: $U" iadmin lu "$U"
+check "iadmin rmuser" "" iadmin rmuser "$U"
+check_fails "iadmin rmuser unknown" iadmin rmuser "$U"
+check_fails "iadmin unsupported op is an error" iadmin mkzone "z$$" remote
+
 check "irm -r -f collection" "" irm -r -f "$T"
 check_fails "ils removed collection" ils "$T"
 

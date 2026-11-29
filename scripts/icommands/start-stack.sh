@@ -2,6 +2,7 @@
 # Start a fresh irods-ng stack (rods-mover + rods-ctrl, TLS on :1247, two posix resources
 # demoResc and resc2) for testing stock iCommands.
 # usage: start-stack.sh <workdir> <database_url> [bindir]
+# The rule engine runs with an empty ruleset (ICMD_RULESET_DIR overrides) for irule.
 # Writes <workdir>/certs/tls.crt (CA for clients) and <workdir>/irods_environment.json.
 set -euo pipefail
 W=$(realpath -m "$1"); DB=$2; BIN=${3:-$(dirname "$0")/../../target/release}; BIN=$(realpath "$BIN")
@@ -19,9 +20,14 @@ fi
 RODS_MOVER_BIND=127.0.0.1:18450 RODS_VAULT_ROOT="$W/vault" RODS_CTRL_PUBLIC_KEY_FILE="$W/creds/ctrl_public_key" \
   "$BIN/rods-mover" >"$W/logs/mover.log" 2>&1 &
 echo $! >"$W/mover.pid"
+RULESET=${ICMD_RULESET_DIR:-$W/ruleset}; mkdir -p "$RULESET"
+"${ICMD_PYTHON:-python3}" "$(dirname "$0")/../../crates/rods-rule-engine/server.py" --bind "unix://$W/sock/rule-engine.sock" \
+  --ctrl-url "unix://$W/sock/ctrl.sock" --workers 2 --ruleset-dir "$RULESET" >"$W/logs/rule_engine.log" 2>&1 &
+echo $! >"$W/rule_engine.pid"
+for _ in $(seq 1 150); do [ -S "$W/sock/rule-engine.sock" ] && break; sleep 0.1; done
 RODS_CTRL_BIND=127.0.0.1:18088 RODS_IRODS_BIND=0.0.0.0:1247 \
 RODS_IRODS_TLS_CERT="$W/certs/tls.crt" RODS_IRODS_TLS_KEY="$W/creds/tls.key" \
-RODS_MOVER_PUBLIC_KEY_FILE="$W/creds/mover_public_key" RODS_INTERNAL_UDS="$W/sock/ctrl.sock" \
+RODS_MOVER_PUBLIC_KEY_FILE="$W/creds/mover_public_key" RODS_INTERNAL_UDS="$W/sock/ctrl.sock" RODS_RULE_ENGINE_URL="unix://$W/sock/rule-engine.sock" \
 RODS_ZONE_NAME=tempZone RODS_ADMIN_USER=rods RUST_LOG=${RUST_LOG:-info} \
   "$BIN/rods-ctrl" serve >"$W/logs/ctrl.log" 2>&1 &
 echo $! >"$W/ctrl.pid"

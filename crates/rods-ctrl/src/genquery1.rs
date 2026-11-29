@@ -182,6 +182,10 @@ pub fn lookup_col_by_id(id: i32) -> Option<ColMeta> {
         1005 => ColMeta { id, name: "RULE_EXEC_TIME", table: RuleExec, sql_expr: "re.exe_time", is_numeric: false },
         1006 => ColMeta { id, name: "RULE_EXEC_FREQUENCY", table: RuleExec, sql_expr: "re.exe_frequency", is_numeric: false },
         1007 => ColMeta { id, name: "RULE_EXEC_PRIORITY", table: RuleExec, sql_expr: "re.priority", is_numeric: false },
+        // iRODS COL_DATA_USER_NAME/ZONE: the user an ACL entry names (ils -A / ils -L on
+        // iCommands 4.3 query these).
+        1310 => ColMeta { id, name: "DATA_USER_NAME", table: DataAcl, sql_expr: "dau.name", is_numeric: false },
+        1311 => ColMeta { id, name: "DATA_ZONE_NAME", table: DataAcl, sql_expr: "(SELECT dauz.name FROM zones dauz WHERE dauz.zone_id = dau.zone_id)", is_numeric: false },
         1008 => ColMeta { id, name: "RULE_EXEC_ESTIMATED_EXE_TIME", table: RuleExec, sql_expr: "re.estimated_exe_time", is_numeric: false },
         1009 => ColMeta { id, name: "RULE_EXEC_NOTIFICATION_ADDR", table: RuleExec, sql_expr: "re.notification_addr", is_numeric: false },
         1010 => ColMeta { id, name: "RULE_EXEC_LAST_EXE_TIME", table: RuleExec, sql_expr: "re.last_exe_time", is_numeric: false },
@@ -288,6 +292,8 @@ pub fn lookup_col_id_by_name(name: &str) -> Option<i32> {
         "DATA_ACCESS_USER_ID" => 703,
         "DATA_ACCESS_DATA_ID" => 704,
         "DATA_ACCESS_USER_NAME" => 705,
+        "DATA_USER_NAME" => 1310,
+        "DATA_ZONE_NAME" => 1311,
         "COLL_ACCESS_TYPE" => 710,
         "COLL_ACCESS_NAME" => 711,
         "COLL_TOKEN_NAMESPACE" => 712,
@@ -296,6 +302,7 @@ pub fn lookup_col_id_by_name(name: &str) -> Option<i32> {
         "COLL_ACCESS_USER_NAME" => 715,
         "COLL_USER_NAME" => 1300,
         "COLL_USER_ZONE" => 1301,
+        "COLL_ZONE_NAME" => 1301,
         "USER_GROUP_ID" => 900,
         "USER_GROUP_NAME" => 901,
         "RULE_EXEC_ID" => 1000,

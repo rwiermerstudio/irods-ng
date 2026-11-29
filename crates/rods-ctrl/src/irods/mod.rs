@@ -7,6 +7,8 @@ mod coll;
 mod data_obj;
 mod obf;
 mod query;
+mod transfer;
+mod trash;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -37,6 +39,9 @@ use crate::AppState;
 // Standard iRODS API numbers
 const DATA_OBJ_CREATE_AN: i32 = 601;
 const DATA_OBJ_OPEN_AN: i32 = 602;
+const DATA_OBJ_PUT_AN: i32 = 606;
+const DATA_OBJ_GET_AN: i32 = 608;
+const OPR_COMPLETE_AN: i32 = 626;
 const DATA_OBJ_COPY_OLD_AN: i32 = 613;
 const DATA_OBJ_UNLINK_AN: i32 = 615;
 const EXEC_MY_RULE_AN: i32 = 625;
@@ -74,7 +79,13 @@ const CAT_INVALID_USER: i32 = -827000;
 const CAT_NO_ACCESS_PERMISSION: i32 = -818000;
 const CAT_INSUFFICIENT_PRIVILEGE_LEVEL: i32 = -830000;
 const OBJ_PATH_DOES_NOT_EXIST: i32 = -310000;
+const CAT_INVALID_ARGUMENT: i32 = -816000;
+const CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME: i32 = -809000;
+const CAT_COLLECTION_NOT_EMPTY: i32 = -821000;
+const USER_CHKSUM_MISMATCH: i32 = -314000;
+const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
 const SYS_INTERNAL_ERR: i32 = -154000;
+const SYS_NOT_SUPPORTED: i32 = -169000;
 const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
 
 pub(super) const MAX_OPEN_FILES: usize = 256;
@@ -99,6 +110,8 @@ pub(super) struct OpenFile {
     pub dirty: bool,
     pub upload_ticket: Option<String>,
     pub download_ticket: Option<String>,
+    /// `iput -K`: the client's checksum, compared with the replica's on close.
+    pub verify_chksum: Option<String>,
 }
 
 pub(super) struct QueryCursor {
@@ -473,7 +486,7 @@ async fn handle_connection(
                 query::handle_gen_query(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             EXEC_MY_RULE_AN => {
-                query::handle_exec_rule(&mut stream, &state, &conn, &req.main_msg).await?;
+                query::handle_exec_rule(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             OBJ_STAT_AN => {
                 data_obj::handle_obj_stat(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
@@ -494,6 +507,15 @@ async fn handle_connection(
                     &req.main_bytes,
                 )
                 .await?;
+            }
+            DATA_OBJ_PUT_AN => {
+                transfer::handle_data_obj_put(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, &req.bs).await?;
+            }
+            DATA_OBJ_GET_AN => {
+                transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            OPR_COMPLETE_AN => {
+                transfer::handle_opr_complete(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             DATA_OBJ_READ_AN => {
                 data_obj::handle_data_obj_read(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
@@ -517,7 +539,7 @@ async fn handle_connection(
                 data_obj::handle_data_obj_truncate(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             DATA_OBJ_CHKSUM_AN => {
-                data_obj::handle_data_obj_chksum(&mut stream, &state, &conn, &req.main_msg).await?;
+                data_obj::handle_data_obj_chksum(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             DATA_OBJ_COPY_AN | DATA_OBJ_COPY_OLD_AN => {
                 data_obj::handle_data_obj_copy(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
@@ -532,10 +554,10 @@ async fn handle_connection(
                 coll::handle_close_collection(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             MOD_AVU_METADATA_AN => {
-                query::handle_mod_avu(&mut stream, &state, &conn, &req.main_msg).await?;
+                query::handle_mod_avu(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             MOD_ACCESS_CONTROL_AN => {
-                query::handle_mod_acl(&mut stream, &state, &conn, &req.main_msg).await?;
+                query::handle_mod_acl(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             GENERAL_ADMIN_AN => {
                 query::handle_general_admin(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
@@ -621,6 +643,8 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         AUTH_RESPONSE_AN => Some(("auth", "auth.native", "AUTH_RESPONSE_AN", false)),
         DATA_OBJ_CREATE_AN => Some(("data", "data.create", "DATA_OBJ_CREATE_AN", false)),
         DATA_OBJ_OPEN_AN => Some(("data", "data.open", "DATA_OBJ_OPEN_AN", true)),
+        DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
+        DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
         DATA_OBJ_UNLINK_AN => Some(("data", "data.delete", "DATA_OBJ_UNLINK_AN", false)),
         DATA_OBJ_RENAME_AN => Some(("data", "data.move", "DATA_OBJ_RENAME_AN", false)),
@@ -685,6 +709,15 @@ async fn write_api_err(
     } else {
         let err = build_rerror_xml(code, msg);
         write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await
+    }
+}
+
+/// An API reply with status 0 and no body, in the session's protocol.
+async fn write_api_ok(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
+    if conn.native_prot {
+        write_msg_bytes(stream, "RODS_API_REPLY", 0, &[], &[], &[]).await
+    } else {
+        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await
     }
 }
 

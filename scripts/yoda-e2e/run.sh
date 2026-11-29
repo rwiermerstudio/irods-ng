@@ -26,7 +26,8 @@
 #   YODA_RULESET_REPO/REF  default UtrechtUniversity/yoda-ruleset @ development
 #   YODA_PORTAL_REPO/REF   default UtrechtUniversity/yoda-portal  @ development
 #   YODA_ANSIBLE_REPO/REF  default UtrechtUniversity/yoda @ development (test data files)
-#   IRODS_PORT PORTAL_PORT CTRL_PORT MOVER_PORT
+#   YODA_WEB_MOCK_REPO/REF default UtrechtUniversity/yoda-web-mock @ development (DataCite mock)
+#   IRODS_PORT PORTAL_PORT CTRL_PORT MOVER_PORT DATACITE_PORT EUS_PORT
 #   YODA_API_SUITE=1       also run Yoda's own tests/features/api suite
 #   YODA_API_FEATURES      space separated feature files for that suite
 #   KEEP_RUNNING=1         leave the stack up after the tests (Ctrl-C to stop)
@@ -53,6 +54,8 @@ IRODS_PORT="${IRODS_PORT:-1247}"
 PORTAL_PORT="${PORTAL_PORT:-8443}"
 CTRL_PORT="${CTRL_PORT:-18088}"
 MOVER_PORT="${MOVER_PORT:-18450}"
+DATACITE_PORT="${DATACITE_PORT:-8444}"
+EUS_PORT="${EUS_PORT:-8445}"
 ZONE=tempZone
 ADMIN_PW="${ADMIN_PW:-rods_e2e_admin}"
 TEST_PW=test
@@ -63,6 +66,8 @@ YODA_PORTAL_REPO="${YODA_PORTAL_REPO:-https://github.com/UtrechtUniversity/yoda-
 YODA_PORTAL_REF="${YODA_PORTAL_REF:-development}"
 YODA_ANSIBLE_REPO="${YODA_ANSIBLE_REPO:-https://github.com/UtrechtUniversity/yoda.git}"
 YODA_ANSIBLE_REF="${YODA_ANSIBLE_REF:-development}"
+YODA_WEB_MOCK_REPO="${YODA_WEB_MOCK_REPO:-https://github.com/UtrechtUniversity/yoda-web-mock.git}"
+YODA_WEB_MOCK_REF="${YODA_WEB_MOCK_REF:-development}"
 REPORT="${REPORT:-$WORK/report.md}"
 
 log() { printf '\n=== %s\n' "$*"; }
@@ -70,7 +75,7 @@ log() { printf '\n=== %s\n' "$*"; }
 # --- Runtime dirs ------------------------------------------------------------
 RT="$WORK/run"
 rm -rf "$RT"
-mkdir -p "$RT"/{creds,sock,vault,staging,logs,certs,portal-sessions,portal-config,monitor,home,bin,pregenerated}
+mkdir -p "$RT"/{creds,sock,vault,staging,logs,certs,portal-sessions,portal-config,monitor,home,bin,pregenerated,public,public-host-bin}
 chmod 0700 "$RT/creds"
 mkdir -p "$YODA_SRC"
 LOGS="$RT/logs"
@@ -111,7 +116,8 @@ log "Fetching stock Yoda sources"
 RULESET_REV="$(checkout "$YODA_RULESET_REPO" "$YODA_RULESET_REF" "$YODA_SRC/yoda-ruleset")"
 PORTAL_REV="$(checkout "$YODA_PORTAL_REPO" "$YODA_PORTAL_REF" "$YODA_SRC/yoda-portal")"
 ANSIBLE_REV="$(checkout "$YODA_ANSIBLE_REPO" "$YODA_ANSIBLE_REF" "$YODA_SRC/yoda")"
-echo "yoda-ruleset $RULESET_REV, yoda-portal $PORTAL_REV, yoda (ansible) $ANSIBLE_REV"
+WEB_MOCK_REV="$(checkout "$YODA_WEB_MOCK_REPO" "$YODA_WEB_MOCK_REF" "$YODA_SRC/yoda-web-mock")"
+echo "yoda-ruleset $RULESET_REV, yoda-portal $PORTAL_REV, yoda (ansible) $ANSIBLE_REV, yoda-web-mock $WEB_MOCK_REV"
 # Guard: the Yoda code itself must stay unmodified. Configuration files that
 # a Yoda deployment generates (rules_uu.cfg, flask.cfg) are untracked.
 for d in yoda-ruleset yoda-portal; do
@@ -208,6 +214,15 @@ vault_copy_multithread_enabled = 'true'
 text_file_extensions           = 'txt json csv md'
 pregenerated_data_dir          = '$PREGEN_DIR'
 yoda_portal_fqdn               = 'localhost'
+datacite_rest_api_url          = 'https://localhost:$DATACITE_PORT'
+datacite_username              = 'PLACEHOLDER'
+datacite_password              = 'PLACEHOLDER'
+datacite_publisher             = 'Yoda development team'
+datacite_tls_verify            = 'false'
+eus_api_fqdn                   = 'localhost'
+eus_api_port                   = '$EUS_PORT'
+eus_api_secret                 = 'PLACEHOLDER'
+eus_api_tls_verify             = 'false'
 CFG
 
 # --- Services ----------------------------------------------------------------
@@ -255,6 +270,34 @@ if [ "$(readlink -f /etc/irods/yoda-ruleset 2>/dev/null)" != "$RULESET_REAL" ]; 
   fi
 fi
 
+# An iRODS server has /var/lib/irods/log; Yoda's publication troubleshooting writes
+# troubleshoot_publications.log there.
+{ mkdir -p /var/lib/irods/log; } 2>/dev/null || { sudo -n mkdir -p /var/lib/irods/log && sudo -n chown "$(id -u)" /var/lib/irods/log; } 2>/dev/null \
+  || echo "WARN: cannot create /var/lib/irods/log; publication troubleshooting will fail"
+[ -w /var/lib/irods/log ] || echo "WARN: /var/lib/irods/log is not writable; publication troubleshooting will fail"
+
+# Yoda's public server (landing pages, MOAI metadata). securecopy.sh pushes files there
+# with `ssh inbox@<public_host> mkdir -p` and `scp`, which on a Yoda development VM
+# reach the "combined" host. This test has no SSH server; these stand-ins perform the
+# same operations on a local directory ($RT/public stands for the public host's /).
+cat >"$RT/public-host-bin/ssh" <<'SH'
+#!/usr/bin/env bash
+# ssh inbox@host <command...>: run mkdir/chmod under $YODA_PUBLIC_ROOT.
+shift
+set -- $*
+cmd=$1; shift
+args=()
+for a in "$@"; do case "$a" in /*) args+=("$YODA_PUBLIC_ROOT$a");; *) args+=("$a");; esac; done
+case "$cmd" in mkdir|chmod) exec "$cmd" "${args[@]}";; *) echo "public host stand-in: $cmd not supported" >&2; exit 1;; esac
+SH
+cat >"$RT/public-host-bin/scp" <<'SH'
+#!/usr/bin/env bash
+# scp <local> inbox@host:<path>
+exec cp "$1" "$YODA_PUBLIC_ROOT${2#*:}"
+SH
+chmod 0755 "$RT/public-host-bin/ssh" "$RT/public-host-bin/scp"
+
+PATH="$RT/public-host-bin:$PATH" YODA_PUBLIC_ROOT="$RT/public" \
 RODS_EXEC_CMD_BIN="$EXEC_BIN" \
 "$YODA_SRC/venv-rules/bin/python" "$REPO/crates/rods-rule-engine/server.py" \
   --bind "unix://$RULE_UDS" \
@@ -318,6 +361,12 @@ log "Provisioning Yoda (system collections, schemas, test users, groups, data)"
   --ruleset "$YODA_SRC/yoda-ruleset" --ansible "$YODA_SRC/yoda" --ctrl-url "http://127.0.0.1:$CTRL_PORT" \
   --issues-file "$WORK/provision-issues.json" \
   2>&1 | tee "$LOGS/provision.log"
+
+# yoda_test role, run-revision-job.yml: the stock revision job (irule uuRevisionBatch).
+log "Running the revision job (tools/async-data-revision.py)"
+"$YODA_SRC/venv-portal/bin/python" "$YODA_SRC/yoda-ruleset/tools/async-data-revision.py" \
+  >"$LOGS/revision-job.log" 2>&1 || echo "WARNING: revision job failed (exit $?)"
+cat "$LOGS/revision-job.log"
 
 # --- Yoda portal (flask.cfg as rendered by Ansible's flask.cfg.j2) ------------------
 log "Starting yoda-portal"
@@ -401,6 +450,25 @@ PIDS+=($PORTAL_PID)
 wait_port "$PORTAL_PORT" yoda-portal $PORTAL_PID
 
 PORTAL_URL="https://localhost:$PORTAL_PORT"
+
+# DataCite: the stock Yoda web mock, as the yoda_web_mock_datacite role deploys it.
+(
+  cd "$YODA_SRC/yoda-web-mock"
+  MOCK_TYPE=datacite LOGFILE="$LOGS/mock-datacite.log" \
+  exec "$YODA_SRC/venv-portal/bin/gunicorn" -w 1 --threads 4 \
+    --certfile "$RT/certs/server.crt" --keyfile "$RT/certs/server.key" \
+    -b "127.0.0.1:$DATACITE_PORT" "yoda_web_mock.app:create_app()"
+) >"$LOGS/datacite-mock.log" 2>&1 &
+PIDS+=($!)
+wait_port "$DATACITE_PORT" datacite-mock
+
+# External User Service API: a stand-in (scripts/yoda-e2e/eus_mock.py) that accepts
+# user provisioning requests like the real service.
+"$YODA_SRC/venv-portal/bin/gunicorn" -w 1 --chdir "$HERE" \
+  --certfile "$RT/certs/server.crt" --keyfile "$RT/certs/server.key" \
+  -b "127.0.0.1:$EUS_PORT" eus_mock:app >"$LOGS/eus-mock.log" 2>&1 &
+PIDS+=($!)
+wait_port "$EUS_PORT" eus-mock
 cat >"$RT/environment.json" <<EOF
 {
   "url": "$PORTAL_URL",
@@ -426,15 +494,16 @@ YODA_E2E_CA="$RT/certs/server.crt" "$YODA_SRC/venv-portal/bin/python" "$HERE/tes
 if [ "${YODA_API_SUITE:-0}" = 1 ]; then
   log "Running Yoda's own API test suite (yoda-ruleset/tests/features/api)"
   # Yoda's API tests are pytest-bdd step modules (step_defs/api/test_api_<feature>.py).
-  # Deposit, datarequest, tokens, archive, notifications and deaccession need services
+  # Alphabetical, as pytest collects them in Yoda CI (later features use data that
+  # earlier ones create). Deposit, datarequest, tokens, archive, notifications and deaccession need services
   # this stack does not run (DataCite, mail, SRAM, archive); they are skipped here.
-  FEATURES="${YODA_API_FEATURES:-ping browse research folder meta meta_form group vault provenance resources revisions schema search settings fileviewer}"
+  FEATURES="${YODA_API_FEATURES:-browse fileviewer folder group meta meta_form ping provenance research resources revisions schema search settings vault}"
   TESTS=()
   for f in $FEATURES; do TESTS+=("step_defs/api/test_api_$f.py"); done
-  # Yoda's Ansible installs copy-to-vault.r as a cron job (every minute); the suite's
-  # "folder secured" scenarios depend on it.
+  # Yoda's Ansible installs copy-to-vault.r and process-publication.r as cron jobs
+  # (every minute); the suite's "folder secured" and "published" scenarios depend on them.
   "$YODA_SRC/venv-portal/bin/python" "$HERE/cron.py" --env-file "$HOME/.irods/irods_environment.json" \
-    --password "$ADMIN_PW" --ruleset "$YODA_SRC/yoda-ruleset" --interval 20 copy-to-vault.r \
+    --password "$ADMIN_PW" --ruleset "$YODA_SRC/yoda-ruleset" --interval 20 copy-to-vault.r process-publication.r \
     >"$LOGS/cron.log" 2>&1 &
   CRON_PID=$!
   PIDS+=($CRON_PID)

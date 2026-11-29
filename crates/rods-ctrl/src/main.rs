@@ -2434,6 +2434,9 @@ async fn main() -> Result<()> {
                     .route("/v1/query", post(query::execute_query))
                     .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                     .route("/v1/internal/msi", post(internal_api::internal_msi))
+                    // msiDataObjCopy/msiDataObjWrite carry whole objects (base64) in
+                    // the body; axum's 2 MiB default would reject anything larger.
+                    .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
                     .layer(axum::Extension(internal_api::UdsPeerTrusted(true)))
                     .with_state(state.clone());
                 info!(uds = %uds_path, allowed_uid, "starting rods-ctrl internal UDS listener (SO_PEERCRED auth)");
@@ -2549,6 +2552,7 @@ async fn main() -> Result<()> {
                 .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
                 .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
                 .route("/v1/internal/msi", post(internal_api::internal_msi))
+                .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
                 .layer(middleware::from_fn_with_state(
                     state.clone(),
                     audit_http_middleware,

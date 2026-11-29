@@ -102,7 +102,7 @@ pub fn lookup_col_by_id(id: i32) -> Option<ColMeta> {
         412 => ColMeta { id, name: "DATA_OWNER_ZONE", table: DataObjects, sql_expr: "do_z.name", is_numeric: false },
         413 => ColMeta { id, name: "DATA_REPL_STATUS", table: Replicas, sql_expr: "CASE rep.status WHEN 'good' THEN '1' WHEN 'intermediate' THEN '2' WHEN 'write_locked' THEN '4' ELSE '0' END", is_numeric: false },
         414 => ColMeta { id, name: "DATA_STATUS", table: Replicas, sql_expr: "''", is_numeric: false },
-        415 => ColMeta { id, name: "DATA_CHECKSUM", table: Replicas, sql_expr: "COALESCE(rep.checksum, '')", is_numeric: false },
+        415 => ColMeta { id, name: "DATA_CHECKSUM", table: Replicas, sql_expr: "irods_checksum(rep.checksum)", is_numeric: false },
         416 => ColMeta { id, name: "DATA_EXPIRY", table: Replicas, sql_expr: "rep.expiry_ts", is_numeric: false },
         417 => ColMeta { id, name: "DATA_MAP_ID", table: Replicas, sql_expr: "'0'", is_numeric: false },
         418 => ColMeta { id, name: "DATA_COMMENTS", table: DataObjects, sql_expr: "d.comment", is_numeric: false },
@@ -341,6 +341,34 @@ pub struct GenQuery1Resp {
     pub has_more: bool,
 }
 
+/// Split a condition string on `||` / `&&` outside single quotes. Each part carries
+/// the operator that precedes it (the first part gets "").
+fn split_compound(s: &str) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut op: &'static str = "";
+    let mut in_q = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\'' {
+            in_q = !in_q;
+        } else if !in_q && i + 1 < chars.len() && ((c == '|' && chars[i + 1] == '|') || (c == '&' && chars[i + 1] == '&')) {
+            out.push((op, cur.trim().to_string()));
+            cur.clear();
+            op = if c == '|' { "||" } else { "&&" };
+            i += 2;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    out.push((op, cur.trim().to_string()));
+    out.retain(|(_, p)| !p.is_empty());
+    out
+}
+
 /// Parse a GenQuery1 condition string like `= 'foo'`, `!= 'bar'`, `like 'a%'`, `in ('x','y')`, `n= '5'`, `> '10'`, `between 'a' 'b'`.
 fn parse_cond_expr(
     col: ColMeta,
@@ -353,7 +381,20 @@ fn parse_cond_expr(
         return Ok("TRUE".into());
     }
 
-    // Handle compound `&&` or `||` if present inside a single condition string
+    // Compound conditions on one column: `like 'a%' || like 'b%'`, `>= '1' && <= '5'`.
+    let parts = split_compound(s);
+    if parts.len() > 1 {
+        let mut sql = String::from("(");
+        for (i, (op, part)) in parts.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(if *op == "||" { " OR " } else { " AND " });
+            }
+            sql.push_str(&parse_cond_expr(col, part, upper_case, params)?);
+        }
+        sql.push(')');
+        return Ok(sql);
+    }
+
     let lhs = if upper_case && !col.is_numeric {
         format!("UPPER({})", col.sql_expr)
     } else {
@@ -847,4 +888,24 @@ pub async fn execute_genquery1(
         total_row_count,
         has_more,
     })
+}
+
+#[cfg(test)]
+mod compound_cond_tests {
+    use super::split_compound;
+
+    #[test]
+    fn splits_or_and_outside_quotes() {
+        let p = split_compound("LIKE 'research-%' || LIKE 'a||b%'  || LIKE 'grp-%' ");
+        assert_eq!(
+            p,
+            vec![
+                ("", "LIKE 'research-%'".to_string()),
+                ("||", "LIKE 'a||b%'".to_string()),
+                ("||", "LIKE 'grp-%'".to_string()),
+            ]
+        );
+        assert_eq!(split_compound(">= '1' && <= '5'").len(), 2);
+        assert_eq!(split_compound("= 'x'").len(), 1);
+    }
 }

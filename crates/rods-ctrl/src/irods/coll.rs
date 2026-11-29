@@ -280,7 +280,7 @@ pub(super) async fn handle_open_collection(
     let obj_rows = if claims.is_admin {
         sqlx::query(
             "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text), u.name, \
-                    COALESCE(rep.size_bytes, 0), COALESCE(rep.checksum, ''), \
+                    COALESCE(rep.size_bytes, 0), irods_checksum(rep.checksum), \
                     COALESCE(res.name, ''), COALESCE(rep.physical_path, ''), \
                     EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
              FROM data_objects d \
@@ -299,7 +299,7 @@ pub(super) async fn handle_open_collection(
     } else {
         sqlx::query(
             "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text), u.name, \
-                    COALESCE(rep.size_bytes, 0), COALESCE(rep.checksum, ''), \
+                    COALESCE(rep.size_bytes, 0), irods_checksum(rep.checksum), \
                     COALESCE(res.name, ''), COALESCE(rep.physical_path, ''), \
                     EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
              FROM data_objects d \

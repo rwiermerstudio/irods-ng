@@ -274,6 +274,11 @@ def main() -> int:
         soft("mkgroup public", s.groups.create, "public")
         soft("atg public rods", s.groups.addmember, "public", "rods")
     probe_rule_params(s)
+    # irods_icat role: the anonymous user (published data, anonymous davrods) with
+    # read access on /<zone>/home.
+    if not soft("lu anonymous", lambda: [r for r in s.query(User.name).filter(User.name == "anonymous")]):
+        soft("mkuser anonymous", s.users.create, "anonymous", "rodsuser")
+    soft("ichmod -M read anonymous home", acl, s, "read", "anonymous", f"/{zone}/home", False, True)
 
     # ---- yoda_rulesets role ---------------------------------------------------
     print("yoda_rulesets: privilege groups (tools/group-manager-setup.sh)", flush=True)
@@ -310,7 +315,7 @@ def main() -> int:
         soft(f"schema {name}", put_tree, s, src, dst, resc)
         soft(f"ichmod inherit {dst}", acl, s, "inherit", "", dst)
         soft(f"ichmod read public {dst}", acl, s, "read", "public", dst)
-        soft(f"avu {dst}", set_coll_avu, s, dst, "org_schema_user_selectable", "true")
+        soft(f"avu {dst}", set_coll_avu, s, dst, "org_schema_user_selectable", "True")
     soft("ichmod read public schemas", acl, s, "read", "public", f"/{zone}/yoda/schemas")
     step(f"{len(schemas)} schemas + default (= default-3)")
 
@@ -360,6 +365,15 @@ def main() -> int:
         still = [u["name"] for u in bad if not can_login(args.env_file, u["name"], u["password"])]
         if still:
             FAILURES.append(f"PAM login still fails for {', '.join(still)}")
+    # install-users-development.yml: OIDC and external (EUS) test users exist in iRODS
+    # only (no password; they log in through OIDC / the external user service).
+    extra = defaults.get("oidc_test_users", []) + defaults.get("eus_test_users", [])
+    for u in extra:
+        if not soft(f"lu {u['name']}", lambda n=u["name"]: [r for r in s.query(User.name).filter(User.name == n)]):
+            soft(f"mkuser {u['name']}", s.users.create, u["name"], u["type"])
+        soft(f"moduser {u['name']} type", s.users.modify, u["name"], "type", u["type"])
+    if extra:
+        step(", ".join(u["name"] for u in extra))
     # Stock iRODS adds every new user to `public` on mkuser.
     pub = {m.name for m in soft("lg public", lambda: s.groups.get("public").members) or []}
     missing = [u["name"] for u in users if u["name"] not in pub]
@@ -422,7 +436,7 @@ def main() -> int:
     add_member = ("a { uuGroupUserAdd(*groupName, *user, *status, *message); "
                   "uuGroupUserChangeRole(*groupName, *user, *role, *status, *message); "
                   "writeLine('stdout', '*status *message'); }")
-    members = [m for m in defaults["test_group_users"] if "@" not in m["user"]]
+    members = defaults["test_group_users"]
     for m in members:
         out = soft(f"member {m['groupName']} {m['user']}", run_rule, s, add_member,
                    {"*groupName": m["groupName"], "*user": m["user"], "*role": m["role"]})
@@ -439,6 +453,8 @@ def main() -> int:
     for fn in ("creatures.json", "image.txt", "large-file.html", "lorem.txt", "SIPI_Jelly_Beans_4.1.07.tiff"):
         soft(f"iput {fn}", s.data_objects.put, os.path.join(test_files, fn),
              f"/{zone}/home/research-initial/testdata/{fn}", **{"forceFlag": "", "destRescName": resc})
+    soft("iput -r intake_testset_initial", put_tree, s, os.path.join(test_files, "intake_testset_initial"),
+         f"/{zone}/home/grp-intake-initial/intake_testset_initial", resc)
     soft("iput teclab-0/yoda-metadata.json", s.data_objects.put, os.path.join(test_files, "yoda-metadata.json"),
          f"/{zone}/home/research-teclab-0/yoda-metadata.json", **{"forceFlag": "", "destRescName": resc})
 

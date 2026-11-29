@@ -324,7 +324,8 @@ pub fn lookup_column(name: &str) -> Option<ColumnSpec> {
         },
         "USER_TYPE" => ColumnSpec {
             name: "USER_TYPE",
-            sql_expr: "u.kind".into(),
+            // iRODS spelling, as GenQuery1 reports it.
+            sql_expr: "(CASE u.kind WHEN 'admin' THEN 'rodsadmin' WHEN 'group' THEN 'rodsgroup' ELSE 'rodsuser' END)".into(),
             col_type: Text,
             requires: &[Principals],
         },

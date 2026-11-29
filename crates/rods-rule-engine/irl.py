@@ -215,6 +215,21 @@ class Parser:
         if self.peek().kind == "IDENT" and self.peek().val == "rule":
             self.next()
         if self.peek().kind == "OP" and self.peek().val == "{":
+            # python-irodsclient sends a rule file's text as `@external rule { <text> }`.
+            # When <text> holds rule definitions, it is a rule file: run the first one.
+            saved = self.i
+            self.next()
+            if self._at_rule_def():
+                defs: List[RuleDef] = []
+                while not (self.peek().kind == "OP" and self.peek().val == "}") and self.peek().kind != "EOF":
+                    if self._at_rule_def():
+                        defs.extend(self._split_on_alternatives(self.parse_rule_def()))
+                    else:
+                        self.next()  # `input null`, `output ruleExecOut`
+                defs = [d for d in defs if d.name.lower() not in ("input", "output")]
+                if defs:
+                    return ("rule_file", defs)
+            self.i = saved
             return self.parse_block()
         if self._at_rule_def():
             # A rule file (`irule -F file.r`): one or more rule definitions. Like stock

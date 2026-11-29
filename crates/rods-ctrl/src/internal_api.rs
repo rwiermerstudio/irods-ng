@@ -281,7 +281,7 @@ pub async fn internal_msi(
                 if let Some(row) = sqlx::query(
                     "SELECT COALESCE(d.legacy_id::text, d.object_id::text), u.name, z.name, \
                             COALESCE((SELECT r.size_bytes FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), 0), \
-                            COALESCE((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), ''), \
+                            irods_checksum((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1)), \
                             EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
                      FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
                      JOIN principals u ON u.principal_id = d.owner_id JOIN zones z ON z.zone_id = u.zone_id \
@@ -680,7 +680,7 @@ pub async fn internal_msi(
             let ticket = CapabilityTicket {
                 replica_id: rid,
                 op: TicketOp::Upload,
-                physical_path: ppath,
+                physical_path: ppath.clone(),
                 max_bytes: (data.len() as u64).max(1) + 1024,
                 mover_url: murl.clone(),
                 exp: Utc::now().timestamp() + 120,
@@ -716,6 +716,38 @@ pub async fn internal_msi(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            // A write from a rule (msiDataObjWrite/Close, msiDataObjCopy) modifies the
+            // replica like any other write: iRODS fires pep_resource_modified_post (Yoda
+            // ingests yoda-metadata.json and schedules revisions there). Fired in the
+            // background so the rule that is writing does not wait on a nested rule call.
+            let resc_name: String = sqlx::query_scalar(
+                "SELECT res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.replica_id = $1",
+            )
+            .bind(rid)
+            .fetch_optional(&state.pool)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            let pep_ctx = crate::pep::PepContext {
+                client_user: claims.username.clone(),
+                client_zone: claims.zone_name.clone(),
+                proxy_user: claims.username.clone(),
+                proxy_zone: claims.zone_name.clone(),
+                is_admin: claims.is_admin,
+                session_token: rods_core::sign_payload(&claims, &state.ctrl_sk).unwrap_or_default(),
+                obj_path: path.trim_end_matches('/').to_string(),
+                physical_path: ppath.clone(),
+                resc_name,
+                data_size: data.len() as i64,
+                ..Default::default()
+            };
+            let st = state.clone();
+            tokio::spawn(async move {
+                st.pep
+                    .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
+                    .await;
+            });
             Ok(Json(InternalMsiResp {
                 status: 0,
                 data: serde_json::json!({ "bytes_written": data.len() }),

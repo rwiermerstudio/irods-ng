@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import http.server
 import importlib
@@ -18,6 +19,7 @@ import re
 import shlex
 import socketserver
 import subprocess
+import tempfile
 import sys
 import threading
 import time
@@ -505,7 +507,9 @@ class Callback:
         r = self._msi_rpc("read_object", {"path": str(src)})
         if r["status"] != 0:
             return self._err(r["status"], src, dst, opts, r["status"])
-        self._msi_rpc("write_object", {"path": str(dst), "content_b64": r["data"].get("content_b64", "")})
+        w = self._msi_rpc("write_object", {"path": str(dst), "content_b64": r["data"].get("content_b64", "")})
+        if w["status"] != 0:
+            return self._err(w["status"], src, dst, opts, w["status"])
         return self._ok(src, dst, opts, 0)
 
     def msiDataObjChksum(self, path: str, opts: str = "", out_chksum: str = "") -> Dict[str, Any]:
@@ -841,6 +845,13 @@ class Callback:
     def acCreateCollByAdmin(self, parent: str, child: str) -> Dict[str, Any]:
         path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
         self._msi_rpc("coll_create", {"path": path, "recursive": True}, as_admin=True)
+        # msiCreateCollByAdmin registers the collection with the child user as its
+        # owner (that is how a user or group comes to own its home collection).
+        self._msi_rpc(
+            "set_acl",
+            {"path": path, "principal": str(child), "permission": "own", "recursive": False},
+            as_admin=True,
+        )
         return self._ok(parent, child)
 
     def acDeleteCollByAdminIfPresent(self, parent: str, child: str) -> Dict[str, Any]:
@@ -871,6 +882,19 @@ class Callback:
             res_out = {"stdout": "", "stderr": f"msiExecCmd: {cmd_name} not found", "returncode": 127}
             return self._err(-1, cmd, args, host, hint, use_vault, res_out)
         argv = [script_path] + (shlex.split(str(args)) if str(args).strip() else [])
+        # hintPath + addPathToArgv=1: iRODS puts the physical path of the hintPath
+        # object in front of the arguments (securecopy.sh copies that file). Replicas
+        # live behind a mover here, so the script gets a local copy instead.
+        tmp_path = None
+        if str(hint).strip() and str(use_vault).strip() not in ("", "0"):
+            r = self._msi_rpc("read_object", {"path": str(hint)})
+            if r["status"] != 0:
+                res_out = {"stdout": "", "stderr": f"msiExecCmd: cannot read {hint}", "returncode": -1}
+                return self._err(r["status"], cmd, args, host, hint, use_vault, res_out)
+            fd, tmp_path = tempfile.mkstemp(prefix="msiExecCmd-", suffix="-" + os.path.basename(str(hint)))
+            with os.fdopen(fd, "wb") as f:
+                f.write(base64.b64decode(r["data"].get("content_b64", "")))
+            argv.insert(1, tmp_path)
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)
             res_out = {"stdout": proc.stdout, "stderr": proc.stderr, "returncode": proc.returncode}
@@ -880,6 +904,10 @@ class Callback:
         except Exception as exc:
             res_out = {"stdout": "", "stderr": str(exc), "returncode": -1}
             return self._err(-1, cmd, args, host, hint, use_vault, res_out)
+        finally:
+            if tmp_path:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
 
     def msiGetStdoutInExecCmdOut(self, exec_out: Any, stdout: str = "") -> Dict[str, Any]:
         val = str(exec_out.get("stdout", "")) if isinstance(exec_out, dict) else ""
@@ -1110,6 +1138,15 @@ def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine
         "schema", "schema_transformation", "schema_transformations", "settings",
         "sram", "stats", "vault", "vault_archive", "vault_deaccession",
     ]
+    # Prefer the ruleset's own list: __init__.py is what iRODS' Python rule engine plugin
+    # imports (`from <module> import *` lines), plus the modules above that it loads
+    # conditionally.
+    try:
+        with open(os.path.join(ruleset_dir, "__init__.py")) as f:
+            from_init = re.findall(r"^from\s+([A-Za-z_][A-Za-z0-9_]*)\s+import\s+\*", f.read(), re.M)
+        module_names = from_init + [m for m in module_names if m not in from_init]
+    except OSError:
+        pass
     loaded_mods = 0
     for mod_name in module_names:
         try:

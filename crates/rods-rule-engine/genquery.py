@@ -145,8 +145,11 @@ class Query:
         case_sensitive: bool = True,
         options: int = 0,
         parser: Parser = Parser.GENQUERY1,
+        order_by: Optional[str] = None,
     ) -> None:
         self._callback = callback
+        # GenQuery2 only (iRODS genquery.py): appended as ORDER BY.
+        self._order_by = order_by
         if isinstance(columns, str):
             raw_cols = [c.strip() for c in columns.split(",") if c.strip()]
         else:
@@ -177,6 +180,8 @@ class Query:
             q = f"SELECT {cols_sql}"
             if self._conditions_str.strip():
                 q += f" WHERE {self._conditions_str}"
+            if self._order_by:
+                q += f" ORDER BY {self._order_by}"
             if self._limit is not None:
                 q += f" LIMIT {int(self._limit)}"
             if self._offset:

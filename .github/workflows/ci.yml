@@ -308,10 +308,10 @@ jobs:
           PG_USER: rods
           PG_PASSWORD: rods_ci_password
           PG_DB: rods_ng_yoda_e2e
-          YODA_API_SUITE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+          YODA_API_SUITE: "1"
         run: |
           # Refresh the cached Yoda checkouts so the test always runs current stock Yoda.
-          for d in yoda-ruleset yoda-portal yoda; do
+          for d in yoda-ruleset yoda-portal yoda yoda-web-mock; do
             [ -d "target/yoda-e2e/src/$d/.git" ] && git -C "target/yoda-e2e/src/$d" pull -q --ff-only || true
           done
           ./scripts/yoda-e2e/run.sh

@@ -125,7 +125,7 @@ pub(super) async fn handle_obj_stat(
             "SELECT d.object_id, COALESCE(d.legacy_id::text, d.object_id::text), \
                     u.name, z.name, \
                     COALESCE((SELECT r.size_bytes FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), 0), \
-                    COALESCE((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), ''), \
+                    irods_checksum((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1)), \
                     EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
              FROM data_objects d \
              JOIN collections c ON c.collection_id = d.collection_id \
@@ -891,6 +891,25 @@ pub(super) async fn handle_data_obj_truncate(
             xml_tag(xml, "dataSize").and_then(|s| s.parse().ok()).unwrap_or(0),
         )
     };
+    // Yoda's pep_api_data_obj_truncate_pre (can_data_write) only looks at locks on the
+    // data object itself, so truncating a missing object reaches the catalog and fails
+    // with CAT_NO_ROWS_FOUND even inside a locked folder. The portal relies on that.
+    let exists = match path.trim_end_matches('/').rsplit_once('/') {
+        Some((cp, name)) => sqlx::query_scalar::<_, i64>(
+            "SELECT 1::bigint FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+             WHERE c.path = $1 AND d.name = $2 LIMIT 1",
+        )
+        .bind(cp)
+        .bind(name)
+        .fetch_optional(&state.pool)
+        .await?
+        .is_some(),
+        None => false,
+    };
+    if !exists {
+        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
+        return Ok(());
+    }
     if let crate::pep::PepDecision::Deny { code, reason } = state
         .pep
         .check_pre(crate::pep::PepId::ApiDataObjTruncatePre, 0, || {
@@ -965,7 +984,7 @@ pub(super) async fn handle_data_obj_chksum(
     let path = xml_tag(xml, "objPath").unwrap_or_default();
     if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
         if let Some(row) = sqlx::query(
-            "SELECT r.replica_id, r.physical_path, res.mover_url, COALESCE(r.checksum, '') \
+            "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum) \
              FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
              JOIN replicas r ON r.object_id = d.object_id \
              JOIN resources res ON res.resource_id = r.resource_id \

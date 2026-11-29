@@ -192,16 +192,7 @@ pub(crate) async fn execute_query(
     Json(req): Json<QueryRequest>,
 ) -> Result<Json<QueryResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let ctx = CompileContext {
-        principal_id: claims.principal_id,
-        is_admin: claims.is_admin,
-        default_limit: state.query_default_limit,
-        max_limit: state.query_max_limit,
-        override_limit: req.limit,
-    };
-
-    let compiled = rods_genquery2::compile(&req.query, &ctx)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let compiled = compile_genquery2(&state, &claims, &req.query, req.limit)?;
 
     if req.sql_only {
         let params_json = compiled.params.iter().map(sql_param_to_json).collect();
@@ -213,6 +204,51 @@ pub(crate) async fn execute_query(
         }));
     }
 
+    let rows = execute_compiled(&state, &compiled).await?;
+    Ok(Json(QueryResponse {
+        columns: compiled.columns,
+        rows,
+        sql: None,
+        params: None,
+    }))
+}
+
+fn compile_genquery2(
+    state: &AppState,
+    claims: &rods_core::SessionClaims,
+    query: &str,
+    limit: Option<i64>,
+) -> Result<rods_genquery2::CompiledQuery, ApiError> {
+    let ctx = CompileContext {
+        principal_id: claims.principal_id,
+        is_admin: claims.is_admin,
+        default_limit: state.query_default_limit,
+        max_limit: state.query_max_limit,
+        override_limit: limit,
+    };
+    rods_genquery2::compile(query, &ctx).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+/// GenQuery2 for the wire protocol (`GENQUERY2_AN`): the SQL and, unless `sql_only`, the rows.
+pub(crate) async fn run_genquery2(
+    state: &AppState,
+    claims: &rods_core::SessionClaims,
+    query: &str,
+    limit: Option<i64>,
+    sql_only: bool,
+) -> Result<(String, Vec<Vec<Value>>), ApiError> {
+    let compiled = compile_genquery2(state, claims, query, limit)?;
+    if sql_only {
+        return Ok((compiled.sql, Vec::new()));
+    }
+    let rows = execute_compiled(state, &compiled).await?;
+    Ok((compiled.sql, rows))
+}
+
+async fn execute_compiled(
+    state: &AppState,
+    compiled: &rods_genquery2::CompiledQuery,
+) -> Result<Vec<Vec<Value>>, ApiError> {
     let mut tx = state.pool.begin().await?;
     sqlx::query("SET LOCAL TRANSACTION READ ONLY")
         .execute(&mut *tx)
@@ -257,13 +293,7 @@ pub(crate) async fn execute_query(
     }
 
     tx.commit().await?;
-
-    Ok(Json(QueryResponse {
-        columns: compiled.columns,
-        rows,
-        sql: None,
-        params: None,
-    }))
+    Ok(rows)
 }
 
 #[cfg(test)]

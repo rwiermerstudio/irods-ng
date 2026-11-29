@@ -85,7 +85,7 @@ async fn write_reply(
     }
 }
 
-async fn object_exists(state: &AppState, path: &str) -> Result<bool> {
+pub(super) async fn object_exists(state: &AppState, path: &str) -> Result<bool> {
     let Some((coll, name)) = path.trim_end_matches('/').rsplit_once('/') else {
         return Ok(false);
     };

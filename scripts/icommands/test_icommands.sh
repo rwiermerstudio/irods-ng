@@ -31,6 +31,13 @@ echo "iCommands $(ienv 2>/dev/null | sed -n 's/.*irods_version - //p')"
 rm -f ~/.irods/.irodsA
 check "iinit (pam_password)" "" bash -c "echo '$PW' | iinit"
 check "ils (home)" "^$H:" ils
+# Without client-server negotiation the client switches TLS on just for the PAM password
+# (SSL_START/SSL_END) and continues in plain text.
+NH=$WORK/noneg; mkdir -p "$NH/.irods"
+sed -e '/irods_client_server_negotiation/d' -e 's/"irods_client_server_policy": *"[^"]*",//' \
+  ~/.irods/irods_environment.json >"$NH/.irods/irods_environment.json"
+check "iinit without negotiation (SSL_START/SSL_END)" "" bash -c "echo '$PW' | HOME='$NH' iinit"
+check "ils without negotiation" "^$H:" env HOME="$NH" ils
 check "imkdir -p" "" imkdir -p "$T/a/b"
 check "ils -l collection" "C- $T/a" ils -l "$T"
 check "ils -r" "$T/a/b" ils -r "$T"
@@ -81,6 +88,9 @@ check "imeta ls -d (no AVUs)" "^None" imeta ls -d "$T/med.bin"
 check "imeta ls -R (no AVUs)" "^None" imeta ls -R resc2
 check "iqstat (no rules)" "No delayed rules" iqstat
 check "ils -A owner ACL" "rods#tempZone:own" ils -A "$T/med.bin"
+check "iquest --sql ls" "ShowCollAcls" iquest --sql ls
+check "iquest --sql ShowCollAcls" "^own$" iquest --sql ShowCollAcls "$T/a"
+check_fails "iquest --sql unknown alias" iquest --sql "no_such_alias_$$"
 # Replicas: irepl, itrim, iphymv (resc2 has its own mover).
 check "irepl -R resc2" "" irepl -R resc2 "$T/med.bin"
 check "ils -l two replicas" "1 resc2 .* med.bin" ils -l "$T/med.bin"
@@ -101,6 +111,24 @@ check_fails "irm collection without -r" irm "$T/tree"
 check "irm -r collection to trash" "" irm -r "$T/tree"
 check "irmtrash" "" irmtrash
 check_fails "trash emptied" bash -c "ils -r /tempZone/trash/home/rods | grep -q med.bin"
+# Newer APIs: istream, itouch, isysmeta mod, iquery (GenQuery2), ips, iquota, iuserinfo, izonereport.
+check "istream write" "" bash -c "echo streamed | istream write '$T/st.txt'"
+check "istream read" "^streamed$" istream read "$T/st.txt"
+check "itouch -s" "" itouch -s 1000000000 "$T/st.txt"
+check "ils -l after itouch" "2001-09-09" ils -l "$T/st.txt"
+check "itouch creates" "" itouch "$T/touched.txt"
+check "ils touched object" " 0 demoResc .* touched.txt" ils -l "$T/touched.txt"
+check "itouch -c does not create" "" itouch -c "$T/not-created.txt"
+check_fails "ils not created" ils "$T/not-created.txt"
+check "isysmeta mod datatype" "" isysmeta mod "$T/st.txt" datatype "text"
+check "isysmeta mod comment" "" isysmeta mod "$T/st.txt" comment "a-comment"
+check "isysmeta ls" "data_type_name: text" isysmeta ls -l "$T/st.txt"
+check "isysmeta ls comment" "a-comment" isysmeta ls -l "$T/st.txt"
+check "iquery" '\[\["[^"]+","st.txt"\]\]' iquery "select COLL_NAME, DATA_NAME where DATA_NAME = 'st.txt' and COLL_NAME = '$T'"
+check "ips" "" ips
+check "iquota" "Resource quotas for user" iquota
+check "iuserinfo" "type: rodsadmin" iuserinfo
+check "izonereport" "demoResc" izonereport
 U=icmd_u_$$
 check "iadmin mkuser" "" iadmin mkuser "$U" rodsuser
 check "iadmin moduser password" "" iadmin moduser "$U" password "pw-$U"

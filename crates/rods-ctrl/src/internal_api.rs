@@ -219,16 +219,67 @@ pub async fn internal_msi(
     Json(req): Json<InternalMsiReq>,
 ) -> Result<Json<InternalMsiResp>, ApiError> {
     let mut claims = authenticate(&headers, &state)?;
-    let privileged = is_internal_privileged(&state, &headers, &claims, uds_trusted);
-    if req.op.starts_with("sudo_") && !privileged {
+    // This handler is also mounted on the public HTTP router. There it serves only admins
+    // and callers holding the internal secret; the rule engine normally comes in over the
+    // UDS (SO_PEERCRED). A plain user token must not reach the microservices directly.
+    if !is_internal_privileged(&state, &headers, &claims, uds_trusted) {
         return Err(ApiError(
             StatusCode::FORBIDDEN,
-            "sudo microservice requires admin or internal rule-engine secret".into(),
+            "internal RPC requires admin, the rule-engine socket or the internal secret".into(),
         ));
     }
-    if req.as_admin && privileged {
+    if req.as_admin {
         claims.is_admin = true;
     }
+    // Every operation below acts as `claims` (the rule's client user unless elevated) and
+    // checks its permissions; a denial is err::CAT_NO_ACCESS_PERMISSION, as on iRODS.
+    match msi_op(state, claims, req).await {
+        Err(ApiError(StatusCode::FORBIDDEN, msg)) => Ok(Json(InternalMsiResp {
+            status: err::CAT_NO_ACCESS_PERMISSION,
+            data: serde_json::json!({ "error": msg }),
+        })),
+        other => other,
+    }
+}
+
+/// Require `need` on the data object or collection at `path` if it exists. Returns its
+/// kind and id, or `None` if there is nothing at `path`.
+async fn require_on_path(
+    state: &AppState,
+    claims: &SessionClaims,
+    kind_flag: &str,
+    path: &str,
+    need: PermissionLevel,
+) -> Result<Option<(&'static str, Uuid)>, ApiError> {
+    let found = resolve_target_id(state, kind_flag, path).await?;
+    if let Some((kind, id)) = found {
+        if let Ok(kind) = kind.parse::<TargetKind>() {
+            acl::require_permission(&state.pool, claims, kind, id, need).await?;
+        }
+    }
+    Ok(found)
+}
+
+/// AVU changes: the level on a data object or collection; users and resources are admin-only.
+async fn require_avu_permission(
+    state: &AppState,
+    claims: &SessionClaims,
+    kind: &str,
+    id: Uuid,
+    need: PermissionLevel,
+) -> Result<(), ApiError> {
+    match kind.parse::<TargetKind>() {
+        Ok(kind) => acl::require_permission(&state.pool, claims, kind, id, need).await,
+        Err(_) if claims.is_admin => Ok(()),
+        Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "metadata on users and resources requires admin".into())),
+    }
+}
+
+async fn msi_op(
+    state: AppState,
+    claims: SessionClaims,
+    req: InternalMsiReq,
+) -> Result<Json<InternalMsiResp>, ApiError> {
     let p = &req.params;
     let s = |k: &str| p.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
 
@@ -345,13 +396,28 @@ pub async fn internal_msi(
             if perm_str == "inherit" || perm_str == "noinherit" {
                 let inh = if perm_str == "inherit" { "1" } else { "" };
                 let base = path.trim_end_matches('/').to_string();
+                let below = format!("{}/%", crate::like_escape(&base));
+                // Changing inheritance needs `own` on every collection it touches.
+                if !claims.is_admin {
+                    let cids: Vec<Uuid> = sqlx::query_scalar(
+                        "SELECT collection_id FROM collections WHERE path = $1 OR ($2 AND path LIKE $3)",
+                    )
+                    .bind(&base)
+                    .bind(recursive)
+                    .bind(&below)
+                    .fetch_all(&state.pool)
+                    .await?;
+                    for cid in cids {
+                        acl::require_permission(&state.pool, &claims, TargetKind::Collection, cid, PermissionLevel::Own).await?;
+                    }
+                }
                 let res = sqlx::query(
                     "UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)",
                 )
                 .bind(inh)
                 .bind(&base)
                 .bind(recursive)
-                .bind(format!("{}/%", base.replace('%', "\\%").replace('_', "\\_")))
+                .bind(&below)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -375,30 +441,38 @@ pub async fn internal_msi(
                     data: serde_json::json!({ "error": "principal not found" }),
                 }));
             };
-            if let Some((tkind, tid)) = resolve_target_id(&state, "", &path).await? {
-                apply_acl_single(&state, tkind, tid, pid, perm).await?;
+            if let Some((tkind, tid)) = require_on_path(&state, &claims, "", &path, PermissionLevel::Own).await? {
+                // Collect the whole subtree and check `own` on all of it before changing anything.
+                let (mut cids, mut oids) = (Vec::new(), Vec::new());
                 if recursive && tkind == "collection" {
-                    let prefix = format!("{}/%", path.trim_end_matches('/'));
-                    let cids: Vec<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
+                    let prefix = format!("{}/%", crate::like_escape(path.trim_end_matches('/')));
+                    cids = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
                         .bind(&prefix)
                         .fetch_all(&state.pool)
-                        .await
-                        .unwrap_or_default();
-                    for cid in cids {
-                        apply_acl_single(&state, "collection", cid, pid, perm).await?;
-                    }
-                    let oids: Vec<Uuid> = sqlx::query_scalar(
+                        .await?;
+                    oids = sqlx::query_scalar(
                         "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
                          WHERE c.path = $1 OR c.path LIKE $2",
                     )
                     .bind(path.trim_end_matches('/'))
                     .bind(&prefix)
                     .fetch_all(&state.pool)
-                    .await
-                    .unwrap_or_default();
-                    for oid in oids {
-                        apply_acl_single(&state, "object", oid, pid, perm).await?;
+                    .await?;
+                    if !claims.is_admin {
+                        for cid in &cids {
+                            acl::require_permission(&state.pool, &claims, TargetKind::Collection, *cid, PermissionLevel::Own).await?;
+                        }
+                        for oid in &oids {
+                            acl::require_permission(&state.pool, &claims, TargetKind::Object, *oid, PermissionLevel::Own).await?;
+                        }
                     }
+                }
+                apply_acl_single(&state, tkind, tid, pid, perm).await?;
+                for cid in cids {
+                    apply_acl_single(&state, "collection", cid, pid, perm).await?;
+                }
+                for oid in oids {
+                    apply_acl_single(&state, "object", oid, pid, perm).await?;
                 }
                 return Ok(Json(InternalMsiResp {
                     status: 0,
@@ -423,6 +497,13 @@ pub async fn internal_msi(
                     data: serde_json::json!({ "error": "target not found" }),
                 }));
             };
+            // As for `imeta` over the wire. Metadata on users and resources is admin-only.
+            let need = match action.as_str() {
+                "add" | "adda" => PermissionLevel::CreateMetadata,
+                "rm" | "rmi" => PermissionLevel::DeleteMetadata,
+                _ => PermissionLevel::ModifyMetadata,
+            };
+            require_avu_permission(&state, &claims, tkind, tid, need).await?;
             match action.as_str() {
                 "add" | "adda" => {
                     sqlx::query(
@@ -512,6 +593,15 @@ pub async fn internal_msi(
                 }));
             };
             let ops = p.get("operations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let need = ops
+                .iter()
+                .map(|item| match item.get("operation").and_then(|v| v.as_str()) {
+                    Some("remove") => PermissionLevel::DeleteMetadata,
+                    _ => PermissionLevel::CreateMetadata,
+                })
+                .max()
+                .unwrap_or(PermissionLevel::CreateMetadata);
+            require_avu_permission(&state, &claims, tkind, tid, need).await?;
             let mut tx = state.pool.begin().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             for item in ops {
                 let op = item.get("operation").and_then(|v| v.as_str()).unwrap_or("");
@@ -569,6 +659,7 @@ pub async fn internal_msi(
         }
         "rm_coll" => {
             let path = s("path");
+            require_on_path(&state, &claims, "-C", &path, PermissionLevel::DeleteObject).await?;
             sqlx::query("DELETE FROM collections WHERE path = $1")
                 .bind(path.trim_end_matches('/'))
                 .execute(&state.pool)
@@ -584,6 +675,7 @@ pub async fn internal_msi(
             // piecewise instead of moving the whole object as one base64 string. Without
             // them the whole object is returned, up to READ_OBJECT_MAX.
             let path = s("path");
+            require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
@@ -634,6 +726,7 @@ pub async fn internal_msi(
             // the rule engine and is never held in memory as a whole.
             let src_path = s("src");
             let dst_path = s("dst");
+            require_on_path(&state, &claims, "-d", &src_path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &src_path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
@@ -662,6 +755,7 @@ pub async fn internal_msi(
             // mover computes over the stored bytes.
             let path = s("path");
             let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
             let Some(src) = replica_for_path(&state, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
@@ -681,6 +775,7 @@ pub async fn internal_msi(
         }
         "unlink_object" => {
             let path = s("path");
+            require_on_path(&state, &claims, "-d", &path, PermissionLevel::DeleteObject).await?;
             if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
                 sqlx::query(
                     "DELETE FROM data_objects WHERE name = $1 AND collection_id = (SELECT collection_id FROM collections WHERE path = $2)",
@@ -697,56 +792,51 @@ pub async fn internal_msi(
             }))
         }
         "rename" => {
+            // As over the wire: modify on the source, create in the destination collection.
             let src = s("src");
             let dst = s("dst");
             let src = src.trim_end_matches('/');
             let dst = dst.trim_end_matches('/');
-            if let Some(cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(src)
+            let (dp, dn) = dst.rsplit_once('/').unwrap_or(("", dst));
+            let dp_id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+                .bind(if dp.is_empty() { "/" } else { dp })
                 .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                let (dp, _) = dst.rsplit_once('/').unwrap_or(("", dst));
-                let dp_id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                    .bind(dp)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .unwrap_or(None);
+                .await?;
+            let Some(dp_id) = dp_id else {
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "destination collection not found" }) }));
+            };
+            let Some((kind, id)) = require_on_path(&state, &claims, "", src, PermissionLevel::ModifyObject).await? else {
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "source not found" }) }));
+            };
+            acl::require_permission(&state.pool, &claims, TargetKind::Collection, dp_id, PermissionLevel::CreateObject).await?;
+            if kind == "collection" {
+                if dst.starts_with(&format!("{src}/")) {
+                    return Ok(Json(InternalMsiResp { status: err::CAT_INVALID_ARGUMENT, data: serde_json::json!({ "error": "cannot move a collection into itself" }) }));
+                }
+                let mut tx = state.pool.begin().await?;
                 sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
                     .bind(dst)
                     .bind(dp_id)
-                    .bind(cid)
-                    .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let prefix = format!("{src}/");
-                sqlx::query("UPDATE collections SET path = $1 || substring(path FROM $2), modified_at = NOW() WHERE path LIKE $3")
-                    .bind(dst)
-                    .bind((src.len() + 1) as i32)
-                    .bind(format!("{prefix}%"))
-                    .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            } else if let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) {
-                if let Some(dst_cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-                    .bind(dc)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .unwrap_or(None)
-                {
-                    sqlx::query(
-                        "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() \
-                         WHERE name = $3 AND collection_id = (SELECT collection_id FROM collections WHERE path = $4)",
-                    )
-                    .bind(dst_cid)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(
+                    "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
+                     WHERE path LIKE $3",
+                )
+                .bind(dst)
+                .bind(src)
+                .bind(format!("{}/%", crate::like_escape(src)))
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+            } else {
+                sqlx::query("UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() WHERE object_id = $3")
+                    .bind(dp_id)
                     .bind(dn)
-                    .bind(sn)
-                    .bind(sc)
+                    .bind(id)
                     .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
+                    .await?;
             }
             Ok(Json(InternalMsiResp {
                 status: 0,
@@ -848,6 +938,10 @@ pub async fn internal_msi(
             Ok(Json(InternalMsiResp { status, data: serde_json::json!({}) }))
         }
         "vault_stat" | "vault_checksum" | "vault_dir_list" => {
+            // Physical vault paths bypass the catalog and its ACLs.
+            if !claims.is_admin {
+                return Err(ApiError(StatusCode::FORBIDDEN, "vault access requires admin".into()));
+            }
             let path = s("path");
             let rrow = sqlx::query(
                 "SELECT mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
@@ -1007,6 +1101,7 @@ async fn dst_replica_for_write(
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(row) = existing {
+        acl::require_permission(&state.pool, claims, TargetKind::Object, row.get(0), PermissionLevel::ModifyObject).await?;
         let loc = mover_io::ReplicaLoc {
             replica_id: row.get(1),
             physical_path: row.get(2),
@@ -1014,6 +1109,7 @@ async fn dst_replica_for_write(
         };
         return Ok(Some((row.get(0), loc, false)));
     }
+    acl::require_permission(&state.pool, claims, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
     let rrow = sqlx::query(
         "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
     )
@@ -1168,6 +1264,15 @@ async fn create_coll_internal(
         } else {
             if idx < parts.len() - 1 && !recursive {
                 return Err(ApiError(StatusCode::NOT_FOUND, format!("parent missing: {cur}")));
+            }
+            match parent_id {
+                Some(pid) => {
+                    acl::require_permission(&state.pool, claims, TargetKind::Collection, pid, PermissionLevel::CreateObject).await?
+                }
+                None if !claims.is_admin => {
+                    return Err(ApiError(StatusCode::FORBIDDEN, format!("cannot create {cur}")));
+                }
+                None => {}
             }
             let new_id = Uuid::new_v4();
             sqlx::query(

@@ -21,7 +21,7 @@ pub(crate) struct QuotaPathQuery {
 
 /// Recompute exact current object count and byte total under `coll_path` (including subcollections).
 async fn compute_collection_usage(pool: &PgPool, coll_path: &str) -> Result<(i64, i64), ApiError> {
-    let prefix = format!("{coll_path}/%");
+    let prefix = format!("{}/%", crate::like_escape(coll_path));
     let row = sqlx::query(
         "SELECT COUNT(DISTINCT d.object_id)::BIGINT AS obj_cnt, \
                 COALESCE(SUM(sub.max_size), 0)::BIGINT AS byte_cnt \
@@ -52,7 +52,7 @@ pub(crate) async fn check_logical_quota_for_write(
         "SELECT c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
          FROM logical_quotas q \
          JOIN collections c ON c.collection_id = q.collection_id \
-         WHERE $1 = c.path OR $1 LIKE (c.path || '/%')",
+         WHERE $1 = c.path OR starts_with($1, c.path || '/')",
     )
     .bind(target_collection_path)
     .fetch_all(pool)
@@ -105,7 +105,7 @@ pub(crate) async fn record_logical_quota_delta(
              updated_at = NOW() \
          FROM collections c \
          WHERE q.collection_id = c.collection_id \
-           AND ($3 = c.path OR $3 LIKE (c.path || '/%'))",
+           AND ($3 = c.path OR starts_with($3, c.path || '/'))",
     )
     .bind(delta_objects)
     .bind(delta_bytes)

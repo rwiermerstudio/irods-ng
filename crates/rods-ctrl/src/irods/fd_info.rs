@@ -14,7 +14,7 @@ use super::replica_tokens;
 use super::*;
 
 /// The JSON document of a `BinBytesBuf_PI` request, in either protocol.
-fn json_input(conn: &ConnState, xml: &str, raw: &[u8]) -> serde_json::Value {
+pub(super) fn json_input(conn: &ConnState, xml: &str, raw: &[u8]) -> serde_json::Value {
     let bytes: Vec<u8> = if conn.native_prot {
         let mut r = NativeReader::new(raw);
         let n = r.get_i32().unwrap_or(0).max(0) as usize;
@@ -33,18 +33,28 @@ async fn write_json_reply(
     conn: &ConnState,
     v: &serde_json::Value,
 ) -> Result<()> {
+    write_json_reply_status(stream, conn, 0, v).await
+}
+
+/// A `BinBytesBuf_PI` JSON reply with `status` as the message status.
+pub(super) async fn write_json_reply_status(
+    stream: &mut IrodsStream,
+    conn: &ConnState,
+    status: i32,
+    v: &serde_json::Value,
+) -> Result<()> {
     let json = v.to_string();
     if conn.native_prot {
         let mut b = NativeBuf::new();
         b.put_bin_bytes_buf(json.as_bytes());
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await
+        write_msg_bytes(stream, "RODS_API_REPLY", status, &b.into_bytes(), &[], &[]).await
     } else {
         let out = format!(
             "<BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BinBytesBuf_PI>\n",
             json.len(),
             B64.encode(json.as_bytes())
         );
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await
+        write_msg(stream, "RODS_API_REPLY", status, &out, "", &[]).await
     }
 }
 
@@ -61,15 +71,17 @@ pub(super) async fn handle_get_file_descriptor_info(
 ) -> Result<()> {
     require_auth(conn)?;
     let fd = fd_of(&json_input(conn, xml, raw));
+    match describe_fd(state, conn, fd).await? {
+        Some(reply) => write_json_reply(stream, conn, &reply).await,
+        None => write_api_err(stream, conn, SYS_FILE_DESC_OUT_OF_RANGE, "no such file descriptor").await,
+    }
+}
+
+/// The file descriptor information iRODS returns for an open descriptor (issuing its
+/// replica token on first use).
+async fn describe_fd(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<Option<serde_json::Value>> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_api_err(
-            stream,
-            conn,
-            SYS_FILE_DESC_OUT_OF_RANGE,
-            "no such file descriptor",
-        )
-        .await?;
-        return Ok(());
+        return Ok(None);
     };
     // The owning descriptor issues the token; a stream opened with a token reports it back.
     let token = match (&f.replica_token, f.secondary) {
@@ -106,7 +118,37 @@ pub(super) async fn handle_get_file_descriptor_info(
             "data_size": f.size,
         },
     });
-    write_json_reply(stream, conn, &reply).await
+    Ok(Some(reply))
+}
+
+/// `REPLICA_OPEN_APN` (20003, `istream`): open like DATA_OBJ_OPEN; the status is the
+/// descriptor and the body its file descriptor information.
+pub(super) async fn handle_replica_open(
+    stream: &mut IrodsStream,
+    state: &AppState,
+    conn: &mut ConnState,
+    xml: &str,
+    raw: &[u8],
+) -> Result<()> {
+    require_auth(conn)?;
+    let (path, flags, kvp) = if conn.native_prot {
+        let inp = crate::irods_native::parse_data_obj_inp_native(&mut NativeReader::new(raw));
+        (inp.obj_path, inp.open_flags, inp.kvp)
+    } else {
+        (
+            xml_tag(xml, "objPath").unwrap_or_default(),
+            xml_tag(xml, "openFlags").and_then(|v| v.parse().ok()).unwrap_or(0),
+            crate::irods_wire::xml_kvp(xml),
+        )
+    };
+    const O_CREAT: i32 = 0o100;
+    let create = flags & O_CREAT != 0 && !super::transfer::object_exists(state, &path).await?;
+    let fd = match super::data_obj::open_data_obj(state, conn, create, &path, flags, &kvp).await? {
+        Ok(fd) => fd,
+        Err((code, msg)) => return write_api_err(stream, conn, code, &msg).await,
+    };
+    let info = describe_fd(state, conn, fd).await?.unwrap_or(serde_json::Value::Null);
+    write_json_reply_status(stream, conn, fd, &info).await
 }
 
 /// Close one stream of a multi-threaded transfer. Without `update_size`/`update_status`/

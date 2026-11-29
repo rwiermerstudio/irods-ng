@@ -25,6 +25,7 @@ pub mod api {
     pub const DATA_OBJ_WRITE_AN: i32 = 676;
     pub const RM_COLL_AN: i32 = 679;
     pub const COLL_CREATE_AN: i32 = 681;
+    pub const PROC_STAT_AN: i32 = 690;
     pub const DATA_OBJ_REPL_AN: i32 = 695;
     pub const DATA_OBJ_COPY_AN: i32 = 696;
     pub const DATA_OBJ_PHYMV_AN: i32 = 697;
@@ -35,6 +36,7 @@ pub mod api {
     pub const AUTH_RESPONSE_AN: i32 = 704;
     pub const MOD_AVU_METADATA_AN: i32 = 706;
     pub const MOD_ACCESS_CONTROL_AN: i32 = 707;
+    pub const SPECIFIC_QUERY_AN: i32 = 722;
     pub const TICKET_ADMIN_AN: i32 = 723;
     pub const PAM_AUTH_REQUEST_AN: i32 = 725;
     pub const OPEN_COLLECTION_AN: i32 = 780;
@@ -43,8 +45,13 @@ pub mod api {
     pub const SSL_START_AN: i32 = 1100;
     pub const SSL_END_AN: i32 = 1101;
     pub const AUTH_PLUG_REQ_AN: i32 = 1201;
+    pub const ZONE_REPORT_AN: i32 = 10205;
+    pub const GENQUERY2_AN: i32 = 10221;
     pub const GET_FILE_DESCRIPTOR_INFO_APN: i32 = 20000;
+    pub const DATA_OBJECT_MODIFY_INFO_APN: i32 = 20001;
+    pub const REPLICA_OPEN_APN: i32 = 20003;
     pub const REPLICA_CLOSE_APN: i32 = 20004;
+    pub const TOUCH_APN: i32 = 20007;
     pub const AUTHENTICATION_APN: i32 = 110000;
 }
 
@@ -62,6 +69,8 @@ pub mod err {
     pub const USER_CHKSUM_MISMATCH: i32 = -314000;
     pub const INTERMEDIATE_REPLICA_ACCESS: i32 = -405000;
     pub const LOCKED_DATA_OBJECT_ACCESS: i32 = -406000;
+    /// What iRODS answers when the storage resource fails a truncate.
+    pub const UNIX_FILE_TRUNCATE_ERR: i32 = -528000;
     pub const CAT_SQL_ERR: i32 = -806000;
     pub const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
     pub const CAT_NO_ROWS_FOUND: i32 = -808000;
@@ -72,6 +81,7 @@ pub mod err {
     pub const CAT_INVALID_AUTHENTICATION: i32 = -826000;
     pub const CAT_INVALID_USER: i32 = -827000;
     pub const CAT_INSUFFICIENT_PRIVILEGE_LEVEL: i32 = -830000;
+    pub const CAT_UNKNOWN_SPECIFIC_QUERY: i32 = -853000;
     pub const CAT_TICKET_INVALID: i32 = -890000;
     pub const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
     pub const SYS_FILE_DESC_OUT_OF_RANGE: i32 = -1806000;

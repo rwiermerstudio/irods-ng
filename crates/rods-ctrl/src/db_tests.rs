@@ -9,9 +9,10 @@
 //! DATABASE_URL=postgres://rods:pw@127.0.0.1/rods_test cargo test -p rods-ctrl --features db-tests
 //! ```
 //!
-//! Nothing here starts a mover, so byte transfers (put, get, copy, replicate) are left to
-//! the Python and shell suites in CI. Objects are created with `register`, which only
-//! writes the catalog.
+//! Nothing here starts a mover: `AppState` gets a `FakeMover`, which keeps replicas in
+//! memory, so byte transfers run against it. The real mover protocol is left to the Python
+//! and shell suites in CI. Objects are created with `register`, which only writes the
+//! catalog (seed their bytes with `Env::mover`).
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,6 +33,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 use crate::internal_api::{internal_msi, InternalMsiReq};
+use crate::mover::FakeMover;
 use crate::irods_wire::{read_msg, write_msg, xml_tag, FrameSink, IrodsMsg};
 use crate::{
     acl, add_avu, audit, auth, create_collection, create_resource, create_user, delete_avu,
@@ -49,6 +51,8 @@ const HOME: &str = "/tempZone/home/rods";
 
 pub(crate) struct Env {
     pub(crate) state: AppState,
+    /// The same mover as `state.mover`, for seeding and inspecting replica files.
+    pub(crate) mover: Arc<FakeMover>,
     admin: HeaderMap,
     alice: HeaderMap,
     audit_file: PathBuf,
@@ -76,11 +80,12 @@ pub(crate) async fn env(pool: PgPool) -> Env {
         ..Default::default()
     })
     .expect("audit");
+    let mover = Arc::new(FakeMover::default());
     let state = AppState {
         pool,
         ctrl_vk: ctrl_sk.verifying_key(),
         mover_vk: rods_core::generate_signing_key().verifying_key(),
-        http: reqwest::Client::new(),
+        mover: mover.clone(),
         zone_name: ZONE.to_string(),
         internal_secret: None,
         pam_temp_key: Arc::new(rods_core::Zeroizing::new(pam_temp::key_from_signing_key(&ctrl_sk))),
@@ -108,7 +113,7 @@ pub(crate) async fn env(pool: PgPool) -> Env {
     .await
     .expect("create alice");
     let alice = bearer(&state, ALICE).await;
-    Env { state, admin, alice, audit_file }
+    Env { state, mover, admin, alice, audit_file }
 }
 
 async fn bearer(state: &AppState, user: &str) -> HeaderMap {
@@ -722,4 +727,153 @@ async fn internal_group_membership(pool: PgPool) {
     .await
     .unwrap();
     assert!(member);
+}
+
+// ---------------------------------------------------------------------------------------
+// Byte transfers through the mover client (FakeMover)
+// ---------------------------------------------------------------------------------------
+
+/// The `(replica_id, replica_num)` pairs of an object's good replicas.
+async fn good_replicas(pool: &PgPool, path: &str) -> Vec<(Uuid, i32)> {
+    sqlx::query_as(
+        "SELECT r.replica_id, r.replica_num FROM replicas r JOIN data_objects d ON d.object_id = r.object_id \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path || '/' || d.name = $1 AND r.status = 'good' ORDER BY r.replica_num",
+    )
+    .bind(path)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn second_resource(e: &Env) {
+    let _resc = create_resource(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(CreateResourceRequest {
+            name: "otherResc".into(),
+            kind: "unixfilesystem".into(),
+            mover_url: "http://127.0.0.1:10".into(),
+            vault_path: "/tmp/rods-ctrl-db-test-vault2".into(),
+        }),
+    )
+    .await
+    .expect("create resource");
+}
+
+fn fake_loc(replica_id: Uuid) -> crate::mover::ReplicaLoc {
+    crate::mover::ReplicaLoc { replica_id, physical_path: String::new(), mover_url: String::new() }
+}
+
+#[sqlx::test(migrations = false)]
+async fn replicate_and_trim_go_through_the_mover(pool: PgPool) {
+    let e = env(pool).await;
+    let path = format!("{HOME}/r.txt");
+    register(&e, &path).await;
+    second_resource(&e).await;
+    let (src_rid, _) = good_replicas(&e.state.pool, &path).await[0];
+    e.mover.put(&fake_loc(src_rid), b"hello");
+    let claims = crate::authenticate(&e.admin, &e.state).unwrap();
+
+    let resp = crate::repl::replicate_inner(
+        &e.state,
+        &claims,
+        &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
+    )
+    .await
+    .expect("replicate");
+    assert_eq!(resp.size_bytes, 5);
+    assert_eq!(e.mover.get_id(resp.replica_id).unwrap(), b"hello");
+    assert_eq!(good_replicas(&e.state.pool, &path).await.len(), 2);
+
+    let trimmed = crate::repl::trim_inner(
+        &e.state,
+        &claims,
+        &rods_core::TrimRequest { logical_path: path.clone(), resource_name: None, min_copies: Some(1) },
+        None,
+    )
+    .await
+    .expect("trim");
+    assert_eq!(trimmed.trimmed_replicas, vec![resp.replica_num]);
+    assert_eq!(e.mover.deleted(), vec![resp.replica_id]);
+    assert_eq!(good_replicas(&e.state.pool, &path).await, vec![(src_rid, 0)]);
+
+    // A trim whose file delete fails keeps the replica.
+    crate::repl::replicate_inner(
+        &e.state,
+        &claims,
+        &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
+    )
+    .await
+    .expect("replicate again");
+    e.mover.fail_next("delete");
+    let r = crate::repl::trim_inner(
+        &e.state,
+        &claims,
+        &rods_core::TrimRequest { logical_path: path.clone(), resource_name: None, min_copies: Some(1) },
+        None,
+    )
+    .await;
+    assert_eq!(r.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert_eq!(good_replicas(&e.state.pool, &path).await.len(), 2);
+}
+
+#[sqlx::test(migrations = false)]
+async fn replicate_checks_the_size_and_cleans_up(pool: PgPool) {
+    let e = env(pool).await;
+    let path = format!("{HOME}/r.txt");
+    register(&e, &path).await;
+    second_resource(&e).await;
+    let (src_rid, _) = good_replicas(&e.state.pool, &path).await[0];
+    // The catalog says 5 bytes; the stored file has 6.
+    e.mover.put(&fake_loc(src_rid), b"hello!");
+    let claims = crate::authenticate(&e.admin, &e.state).unwrap();
+    let r = crate::repl::replicate_inner(
+        &e.state,
+        &claims,
+        &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
+    )
+    .await;
+    let err = r.unwrap_err();
+    assert_eq!(err.0, StatusCode::BAD_GATEWAY);
+    assert!(err.1.contains("byte count mismatch"), "{}", err.1);
+    // The new replica's row and file are gone.
+    let replicas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replicas").fetch_one(&e.state.pool).await.unwrap();
+    assert_eq!(replicas, 1);
+    assert_eq!(e.mover.deleted().len(), 1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_write_read_copy_and_checksum(pool: PgPool) {
+    let e = env(pool).await;
+    let path = format!("{HOME}/w.txt");
+    // A resource for the new object; its bytes go to the fake mover.
+    register(&e, &format!("{HOME}/seed.txt")).await;
+    let (st, d) = msi(&e, "write_object", serde_json::json!({ "path": path, "content_b64": B64.encode(b"data!") })).await;
+    assert_eq!((st, d["bytes_written"].as_u64()), (0, Some(5)), "{d}");
+    let (st, d) = msi(&e, "read_object", serde_json::json!({ "path": path, "offset": 1, "length": 3 })).await;
+    assert_eq!(st, 0, "{d}");
+    assert_eq!(B64.decode(d["content_b64"].as_str().unwrap()).unwrap(), b"ata");
+
+    let copy = format!("{HOME}/w2.txt");
+    let (st, d) = msi(&e, "copy_object", serde_json::json!({ "src": path, "dst": copy })).await;
+    assert_eq!((st, d["bytes_written"].as_u64()), (0, Some(5)), "{d}");
+    let (copy_rid, _) = good_replicas(&e.state.pool, &copy).await[0];
+    assert_eq!(e.mover.get_id(copy_rid).unwrap(), b"data!");
+
+    let (st, d) = msi(&e, "chksum_object", serde_json::json!({ "path": copy, "force": true })).await;
+    assert_eq!(st, 0, "{d}");
+    assert_eq!(d["checksum"], crate::mover::Written {
+        bytes: 5,
+        sha256_hex: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"data!")),
+        signed_receipt: String::new(),
+    }
+    .irods_checksum());
+
+    // A failed write of a new object leaves neither a catalog entry nor a file.
+    e.mover.fail_next("put_chunk");
+    let failed = format!("{HOME}/fail.txt");
+    let (st, _) = msi(&e, "write_object", serde_json::json!({ "path": failed, "content_b64": B64.encode(b"x") })).await;
+    assert_eq!(st, SYS_INTERNAL_ERR);
+    assert!(!obj_exists(&e.state.pool, &failed).await);
 }

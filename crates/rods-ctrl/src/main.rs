@@ -13,7 +13,7 @@ mod internal_api;
 mod irods;
 mod irods_native;
 mod irods_wire;
-mod mover_io;
+mod mover;
 mod native_pw;
 mod ops;
 mod pam_temp;
@@ -47,7 +47,7 @@ use rand::seq::SliceRandom;
 use rods_core::{
     encode_signing_key, encode_verifying_key, sign_payload, signing_key_from_b64, verify_receipt,
     verify_session, verifying_key_from_b64, AuditAccess, AuditActor, AuditEvent, AuditOutcome,
-    AuditPolicyTrace, AuditTarget, AvuItem, AvuMutationRequest, CapabilityTicket,
+    AuditPolicyTrace, AuditTarget, AvuItem, AvuMutationRequest,
     CompleteUploadRequest, CreateCollectionRequest, CreateResourceRequest, CreateUserRequest,
     DataObjectInfo, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest,
     InitiateUploadResponse, ListAvusResponse, ListCollectionResponse, LoginRequest, LoginResponse,
@@ -192,7 +192,8 @@ pub(crate) struct AppState {
     pub ctrl_sk: SigningKey,
     pub ctrl_vk: VerifyingKey,
     pub mover_vk: VerifyingKey,
-    pub http: reqwest::Client,
+    /// The mover client; the only code that signs tickets for data movement.
+    pub mover: std::sync::Arc<dyn mover::Mover>,
     pub zone_name: String,
     pub internal_secret: Option<std::sync::Arc<rods_core::Zeroizing<String>>>,
     /// HMAC key for PAM temporary passwords (derived from `ctrl_sk`, see `pam_temp`).
@@ -1104,45 +1105,13 @@ async fn restore_object_endpoint(
     let claims = authenticate(&headers, &state)?;
     let (replica_id, physical_path, mover_url) =
         resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
-
-    let ticket = CapabilityTicket {
-        replica_id,
-        op: TicketOp::Download,
-        physical_path,
-        max_bytes: u64::MAX,
-        mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + 300,
-    };
-    let tok = sign_payload(&ticket, &state.ctrl_sk)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let mut url = format!(
-        "{}/v1/objects/{replica_id}/restore",
-        mover_url.trim_end_matches('/')
-    );
-    let mut sep = '?';
-    if let Some(days) = q.days {
-        url.push_str(&format!("{sep}days={days}"));
-        sep = '&';
-    }
-    if let Some(ref tier) = q.tier {
-        url.push_str(&format!("{sep}tier={tier}"));
-    }
-
-    let resp = state
-        .http
-        .post(&url)
-        .header("x-rods-ticket", tok)
-        .send()
+    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url };
+    let reply = state
+        .mover
+        .restore(&loc, q.days, q.tier.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore failed: {e}")))?;
-
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .unwrap_or_else(|_| serde_json::json!({ "status": "unknown" }));
-    Ok((status, Json(body)))
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore failed: {e:#}")))?;
+    Ok(mover_passthrough(reply, serde_json::json!({ "status": "unknown" })))
 }
 
 async fn restore_status_endpoint(
@@ -1153,36 +1122,19 @@ async fn restore_status_endpoint(
     let claims = authenticate(&headers, &state)?;
     let (replica_id, physical_path, mover_url) =
         resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
-
-    let ticket = CapabilityTicket {
-        replica_id,
-        op: TicketOp::Download,
-        physical_path,
-        max_bytes: u64::MAX,
-        mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + 300,
-    };
-    let tok = sign_payload(&ticket, &state.ctrl_sk)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let url = format!(
-        "{}/v1/objects/{replica_id}/restore",
-        mover_url.trim_end_matches('/')
-    );
-    let resp = state
-        .http
-        .get(&url)
-        .header("x-rods-ticket", tok)
-        .send()
+    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url };
+    let reply = state
+        .mover
+        .restore_status(&loc)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore status failed: {e}")))?;
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore status failed: {e:#}")))?;
+    Ok(mover_passthrough(reply, serde_json::json!({ "error": "invalid mover response" })))
+}
 
-    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .unwrap_or_else(|_| serde_json::json!({ "error": "invalid mover response" }));
-    Ok((status, Json(body)))
+/// A mover reply as the HTTP response, with `fallback` for a body that is not JSON.
+fn mover_passthrough(reply: mover::MoverReply, fallback: serde_json::Value) -> (StatusCode, Json<serde_json::Value>) {
+    let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
+    (status, Json(reply.body.unwrap_or(fallback)))
 }
 
 /// Lifetime of an HTTP API transfer ticket. The client uses one ticket for every chunk of
@@ -1337,15 +1289,10 @@ async fn initiate_upload(
         acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
 
-    let ticket_payload = CapabilityTicket {
-        replica_id,
-        op: TicketOp::Upload,
-        physical_path: rel_physical,
-        max_bytes: req.size_bytes.max(1),
-        mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + transfer_ticket_ttl_secs(req.size_bytes),
-    };
-    let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
+    let loc = mover::ReplicaLoc { replica_id, physical_path: rel_physical, mover_url: mover_url.clone() };
+    let ticket = state
+        .mover
+        .client_ticket(&loc, TicketOp::Upload, req.size_bytes.max(1), transfer_ticket_ttl_secs(req.size_bytes))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(InitiateUploadResponse {
@@ -1510,15 +1457,15 @@ async fn copy_object_endpoint(
             .bind(up.replica_id)
             .fetch_one(&state.pool)
             .await?;
-    let src_loc = mover_io::ReplicaLoc { replica_id: src.replica_id, physical_path: src_ppath, mover_url: src.mover_url };
-    let dst_loc = mover_io::ReplicaLoc { replica_id: up.replica_id, physical_path: dst_ppath, mover_url: up.mover_url };
+    let src_loc = mover::ReplicaLoc { replica_id: src.replica_id, physical_path: src_ppath, mover_url: src.mover_url };
+    let dst_loc = mover::ReplicaLoc { replica_id: up.replica_id, physical_path: dst_ppath, mover_url: up.mover_url };
 
-    let written = match mover_io::copy_replica(&state, &src_loc, &dst_loc).await {
+    let written = match state.mover.copy(&src_loc, &dst_loc).await {
         Ok(w) => w,
         Err(e) => {
             tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
             // Drop the new replica; an overwritten object keeps its old replicas.
-            mover_io::delete_quietly(&state, &dst_loc).await;
+            mover::delete_quietly(&*state.mover, &dst_loc).await;
             best_effort::log_and_continue(
                 sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await,
                 "copy cleanup: drop new replica",
@@ -1636,15 +1583,10 @@ async fn initiate_download(
         "replica access time update",
     );
 
-    let ticket_payload = CapabilityTicket {
-        replica_id,
-        op: TicketOp::Download,
-        physical_path,
-        max_bytes: size_bytes as u64,
-        mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + transfer_ticket_ttl_secs(size_bytes.max(0) as u64),
-    };
-    let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
+    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url: mover_url.clone() };
+    let ticket = state
+        .mover
+        .client_ticket(&loc, TicketOp::Download, size_bytes as u64, transfer_ticket_ttl_secs(size_bytes.max(0) as u64))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(InitiateDownloadResponse {
@@ -2084,12 +2026,14 @@ async fn main() -> Result<()> {
             let pam_temp_key = std::sync::Arc::new(rods_core::Zeroizing::new(
                 pam_temp::key_from_signing_key(&ctrl_sk),
             ));
+            let mover: std::sync::Arc<dyn mover::Mover> =
+                std::sync::Arc::new(mover::HttpMover::new(reqwest::Client::new(), ctrl_sk.clone(), mover_vk));
             let state = AppState {
                 pool,
                 ctrl_sk,
                 ctrl_vk,
+                mover,
                 mover_vk,
-                http: reqwest::Client::new(),
                 zone_name: zone_name.clone(),
                 internal_secret,
                 pam_temp_key,

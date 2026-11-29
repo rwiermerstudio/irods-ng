@@ -64,3 +64,13 @@ pub(crate) async fn good_size(c: &mut PgConnection, object_id: Uuid) -> Result<i
     .fetch_one(c)
     .await?)
 }
+
+/// Set a replica's status (and its modification time).
+pub(crate) async fn set_status(c: &mut PgConnection, replica_id: Uuid, status: rods_core::ReplicaStatus) -> Result<(), OpError> {
+    sqlx::query("UPDATE replicas SET status = $2, modified_at = NOW() WHERE replica_id = $1")
+        .bind(replica_id)
+        .bind(status)
+        .execute(c)
+        .await?;
+    Ok(())
+}

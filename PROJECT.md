@@ -26,7 +26,7 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 - `genquery1.rs`, `query.rs`: GenQuery1 and GenQuery2 execution.
 - `acl.rs`, `resc.rs`, `repl.rs`, `tickets.rs`, `quota.rs`, `delay.rs`: catalog features.
 - `pep.rs`, `internal_api.rs`: PEP dispatcher and the internal RPC surface for the rule engine.
-- `mover_io.rs`: checked, chunked reads, writes and streaming copies against rods-mover (every response checked, catalog size and checksum from the mover's receipt). Use it for any new data path; never send one body over the mover's 64 MiB limit.
+- `mover/`: the mover client. The `Mover` trait (`HttpMover` in production, `FakeMover` in tests) does checked, chunked reads, writes and streaming copies against rods-mover (every response checked, catalog size and checksum from the mover's receipt) and is the only code that signs capability tickets. Use `state.mover` for any new data path; never send one body over the mover's 64 MiB limit.
 - `audit.rs`: audit sinks (JSONL file, webhook, optional AMQP).
 
 ### Migrations

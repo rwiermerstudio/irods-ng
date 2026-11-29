@@ -2,75 +2,21 @@ use axum::extract::State;
 use rods_core::{ReplicaStatus, TargetKind};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
-use chrono::Utc;
-use rods_core::{
-    sign_payload, verify_receipt, CapabilityTicket, FinalizeMoverResponse, PermissionLevel,
-    ReplicateRequest, ReplicateResponse, TicketOp, TrimRequest, TrimResponse,
-};
+use rods_core::{PermissionLevel, ReplicateRequest, ReplicateResponse, TrimRequest, TrimResponse};
 use sqlx::Row;
-use tracing::warn;
 use uuid::Uuid;
 
+use crate::mover::{self, ReplicaLoc, Written};
 use crate::resc::RescNode;
 use crate::{acl, authenticate, resc, split_logical_path, ApiError, AppState};
 
-const REPL_CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB
-
-/// Send `DELETE /v1/objects/:replica_id` to a mover with a signed `TicketOp::Delete` ticket.
-pub(crate) async fn delete_mover_replica(
-    state: &AppState,
-    replica_id: Uuid,
-    physical_path: &str,
-    mover_url: &str,
-) -> Result<(), ApiError> {
-    if mover_url.is_empty() {
-        return Ok(());
-    }
-    let ticket_payload = CapabilityTicket {
-        replica_id,
-        op: TicketOp::Delete,
-        physical_path: physical_path.to_string(),
-        max_bytes: 0,
-        mover_url: mover_url.to_string(),
-        exp: Utc::now().timestamp() + 300,
-    };
-    let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let url = format!(
-        "{}/v1/objects/{}",
-        mover_url.trim_end_matches('/'),
-        replica_id
-    );
-    let resp = state
-        .http
-        .delete(&url)
-        .header("X-Rods-Ticket", ticket)
-        .send()
+/// Remove a replica's file on its mover (`itrim`); a failure fails the trim.
+async fn delete_mover_replica(state: &AppState, loc: &ReplicaLoc) -> Result<(), ApiError> {
+    state
+        .mover
+        .delete(loc)
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover delete failed: {e}")))?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("mover delete returned {status}: {body}"),
-        ));
-    }
-    Ok(())
-}
-
-/// Best-effort physical delete used during `irm` (logs warning instead of failing DB delete).
-pub(crate) async fn delete_mover_replica_best_effort(
-    state: &AppState,
-    replica_id: Uuid,
-    physical_path: &str,
-    mover_url: &str,
-) {
-    if let Err(e) = delete_mover_replica(state, replica_id, physical_path, mover_url).await {
-        warn!(%replica_id, mover = mover_url, err = ?e, "best-effort mover delete failed");
-    }
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))
 }
 
 /// Core verified server-side replication helper shared by `irepl` and `replication` tree fan-out.
@@ -171,29 +117,20 @@ pub(crate) async fn replicate_object_to_leaf(
     .execute(&state.pool)
     .await?;
 
-    let transfer_result = transfer_and_verify(
-        state,
-        src_replica_id,
-        &src_mover_url,
-        dst_replica_id,
-        &target_leaf.mover_url,
-        &physical_path,
-        src_size_bytes as u64,
-        src_checksum.as_deref(),
-    )
-    .await;
+    let src_loc = ReplicaLoc { replica_id: src_replica_id, physical_path: physical_path.clone(), mover_url: src_mover_url };
+    let dst_loc = ReplicaLoc {
+        replica_id: dst_replica_id,
+        physical_path: physical_path.clone(),
+        mover_url: target_leaf.mover_url.clone(),
+    };
+    let transfer_result =
+        copy_and_verify(state, &src_loc, &dst_loc, src_size_bytes as u64, src_checksum.as_deref()).await;
 
-    let receipt = match transfer_result {
-        Ok(r) => r,
+    let written = match transfer_result {
+        Ok(w) => w,
         Err(e) => {
             // Clean up partial target mover file and intermediate replica row on any failure
-            delete_mover_replica_best_effort(
-                state,
-                dst_replica_id,
-                &physical_path,
-                &target_leaf.mover_url,
-            )
-            .await;
+            mover::delete_quietly(&*state.mover, &dst_loc).await;
             crate::best_effort::log_and_continue(
                 sqlx::query("DELETE FROM replicas WHERE replica_id = $1 AND status = $2")
                     .bind(dst_replica_id)
@@ -211,8 +148,8 @@ pub(crate) async fn replicate_object_to_leaf(
         "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
          WHERE replica_id = $3 AND status = $5",
     )
-    .bind(receipt.bytes_written as i64)
-    .bind(&receipt.sha256)
+    .bind(written.bytes as i64)
+    .bind(&written.sha256_hex)
     .bind(dst_replica_id)
     .bind(ReplicaStatus::Good)
     .bind(ReplicaStatus::Intermediate)
@@ -224,8 +161,8 @@ pub(crate) async fn replicate_object_to_leaf(
         "replica_id": dst_replica_id,
         "replica_num": next_num,
         "resource_name": target_leaf.name,
-        "bytes_written": receipt.bytes_written,
-        "sha256": receipt.sha256,
+        "bytes_written": written.bytes,
+        "sha256": written.sha256_hex,
         "actor": actor,
     });
     sqlx::query("INSERT INTO outbox_events (topic, payload) VALUES ('object.replicate', $1)")
@@ -238,185 +175,40 @@ pub(crate) async fn replicate_object_to_leaf(
         replica_id: dst_replica_id,
         replica_num: next_num,
         resource_name: target_leaf.name.clone(),
-        size_bytes: receipt.bytes_written as i64,
-        sha256: receipt.sha256,
+        size_bytes: written.bytes as i64,
+        sha256: written.sha256_hex,
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn transfer_and_verify(
+/// Copy `src` to `dst` through the mover client and check the result against the
+/// catalog: the size, and the checksum when the source has one.
+async fn copy_and_verify(
     state: &AppState,
-    src_replica_id: Uuid,
-    src_mover_url: &str,
-    dst_replica_id: Uuid,
-    dst_mover_url: &str,
-    physical_path: &str,
+    src: &ReplicaLoc,
+    dst: &ReplicaLoc,
     size_bytes: u64,
     expected_sha256: Option<&str>,
-) -> Result<rods_core::CommitReceipt, ApiError> {
-    let exp = Utc::now().timestamp() + 900;
-    let src_ticket = sign_payload(
-        &CapabilityTicket {
-            replica_id: src_replica_id,
-            op: TicketOp::Download,
-            physical_path: physical_path.to_string(),
-            max_bytes: size_bytes,
-            mover_url: src_mover_url.to_string(),
-            exp,
-        },
-        &state.ctrl_sk,
-    )
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let dst_ticket = sign_payload(
-        &CapabilityTicket {
-            replica_id: dst_replica_id,
-            op: TicketOp::Upload,
-            physical_path: physical_path.to_string(),
-            max_bytes: size_bytes.max(1),
-            mover_url: dst_mover_url.to_string(),
-            exp,
-        },
-        &state.ctrl_sk,
-    )
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let src_base = src_mover_url.trim_end_matches('/');
-    let dst_base = dst_mover_url.trim_end_matches('/');
-
-    if size_bytes == 0 {
-        let put_url = format!("{dst_base}/v1/chunks/{dst_replica_id}?offset=0");
-        let resp = state
-            .http
-            .put(&put_url)
-            .header("X-Rods-Ticket", &dst_ticket)
-            .body(Vec::new())
-            .send()
-            .await
-            .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("target mover put failed: {e}")))?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let txt = resp.text().await.unwrap_or_default();
-            return Err(ApiError(
-                StatusCode::BAD_GATEWAY,
-                format!("target mover put returned {st}: {txt}"),
-            ));
-        }
-    } else {
-        let mut offset = 0u64;
-        while offset < size_bytes {
-            let end = (offset + REPL_CHUNK_SIZE - 1).min(size_bytes - 1);
-            let get_url = format!("{src_base}/v1/objects/{src_replica_id}");
-            let get_resp = state
-                .http
-                .get(&get_url)
-                .header("X-Rods-Ticket", &src_ticket)
-                .header("Range", format!("bytes={offset}-{end}"))
-                .send()
-                .await
-                .map_err(|e| {
-                    ApiError(StatusCode::BAD_GATEWAY, format!("source mover get failed: {e}"))
-                })?;
-            if !get_resp.status().is_success() {
-                let st = get_resp.status();
-                let txt = get_resp.text().await.unwrap_or_default();
-                return Err(ApiError(
-                    StatusCode::BAD_GATEWAY,
-                    format!("source mover get returned {st}: {txt}"),
-                ));
-            }
-            let chunk = get_resp.bytes().await.map_err(|e| {
-                ApiError(StatusCode::BAD_GATEWAY, format!("read source chunk failed: {e}"))
-            })?;
-
-            let put_url = format!("{dst_base}/v1/chunks/{dst_replica_id}?offset={offset}");
-            let put_resp = state
-                .http
-                .put(&put_url)
-                .header("X-Rods-Ticket", &dst_ticket)
-                .body(chunk)
-                .send()
-                .await
-                .map_err(|e| {
-                    ApiError(StatusCode::BAD_GATEWAY, format!("target mover put failed: {e}"))
-                })?;
-            if !put_resp.status().is_success() {
-                let st = put_resp.status();
-                let txt = put_resp.text().await.unwrap_or_default();
-                return Err(ApiError(
-                    StatusCode::BAD_GATEWAY,
-                    format!("target mover put returned {st}: {txt}"),
-                ));
-            }
-            offset = end + 1;
-        }
-    }
-
-    // Finalize on target mover and verify signed CommitReceipt
-    let fin_url = format!("{dst_base}/v1/uploads/{dst_replica_id}/finalize");
-    let fin_resp = state
-        .http
-        .post(&fin_url)
-        .header("X-Rods-Ticket", &dst_ticket)
-        .send()
+) -> Result<Written, ApiError> {
+    let written = state
+        .mover
+        .copy(src, dst)
         .await
-        .map_err(|e| {
-            ApiError(
-                StatusCode::BAD_GATEWAY,
-                format!("target mover finalize failed: {e}"),
-            )
-        })?;
-    if !fin_resp.status().is_success() {
-        let st = fin_resp.status();
-        let txt = fin_resp.text().await.unwrap_or_default();
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("replication failed: {e:#}")))?;
+    if written.bytes != size_bytes {
         return Err(ApiError(
             StatusCode::BAD_GATEWAY,
-            format!("target mover finalize returned {st}: {txt}"),
-        ));
-    }
-
-    let fin: FinalizeMoverResponse = fin_resp.json().await.map_err(|e| {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("invalid finalize response from target mover: {e}"),
-        )
-    })?;
-
-    let receipt = verify_receipt(&fin.signed_receipt, &state.mover_vk).map_err(|e| {
-        ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!("commit receipt verification failed: {e}"),
-        )
-    })?;
-
-    if receipt.replica_id != dst_replica_id {
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            "commit receipt replica_id mismatch".into(),
-        ));
-    }
-    if receipt.bytes_written != size_bytes {
-        return Err(ApiError(
-            StatusCode::BAD_GATEWAY,
-            format!(
-                "replicated byte count mismatch: expected {size_bytes}, got {}",
-                receipt.bytes_written
-            ),
+            format!("replicated byte count mismatch: expected {size_bytes}, got {}", written.bytes),
         ));
     }
     if let Some(expected) = expected_sha256 {
-        if !same_sha256(&receipt.sha256, expected) {
+        if !same_sha256(&written.sha256_hex, expected) {
             return Err(ApiError(
                 StatusCode::BAD_GATEWAY,
-                format!(
-                    "replicated SHA-256 mismatch: expected {expected}, got {}",
-                    receipt.sha256
-                ),
+                format!("replicated SHA-256 mismatch: expected {expected}, got {}", written.sha256_hex),
             ));
         }
     }
-
-    Ok(receipt)
+    Ok(written)
 }
 
 async fn resolve_object_id(pool: &sqlx::PgPool, logical_path: &str) -> Result<Uuid, ApiError> {
@@ -631,7 +423,7 @@ pub(crate) async fn trim_inner(
         let mover_url: String = row.get("mover_url");
         let resource_name: String = row.get("resource_name");
 
-        delete_mover_replica(state, replica_id, &physical_path, &mover_url).await?;
+        delete_mover_replica(state, &ReplicaLoc { replica_id, physical_path, mover_url }).await?;
 
         sqlx::query("DELETE FROM replicas WHERE replica_id = $1")
             .bind(replica_id)

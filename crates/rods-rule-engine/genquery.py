@@ -42,7 +42,7 @@ def _parse_select_col(spec: str) -> Tuple[str, int]:
             break
         fn = m.group(1).upper()
         inner = m.group(2).strip()
-        if fn == "ORDER":
+        if fn in ("ORDER", "ORDER_ASC"):
             flags |= _ORDER_BY
         elif fn == "ORDER_DESC":
             flags |= _ORDER_BY_DESC

@@ -259,7 +259,7 @@ def test_callback_msis() -> None:
     cb.acCreateCollByAdmin("/tempZone/home", "research-x")
     assert cb._rpc_calls[-1] == ("coll_create", {"path": "/tempZone/home/research-x", "recursive": True})
     cb.acDeleteCollByAdminIfPresent("/tempZone/home", "research-x")
-    assert cb._rpc_calls[-1] == ("coll_rm", {"path": "/tempZone/home/research-x", "recursive": True})
+    assert cb._rpc_calls[-1] == ("rm_coll", {"path": "/tempZone/home/research-x", "recursive": True})
 
     # msiExecCmd (rejects path traversal, extracts stdout/stderr)
     r_bad = cb.msiExecCmd("../bin/sh", "", "", "", 0, None)
@@ -374,7 +374,22 @@ def test_quoted_field_access() -> None:
     assert out[1] == "main", out
 
 
+def test_on_alternatives_first_match_wins() -> None:
+    eng = irl.IRLEngine()
+    eng.rules.update({r.name: [r] for r in irl.Parser(irl.tokenize(
+        'canDo(*path, *allowed, *reason) {\n'
+        ' on (*path like regex "/[^/]+/home/" ++ "research-" ++ ".*") { *allowed = true; *reason = "research"; }\n'
+        ' on (true) { *allowed = false; *reason = "fallback"; }\n'
+        '}\n')).parse_rulebase()})
+    cb = MockCallback(eng)
+    _, out = eng.call_rule("canDo", ["/tempZone/home/research-x/f", "", ""], cb, MockREI())
+    assert out[1:] == [True, "research"], out
+    _, out = eng.call_rule("canDo", ["/tempZone/home/vault-x/f", "", ""], cb, MockREI())
+    assert out[1:] == [False, "fallback"], out
+
+
 if __name__ == "__main__":
+    test_on_alternatives_first_match_wins()
     test_quoted_field_access()
     test_irl_builtins_and_constructs()
     test_callback_msis()

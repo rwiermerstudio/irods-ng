@@ -10,6 +10,7 @@ import glob
 import os
 import re
 import shlex
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -199,6 +200,12 @@ class Parser:
             self.next()
         if self.peek().kind == "OP" and self.peek().val == "{":
             return self.parse_block()
+        if self._at_rule_def():
+            # A rule file (`irule -F file.r`): one or more rule definitions. Like stock
+            # iRODS, the first one is the rule that runs; the others are helpers it may call.
+            defs = [d for d in self.parse_rulebase() if d.name.lower() not in ("input", "output")]
+            if defs:
+                return ("rule_file", defs)
         stmts = []
         while self.peek().kind != "EOF":
             if self.peek().kind == "IDENT" and self.peek().val in ("INPUT", "OUTPUT"):
@@ -206,6 +213,32 @@ class Parser:
             stmts.append(self.parse_stmt())
             self.match("OP", ";")
         return ("block", stmts)
+
+    def _at_rule_def(self) -> bool:
+        """True if the tokens at the cursor start `name { ...` or `name(args) {` / `name(args) on`."""
+        t = self.peek()
+        if t.kind != "IDENT" or t.val in ("if", "while", "for", "foreach", "else"):
+            return False
+        nxt = self.peek(1)
+        if nxt.kind == "OP" and nxt.val == "{":
+            return True
+        if not (nxt.kind == "OP" and nxt.val == "("):
+            return False
+        depth = 0
+        k = 1
+        while True:
+            tok = self.peek(k)
+            if tok.kind == "EOF":
+                return False
+            if tok.kind == "OP" and tok.val == "(":
+                depth += 1
+            elif tok.kind == "OP" and tok.val == ")":
+                depth -= 1
+                if depth == 0:
+                    after = self.peek(k + 1)
+                    return (after.kind == "OP" and after.val == "{") or (
+                        after.kind == "IDENT" and after.val.lower() == "on")
+            k += 1
 
     def parse_block(self) -> Any:
         self.expect("OP", "{")
@@ -554,13 +587,35 @@ class IRLEngine:
         toks = tokenize(rule_text)
         ast = Parser(toks).parse_exec_rule()
         env: Dict[str, Any] = {}
+        helpers: Dict[str, List[RuleDef]] = {}
+        if isinstance(ast, tuple) and ast and ast[0] == "rule_file":
+            main, rest = ast[1][0], ast[1][1:]
+            for d in rest:
+                helpers.setdefault(d.name, []).append(d)
+            ast = main.body
+        saved = {name: self.rules.get(name) for name in helpers}
+        self.rules.update(helpers)
         try:
             self._eval_stmt(ast, env, callback, rei)
             return 0
         except IRLSucceed:
             return 0
         except IRLFail as f:
+            # Surface the reason (stock iRODS puts it in the rError stack); without this the
+            # client only sees a bare error code.
+            msg = f.msg or str(f)
+            try:
+                callback.stderr_parts.append(msg + "\n")
+            except AttributeError:
+                pass
+            sys.stderr.write(f"[rods-rule-engine] rule failed ({f.code}): {msg}\n")
             return f.code
+        finally:
+            for name, prev in saved.items():
+                if prev is None:
+                    self.rules.pop(name, None)
+                else:
+                    self.rules[name] = prev
 
     def _call_rule_internal(
         self, name: str, args: List[Any], callback: Any, rei: Any
@@ -668,9 +723,13 @@ class IRLEngine:
                 return self._eval_stmt(else_b, env, callback, rei)
             return None
         if kind == "on":
+            # `rule { on (c1) {..} on (c2) {..} }` declares alternative rule bodies: like stock
+            # iRODS, only the first alternative whose condition holds is executed, so later
+            # alternatives (typically a fallback `on (true)`) must not run after a match.
             _, cond, body = node
             if self._truthy(self._eval_expr(cond, env, callback, rei)):
-                return self._eval_stmt(body, env, callback, rei)
+                self._eval_stmt(body, env, callback, rei)
+                raise IRLSucceed()
             return None
         if kind == "remote":
             _, _host, _hint, body = node

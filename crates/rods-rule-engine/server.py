@@ -742,6 +742,15 @@ class Callback:
         spec = {"cols": cols, "selects": [[c, 0] for c in cols], "conditions": conds}
         return self._ok(select_str, cond_str, spec)
 
+    def msiAddSelectFieldToGenQuery(self, col: str, func: str = "", genq_in: Any = None) -> Dict[str, Any]:
+        spec = dict(genq_in) if isinstance(genq_in, dict) else {"cols": [], "selects": [], "conditions": []}
+        # iRODS select options: MIN=2, MAX=3, SUM=4, AVG=5, COUNT=6
+        option = {"min": 2, "max": 3, "sum": 4, "avg": 5, "count": 6}.get(str(func or "").strip().lower(), 0)
+        c = str(col).strip()
+        spec["cols"] = list(spec.get("cols", [])) + [c]
+        spec["selects"] = list(spec.get("selects", [])) + [[c, option]]
+        return self._ok(col, func, spec)
+
     def msiAddConditionToGenQuery(self, col: str, op: str, val: str, genq_in: Any) -> Dict[str, Any]:
         spec = dict(genq_in) if isinstance(genq_in, dict) else {"cols": [], "selects": [], "conditions": []}
         conds = list(spec.get("conditions", []))
@@ -803,7 +812,7 @@ class Callback:
 
     def acDeleteCollByAdminIfPresent(self, parent: str, child: str) -> Dict[str, Any]:
         path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
-        self._msi_rpc("coll_rm", {"path": path, "recursive": True}, as_admin=True)
+        self._msi_rpc("rm_coll", {"path": path, "recursive": True}, as_admin=True)
         return self._ok(parent, child)
 
     # --- External command MSIs (uuGroup.r, iiVault.r, uuDatarequests.r, uuTapeArchive.r) ---
@@ -892,6 +901,16 @@ class Callback:
             home_coll = f"/{zone}/home/{gname}"
             self._msi_rpc("coll_create", {"path": home_coll, "recurse": True}, as_admin=True)
             self._msi_rpc("set_acl", {"path": home_coll, "permission": "own", "principal": gname, "recursive": True}, as_admin=True)
+            # acCreateUserZoneCollections (uuPolicies.r): group homes inherit ACLs, and research
+            # groups get a revision store under the Yoda system collection.
+            self._msi_rpc("set_acl", {"path": home_coll, "permission": "inherit", "principal": gname, "recursive": False}, as_admin=True)
+            revisions_coll = f"/{zone}/yoda/revisions"
+            if gname.startswith("research-") and self._msi_rpc(
+                    "obj_stat", {"path": revisions_coll}, as_admin=True)["status"] == 0:
+                store = f"{revisions_coll}/{gname}"
+                self._msi_rpc("coll_create", {"path": store, "recursive": True}, as_admin=True)
+                self._msi_rpc("set_acl", {"path": store, "permission": "own", "principal": gname, "recursive": True}, as_admin=True)
+                self._msi_rpc("set_acl", {"path": store, "permission": "inherit", "principal": gname, "recursive": False}, as_admin=True)
 
             ro_group = f"read-{suffix}"
             self._msi_rpc("sudo_group_add", {"group_name": ro_group}, as_admin=True)
@@ -912,8 +931,33 @@ class Callback:
 
         return self._ok(group_name, initial_attr, initial_val, initial_unit, policy_kvp)
 
+    def _coll_is_empty(self, path: str) -> bool:
+        p = str(path).rstrip("/").replace("'", "''")
+        subs, _ = self._exec_genquery1(selects=[["COLL_ID", 0]], conditions=[["COLL_PARENT_NAME", f"= '{p}'"]],
+                                       max_rows=1, as_admin=True)
+        objs, _ = self._exec_genquery1(selects=[["DATA_ID", 0]], conditions=[["COLL_NAME", f"= '{p}'"]],
+                                       max_rows=1, as_admin=True)
+        return not subs and not objs
+
     def msiSudoGroupRemove(self, group_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
-        self._msi_rpc("sudo_group_remove", {"group_name": str(group_name)}, as_admin=True)
+        gname = str(group_name)
+        r = self._msi_rpc("sudo_group_remove", {"group_name": gname}, as_admin=True)
+        if r["status"] != 0:
+            return self._err(r["status"], group_name, policy_kvp)
+        # Like `iadmin rmgroup`: drop the group's (empty) home and trash collections.
+        zone = getattr(getattr(getattr(self._rei, "rsComm", None), "clientUser", None), "rodsZone", "tempZone") or "tempZone"
+        for coll in (f"/{zone}/home/{gname}", f"/{zone}/trash/home/{gname}"):
+            try:
+                if self._msi_rpc("obj_stat", {"path": coll}, as_admin=True)["status"] == 0 and self._coll_is_empty(coll):
+                    self._msi_rpc("rm_coll", {"path": coll}, as_admin=True)
+            except RuntimeError as e:
+                sys.stderr.write(f"[rods-rule-engine] cleanup of {coll} failed: {e}\n")
+        # Post-operation policy of the sudo microservices (Yoda: remove read-/vault- groups).
+        if self._irl.has_rule("acPostSudoGroupRemove"):
+            try:
+                self._irl.call_rule("acPostSudoGroupRemove", [gname, policy_kvp], self, self._rei)
+            except Exception as e:  # noqa: BLE001 - a failing post policy must not undo the removal
+                sys.stderr.write(f"[rods-rule-engine] acPostSudoGroupRemove({gname}) failed: {e}\n")
         return self._ok(group_name, policy_kvp)
 
     def msiSudoGroupMemberAdd(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:

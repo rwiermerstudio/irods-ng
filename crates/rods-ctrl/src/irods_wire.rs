@@ -265,6 +265,30 @@ pub fn xml_unescape(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Append the character for an entity / character reference (`&gt;`, `&#96;`, ...).
+///
+/// quick-xml (>= 0.38) reports references as separate `Event::GeneralRef` events instead of
+/// leaving them inside `Event::Text`, so they must be resolved explicitly; ignoring them
+/// silently drops every `<`, `>`, `&`, `"` and `'` that clients escape (e.g. comparisons in
+/// rule text sent with EXEC_MY_RULE).
+fn push_xml_ref(content: &mut String, r: &quick_xml::events::BytesRef<'_>) {
+    match r.as_ref() {
+        "lt" => content.push('<'),
+        "gt" => content.push('>'),
+        "amp" => content.push('&'),
+        "quot" => content.push('"'),
+        "apos" => content.push('\''),
+        other => match r.resolve_char_ref() {
+            Ok(Some(ch)) => content.push(ch),
+            _ => {
+                content.push('&');
+                content.push_str(other);
+                content.push(';');
+            }
+        },
+    }
+}
+
 /// Extract the text content of the first occurrence of `<tag>...</tag>`.
 pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
@@ -278,13 +302,16 @@ pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
                 content.clear();
             }
             Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag => {
-                return Some(xml_unescape(&content));
+                return Some(content);
             }
             Ok(Event::Empty(e)) if e.name().as_ref() == tag => {
                 return Some(String::new());
             }
             Ok(Event::Text(e)) if in_tag => {
                 content.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) if in_tag => {
+                push_xml_ref(&mut content, &r);
             }
             Ok(Event::CData(e)) if in_tag => {
                 content.push_str(e.as_ref());
@@ -311,13 +338,16 @@ pub fn xml_all_tags(xml: &str, tag: &str) -> Vec<String> {
             }
             Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag => {
                 in_tag = false;
-                out.push(xml_unescape(&content));
+                out.push(std::mem::take(&mut content));
             }
             Ok(Event::Empty(e)) if e.name().as_ref() == tag => {
                 out.push(String::new());
             }
             Ok(Event::Text(e)) if in_tag => {
                 content.push_str(e.as_ref());
+            }
+            Ok(Event::GeneralRef(r)) if in_tag => {
+                push_xml_ref(&mut content, &r);
             }
             Ok(Event::CData(e)) if in_tag => {
                 content.push_str(e.as_ref());
@@ -394,4 +424,25 @@ pub fn build_rerror_xml(status: i32, msg: &str) -> String {
         "<RError_PI>\n<count>1</count>\n<RErrMsg_PI>\n<status>{status}</status>\n<msg>{}</msg>\n</RErrMsg_PI>\n</RError_PI>\n",
         xml_escape(msg)
     )
+}
+
+#[cfg(test)]
+mod xml_ref_tests {
+    use super::*;
+
+    #[test]
+    fn xml_tag_resolves_entity_and_char_references() {
+        let xml = "<ExecMyRuleInp_PI><myRule>@external rule { if (*a &gt; 0 &amp;&amp; *b &lt; 2) { writeLine(&quot;stdout&quot;, &apos;x&apos; ++ &#96;y&#96;); } }</myRule></ExecMyRuleInp_PI>";
+        assert_eq!(
+            xml_tag(xml, "myRule").as_deref(),
+            Some("@external rule { if (*a > 0 && *b < 2) { writeLine(\"stdout\", 'x' ++ `y`); } }")
+        );
+    }
+
+    #[test]
+    fn xml_tag_does_not_double_unescape() {
+        let xml = "<a><b>&amp;lt;literal&amp;gt;</b></a>";
+        assert_eq!(xml_tag(xml, "b").as_deref(), Some("&lt;literal&gt;"));
+        assert_eq!(xml_all_tags("<a><b>x &gt; y</b><b>&#10;</b></a>", "b"), vec!["x > y".to_string(), "\n".to_string()]);
+    }
 }

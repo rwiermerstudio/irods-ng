@@ -339,6 +339,26 @@ pub async fn internal_msi(
             let principal = s("principal");
             let perm_str = s("permission");
             let recursive = p.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
+            // inherit/noinherit carry no principal (e.g. Yoda's
+            // msiSudoObjAclSet("recursive", "inherit", "", <group home>)), so handle them before
+            // the principal lookup.
+            if perm_str == "inherit" || perm_str == "noinherit" {
+                let inh = if perm_str == "inherit" { "1" } else { "0" };
+                let coll = path.trim_end_matches('/');
+                let _ = sqlx::query(
+                    "UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)",
+                )
+                .bind(inh)
+                .bind(coll)
+                .bind(recursive)
+                .bind(format!("{coll}/%"))
+                .execute(&state.pool)
+                .await;
+                return Ok(Json(InternalMsiResp {
+                    status: 0,
+                    data: serde_json::json!({}),
+                }));
+            }
             let perm = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null);
             let uname = principal.split('#').next().unwrap_or(&principal);
             let pid: Option<Uuid> =
@@ -353,18 +373,6 @@ pub async fn internal_msi(
                     data: serde_json::json!({ "error": "principal not found" }),
                 }));
             };
-            if perm_str == "inherit" || perm_str == "noinherit" {
-                let inh = if perm_str == "inherit" { "1" } else { "0" };
-                let _ = sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE path = $2")
-                    .bind(inh)
-                    .bind(path.trim_end_matches('/'))
-                    .execute(&state.pool)
-                    .await;
-                return Ok(Json(InternalMsiResp {
-                    status: 0,
-                    data: serde_json::json!({}),
-                }));
-            }
             if let Some((tkind, tid)) = resolve_target_id(&state, "", &path).await? {
                 apply_acl_single(&state, tkind, tid, pid, perm).await?;
                 if recursive && tkind == "collection" {
@@ -654,6 +662,7 @@ pub async fn internal_msi(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                crate::acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
                 sqlx::query(
                     "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
                      VALUES ($1, $2, $3, 0, $4, 0, 'good')",
@@ -1029,6 +1038,9 @@ async fn create_coll_internal(
             .execute(&state.pool)
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            if let Some(pid) = parent_id {
+                crate::acl::inherit_parent_acls(&state.pool, pid, "collection", new_id).await;
+            }
             parent_id = Some(new_id);
         }
     }

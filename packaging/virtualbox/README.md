@@ -86,6 +86,18 @@ in `research-smoke-test`. Set `YODA_SKIP_SMOKE_TEST=1` to skip it.
 Not covered yet: approving a publication needs a DataCite (mock) endpoint and a public landing
 page host, which the appliance does not have.
 
+## If provisioning was interrupted
+
+If the VM is shut down before provisioning finished (for example an OVA exported by an older
+version of `build-yoda-ova.sh`, which could export before the Yoda setup was done), the unit
+`irods-ng-provision.service` finishes it on the next boot. Check with:
+
+```bash
+ls /var/lib/irods-ng/provisioned            # present when provisioning completed
+sudo tail -n 30 /var/log/irods-ng-provision.log
+cat /opt/irods-ng/BUILD_COMMIT              # irods-ng commit the appliance was built from
+```
+
 ## Re-running provisioning
 
 The script is idempotent and safe to run on an existing installation:

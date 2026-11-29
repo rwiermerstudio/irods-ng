@@ -81,6 +81,42 @@ on_exit() {
   fi
 }
 trap on_exit EXIT
+
+# Only one provisioning run at a time (cloud-init, the boot-time unit below, or by hand).
+exec 9>/run/irods-ng-provision.lock
+if ! flock -n 9; then
+  echo "[irods-ng] another provisioning run is active; waiting for it"
+  flock 9
+fi
+
+# If the VM is shut down before provisioning has finished (or a run failed), finish it on the
+# next boot. The settings of this run are kept for that (they hold no secrets).
+mkdir -p /etc/irods-ng
+cat >/etc/irods-ng/provision.env <<ENV
+IRODS_NG_REPO=${IRODS_NG_REPO}
+IRODS_NG_REF=${IRODS_NG_REF}
+YODA_VERSION=${YODA_VERSION}
+RODS_ZONE=${RODS_ZONE}
+ENV
+chmod 0600 /etc/irods-ng/provision.env
+cat >/etc/systemd/system/irods-ng-provision.service <<'UNIT'
+[Unit]
+Description=Finish irods-ng / Yoda provisioning
+Wants=network-online.target
+After=network-online.target cloud-init.target
+ConditionPathExists=!/var/lib/irods-ng/provisioned
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/irods-ng/provision.env
+ExecStart=/usr/local/sbin/provision-rocky9.sh
+TimeoutStartSec=0
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+systemctl enable irods-ng-provision.service >/dev/null 2>&1 || true
 BUILD_CACHE=/var/cache/irods-ng-build
 
 # git_sync <repo> <ref> <dir>: shallow checkout of a branch/tag into <dir> (clone or update).

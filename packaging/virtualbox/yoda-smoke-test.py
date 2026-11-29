@@ -36,6 +36,7 @@ class Portal:
         self.base = base.rstrip("/")
         self.user = user
         self.s = requests.Session()
+        self.s.trust_env = False  # talk to the local portal directly, never through a proxy
         self.s.verify = False
         r = self.s.get(f"{self.base}/user/login", timeout=60)
         r.raise_for_status()
@@ -165,8 +166,18 @@ def main() -> int:
     check("group manager: group_data lists research group",
           lambda: _assert(any(g.get("name") == group for g in _groups(researcher)), f"{group} not in group_data"))
     def _schemas() -> None:
-        res = (ga or researcher).api("schema_get_schemas", {})["data"]
-        _assert("default-3" in res.get("schemas", []), f"default-3 not selectable at group create: {res}")
+        # Exactly what the group manager page uses: the schema list rendered into the page and
+        # the select2 lookup of the "Metadata schema" field in the "Add group" form.
+        p = ga or researcher
+        page = p.s.get(f"{p.base}/group_manager/", timeout=120)
+        page.raise_for_status()
+        m = re.search(r"Yoda\.groupManager\.load\(.*?, (\[[^\]]*\]), '([^']*)'", page.text, re.S)
+        _assert(m is not None and "default-3" in m.group(1), "no schemas in the group manager page")
+        r = p.s.post(f"{p.base}/group_manager/get_schemas", data={"csrf_token": p.csrf, "query": ""},
+                     headers={"Referer": f"{p.base}/group_manager/"}, timeout=120)
+        r.raise_for_status()
+        schemas = r.json().get("schemas", [])
+        _assert("default-3" in schemas, f"default-3 not offered in the Add group form: {schemas}")
     check("group manager: metadata schemas selectable", _schemas)
     if ga:
         tmp_group = f"research-smoke-tmp-{run_id}".lower()
@@ -305,7 +316,8 @@ def main() -> int:
             last = None
             for _ in range(24):
                 try:
-                    r = requests.get(url, auth=(args.user, password), verify=False, timeout=30)
+                    r = requests.get(url, auth=(args.user, password), verify=False, timeout=30,
+                                     proxies={"http": "", "https": ""})
                     if r.status_code == 200 and b"Hello" in r.content:
                         return
                     last = f"HTTP {r.status_code}"

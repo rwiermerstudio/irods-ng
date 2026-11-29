@@ -189,7 +189,7 @@ pub(super) async fn handle_gen_query(
 /// `CAT_NO_ROWS_FOUND` with an empty `GenQueryOut_PI`, as iRODS sends it (rsGenQuery
 /// always allocates the output struct). The 5.x iCommands free the struct they unpack from
 /// the reply, so a reply without it crashes `imeta ls`, `iqstat` and friends.
-async fn write_genquery_no_rows(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
+pub(super) async fn write_genquery_no_rows(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
     if conn.native_prot {
         let mut b = NativeBuf::new();
         for _ in 0..4 {

@@ -7,9 +7,11 @@ mod coll;
 mod data_obj;
 mod fd_info;
 mod fd_io;
+mod misc;
 mod obf;
 mod query;
 mod replica;
+mod specific_query;
 mod ticket;
 mod replica_tokens;
 mod transfer;
@@ -73,6 +75,7 @@ const MOD_AVU_METADATA_AN: i32 = 706;
 const MOD_ACCESS_CONTROL_AN: i32 = 707;
 const PAM_AUTH_REQUEST_AN: i32 = 725;
 const TICKET_ADMIN_AN: i32 = 723;
+const SPECIFIC_QUERY_AN: i32 = 722;
 const OPEN_COLLECTION_AN: i32 = 780;
 const READ_COLLECTION_AN: i32 = 781;
 const CLOSE_COLLECTION_AN: i32 = 782;
@@ -80,6 +83,12 @@ const SSL_START_AN: i32 = 1100;
 const SSL_END_AN: i32 = 1101;
 const GET_FILE_DESCRIPTOR_INFO_APN: i32 = 20000;
 const REPLICA_CLOSE_APN: i32 = 20004;
+const DATA_OBJECT_MODIFY_INFO_APN: i32 = 20001;
+const REPLICA_OPEN_APN: i32 = 20003;
+const TOUCH_APN: i32 = 20007;
+const PROC_STAT_AN: i32 = 690;
+const ZONE_REPORT_AN: i32 = 10205;
+const GENQUERY2_AN: i32 = 10221;
 const AUTH_PLUG_REQ_AN: i32 = 1201;
 const AUTHENTICATION_APN: i32 = 110000;
 
@@ -315,6 +324,7 @@ pub async fn serve_irods_protocol(
         tls = tls_acceptor.is_some(),
         max_conns,
         idle_timeout_secs = idle_timeout.as_secs(),
+        version = server_version().0,
         "starting native iRODS wire protocol listener"
     );
     let acceptor = Arc::new(tls_acceptor);
@@ -414,8 +424,11 @@ async fn handle_connection(
     }
 
     // 3. Send Version_PI
-    let version_xml = "<Version_PI>\n<status>0</status>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<reconnPort>0</reconnPort>\n<reconnAddr></reconnAddr>\n<cookie>0</cookie>\n</Version_PI>\n";
-    write_msg(&mut stream, "RODS_VERSION", 0, version_xml, "", &[]).await?;
+    let version_xml = format!(
+        "<Version_PI>\n<status>0</status>\n<relVersion>{}</relVersion>\n<apiVersion>d</apiVersion>\n<reconnPort>0</reconnPort>\n<reconnAddr></reconnAddr>\n<cookie>0</cookie>\n</Version_PI>\n",
+        server_version().0
+    );
+    write_msg(&mut stream, "RODS_VERSION", 0, &version_xml, "", &[]).await?;
 
     // 3b. If CS_NEG_USE_SSL negotiated, immediately perform TLS handshake + consume
     // encryption-algorithm header and SHARED_SECRET frame sent by client.
@@ -503,12 +516,13 @@ async fn handle_connection(
                 auth::handle_auth_response(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             GET_MISC_SVR_INFO_AN => {
-                let now = Utc::now().timestamp();
+                let (version, boot) = server_version();
+                let now = *boot;
                 if conn.native_prot {
                     let mut b = NativeBuf::new();
                     b.put_i32(1);
                     b.put_u32(now as u32);
-                    b.put_cstr("rods4.3.3");
+                    b.put_cstr(version);
                     b.put_cstr("d");
                     b.put_cstr(&state.zone_name);
                     b.put_i32(0); // BinBytesBuf_PI.buflen
@@ -516,7 +530,8 @@ async fn handle_connection(
                     write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
                 } else {
                     let xml = format!(
-                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
+                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>{}</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
+                        version,
                         xml_escape(&state.zone_name)
                     );
                     write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
@@ -536,6 +551,24 @@ async fn handle_connection(
             }
             RM_COLL_AN => {
                 coll::handle_rm_coll(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            REPLICA_OPEN_APN => {
+                fd_info::handle_replica_open(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            TOUCH_APN => {
+                misc::handle_touch(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJECT_MODIFY_INFO_APN => {
+                misc::handle_data_object_modify_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            PROC_STAT_AN => {
+                misc::handle_proc_stat(&mut stream, &conn).await?;
+            }
+            ZONE_REPORT_AN => {
+                misc::handle_zone_report(&mut stream, &state, &conn).await?;
+            }
+            GENQUERY2_AN => {
+                misc::handle_genquery2(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             GET_FILE_DESCRIPTOR_INFO_APN => {
                 fd_info::handle_get_file_descriptor_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
@@ -559,6 +592,9 @@ async fn handle_connection(
             }
             DATA_OBJ_GET_AN => {
                 transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            SPECIFIC_QUERY_AN => {
+                specific_query::handle_specific_query(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
             TICKET_ADMIN_AN => {
                 ticket::handle_ticket_admin(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
@@ -690,6 +726,19 @@ async fn handle_connection(
     Ok(())
 }
 
+/// The release version reported to clients (`rods<RODS_IRODS_VERSION>`, default 4.3.3)
+/// and the server boot time (first use, i.e. the first connection after start).
+/// iCommands 5.x warn about a major version mismatch with 4.x; python-irodsclient picks
+/// its protocol features from this version, so change it only after testing your clients.
+fn server_version() -> (&'static str, &'static i64) {
+    static V: std::sync::OnceLock<(String, i64)> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        let ver = std::env::var("RODS_IRODS_VERSION").ok().filter(|s| !s.trim().is_empty());
+        (format!("rods{}", ver.as_deref().unwrap_or("4.3.3").trim()), Utc::now().timestamp())
+    });
+    (v.0.as_str(), &v.1)
+}
+
 /// Map an iRODS API number to `(category, action, api_name, is_read)`.
 /// Returns `None` for low-level transport/chunk/handshake frames that should not flood audit logs.
 fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'static str, bool)> {
@@ -704,6 +753,11 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
         DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        REPLICA_OPEN_APN => Some(("data", "data.open", "REPLICA_OPEN_APN", true)),
+        TOUCH_APN => Some(("data", "data.touch", "TOUCH_APN", false)),
+        DATA_OBJECT_MODIFY_INFO_APN => Some(("data", "data.modify_info", "DATA_OBJECT_MODIFY_INFO_APN", false)),
+        GENQUERY2_AN => Some(("query", "query.genquery2", "GENQUERY2_AN", true)),
+        SPECIFIC_QUERY_AN => Some(("query", "query.specific", "SPECIFIC_QUERY_AN", true)),
         TICKET_ADMIN_AN => Some(("ticket", "ticket.admin", "TICKET_ADMIN_AN", false)),
         DATA_OBJ_REPL_AN => Some(("data", "data.replicate", "DATA_OBJ_REPL_AN", false)),
         DATA_OBJ_TRIM_AN => Some(("data", "data.trim", "DATA_OBJ_TRIM_AN", false)),

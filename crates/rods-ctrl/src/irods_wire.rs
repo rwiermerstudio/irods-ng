@@ -36,11 +36,47 @@ impl IrodsStream {
     pub async fn downgrade_tls(self) -> Result<Self> {
         match self {
             IrodsStream::Tls(mut tls) => {
-                let _ = tls.shutdown().await;
-                let (tcp, _server_conn) = tls.into_inner();
+                // The client's two-phase SSL_shutdown waits for our close_notify. Send it
+                // without TlsStream::shutdown, which would also half-close the TCP socket
+                // that the connection continues on in plain text.
+                tls.get_mut().1.send_close_notify();
+                let _ = tls.flush().await;
+                let (mut tcp, _server_conn) = tls.into_inner();
+                discard_tls_close_notify(&mut tcp).await;
                 Ok(IrodsStream::Plain(tcp))
             }
             plain @ IrodsStream::Plain(_) => Ok(plain),
+        }
+    }
+}
+
+/// After SSL_END the iRODS client sends its TLS close_notify (in TLS 1.3 an encrypted
+/// application-data record) and then continues in plain text. Drop such records from the
+/// socket so the next read sees the plain iRODS header. Plain iRODS messages start with
+/// a big-endian header length, whose first byte is 0, so they are never mistaken for a
+/// record (content types 0x15 alert, 0x17 application data).
+async fn discard_tls_close_notify(tcp: &mut TcpStream) {
+    loop {
+        let mut hdr = [0u8; 5];
+        let peeked = tokio::time::timeout(std::time::Duration::from_millis(500), tcp.peek(&mut hdr)).await;
+        let Ok(Ok(n)) = peeked else { return };
+        if n < 3 || !matches!(hdr[0], 0x15 | 0x17) || hdr[1] != 0x03 {
+            return;
+        }
+        if n < 5 {
+            // Header split across segments: wait for the rest.
+            let mut full = [0u8; 5];
+            if tokio::time::timeout(std::time::Duration::from_millis(500), tcp.read_exact(&mut full)).await.is_err() {
+                return;
+            }
+            hdr = full;
+        } else if tcp.read_exact(&mut hdr).await.is_err() {
+            return;
+        }
+        let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+        let mut body = vec![0u8; len];
+        if tcp.read_exact(&mut body).await.is_err() {
+            return;
         }
     }
 }

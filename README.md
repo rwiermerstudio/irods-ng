@@ -71,9 +71,27 @@ rods-cli irestore --days 7 --tier Expedited /tempZone/home/rods/archive.tar
 
 Any OpenDAL-specific option can also be passed via `--backend-opt KEY=VALUE` or `RODS_BACKEND_OPT_<KEY>=<VALUE>`.
 
+## Running behind PgBouncer
+
+`rods-ctrl serve` can connect to PostgreSQL through PgBouncer in `transaction` pooling mode:
+
+```bash
+RODS_DB_PGBOUNCER=1 rods-ctrl serve      # or: rods-ctrl serve --db-pgbouncer
+```
+
+Requirements and notes:
+
+- **PgBouncer 1.21 or newer with `max_prepared_statements` set above 0** (for example `max_prepared_statements = 200`). sqlx uses named protocol-level prepared statements. Without PgBouncer's prepared statement tracking you get `prepared statement "sqlx_s_N" does not exist` or `... already exists`. Turning prepared statements off on the client side does not help, because sqlx's unnamed statements are sent across two protocol syncs, which PgBouncer can route to different server connections.
+- `RODS_DB_PGBOUNCER=1` stops sending the `extra_float_digits` startup parameter, which PgBouncer rejects. Alternatively, add it to PgBouncer's `ignore_startup_parameters`.
+- Run `rods-ctrl migrate` directly against PostgreSQL, not through PgBouncer, because migrations take a session-level advisory lock. `--auto-migrate` is refused in PgBouncer mode.
+- Give PgBouncer a `default_pool_size` at least as large as `RODS_DB_MAX_CONNS` for each `rods-ctrl` instance. Some handlers run a pool query while holding a transaction, so a smaller server pool can deadlock under load.
+
+`scripts/e2e-pgbouncer.sh` runs the stack through PgBouncer in transaction mode with a concurrent workload, and CI runs it on every push. Run it with `PGB_MAX_PREPARED=0` to reproduce the failure.
+
 ## Migration & Testing Scripts
 
 - `scripts/migrate_icat_to_rods_ng.py`: Migrates an existing iRODS ICAT PostgreSQL database to the `rods-ng` schema.
+- `scripts/e2e-pgbouncer.sh`: Runs `rods-ctrl` migrate, serve and a concurrent CLI/GenQuery2 workload through PgBouncer in transaction pooling mode.
 - `scripts/e2e-m2.sh`: End-to-end suite for `rods-cli` / iCommands, GenQuery2, ACLs, AVUs, and resource trees.
 - `scripts/test_storage_backends.py`: Live multi-backend E2E suite verifying S3 (SigV4), POSIX, Memory, and cross-backend POSIX → S3 replication.
 - `scripts/test_yoda_portal.py`: Live verification against unmodified `yoda-portal` over strict TLS.

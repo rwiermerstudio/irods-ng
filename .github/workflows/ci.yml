@@ -198,6 +198,53 @@ jobs:
           ./target/release/rods-cli irm /tempZone/home/rods/ci_test/sample.txt
           echo "PASS: full integration test succeeded!"
 
+  integration-pgbouncer:
+    name: Integration (PgBouncer transaction pooling)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rods
+          POSTGRES_PASSWORD: rods_ci_password
+          POSTGRES_DB: rods_ng_pgb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rods -d rods_ng_pgb"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Install PgBouncer
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pgbouncer
+          sudo systemctl stop pgbouncer || true
+          pgbouncer --version
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Run rods-ctrl through PgBouncer (pool_mode=transaction)
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: "5432"
+          PG_USER: rods
+          PG_PASSWORD: rods_ci_password
+          PG_DB: rods_ng_pgb
+        run: ./scripts/e2e-pgbouncer.sh
+
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-24.04

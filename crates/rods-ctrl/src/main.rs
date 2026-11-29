@@ -43,7 +43,7 @@ use rods_core::{
     ResourceInfo, ServerVersionInfo, SessionClaims, SysMetaInfo, TicketOp, AUDIT_SCHEMA_VERSION,
 };
 use serde::Deserialize;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{PgPool, Row};
 use tower_http::trace::TraceLayer;
 use tracing::info;
@@ -94,6 +94,17 @@ enum Command {
         database_url_file: Option<String>,
         #[arg(long, env = "RODS_DB_MAX_CONNS", default_value_t = 50)]
         db_max_conns: u32,
+        /// Connect through PgBouncer in transaction pooling mode: skip the
+        /// `extra_float_digits` startup parameter PgBouncer rejects and refuse
+        /// `--auto-migrate`. Needs PgBouncer >= 1.21 with `max_prepared_statements > 0`
+        /// (see README); run `migrate` directly against PostgreSQL.
+        #[arg(
+            long,
+            env = "RODS_DB_PGBOUNCER",
+            default_value_t = false,
+            value_parser = clap::builder::BoolishValueParser::new()
+        )]
+        db_pgbouncer: bool,
         #[arg(long, env = "RODS_CTRL_PRIVATE_KEY_FILE")]
         ctrl_private_key_file: Option<String>,
         #[arg(long, env = "RODS_MOVER_PUBLIC_KEY")]
@@ -216,6 +227,43 @@ pub(crate) fn authenticate(
         .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing bearer token".into()))?;
     verify_session(auth, &state.ctrl_vk)
         .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, format!("invalid session: {e}")))
+}
+
+/// Build PostgreSQL connect options from a URL, optionally in PgBouncer-compatible mode.
+///
+/// PgBouncer rejects the `extra_float_digits` startup parameter sqlx sends by default
+/// (`unsupported startup parameter`), so it is omitted in PgBouncer mode. PostgreSQL 12+
+/// already emits shortest-exact float text, so nothing is lost.
+///
+/// Prepared statements are left as sqlx's named, cached statements on purpose. sqlx's
+/// unnamed-statement path sends Parse and Bind in separate protocol syncs, which
+/// PgBouncer may route to different server connections in transaction mode (`unnamed
+/// prepared statement does not exist`, `bind message supplies N parameters`). Named
+/// statements work once PgBouncer >= 1.21 tracks them (`max_prepared_statements > 0`).
+fn db_connect_options(database_url: &str, pgbouncer: bool) -> Result<PgConnectOptions> {
+    let opts: PgConnectOptions = database_url
+        .parse()
+        .context("parse PostgreSQL connection URL")?;
+    Ok(if pgbouncer {
+        opts.extra_float_digits(None)
+    } else {
+        opts
+    })
+}
+
+async fn connect_db(database_url: &str, max_conns: u32, pgbouncer: bool) -> Result<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(max_conns)
+        .connect_with(db_connect_options(database_url, pgbouncer)?)
+        .await
+        .context("connect to PostgreSQL")?;
+    if pgbouncer {
+        info!(
+            "PgBouncer mode: requires PgBouncer >= 1.21 with max_prepared_statements > 0 \
+             when pool_mode is transaction or statement"
+        );
+    }
+    Ok(pool)
 }
 
 async fn run_migrations_and_bootstrap(
@@ -2059,10 +2107,7 @@ async fn main() -> Result<()> {
                 file_path: admin_password_file.as_deref(),
                 env_name: "RODS_ADMIN_PASSWORD",
             })?;
-            let pool = PgPoolOptions::new()
-                .max_connections(5)
-                .connect(&database_url)
-                .await?;
+            let pool = connect_db(&database_url, 5, false).await?;
             run_migrations_and_bootstrap(&pool, &zone_name, &admin_user, &admin_password).await?;
             info!("Migration and bootstrap complete.");
         }
@@ -2076,6 +2121,7 @@ async fn main() -> Result<()> {
             internal_secret_file,
             database_url_file,
             db_max_conns,
+            db_pgbouncer,
             ctrl_private_key_file,
             mover_public_key,
             mover_public_key_file,
@@ -2136,12 +2182,15 @@ async fn main() -> Result<()> {
                 audit_peps,
             })?;
 
-            let pool = PgPoolOptions::new()
-                .max_connections(db_max_conns)
-                .connect(&database_url)
-                .await
-                .context("connect to PostgreSQL")?;
+            let pool = connect_db(&database_url, db_max_conns, db_pgbouncer).await?;
 
+            if auto_migrate && db_pgbouncer {
+                anyhow::bail!(
+                    "RODS_AUTO_MIGRATE cannot be used with RODS_DB_PGBOUNCER: migrations take \
+                     a session-level advisory lock that PgBouncer transaction pooling can \
+                     leak; run `rods-ctrl migrate` directly against PostgreSQL instead"
+                );
+            }
             if auto_migrate {
                 let admin_password = rods_core::require_secret(rods_core::SecretSpec {
                     cred_name: "admin_password",

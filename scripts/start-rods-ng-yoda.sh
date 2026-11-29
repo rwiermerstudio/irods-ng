@@ -73,6 +73,7 @@ RODS_MOVER_PUBLIC_KEY_FILE="$CREDDIR/mover_public_key" \
 RODS_RULE_ENGINE_URL="unix://$RULE_UDS" \
 RODS_INTERNAL_UDS="$CTRL_UDS" \
 RODS_YODA_FAST_PEPS="${RODS_YODA_FAST_PEPS:-1}" \
+RODS_PEP_POST_MODE="${RODS_PEP_POST_MODE:-sync}" \
 RODS_DB_MAX_CONNS=60 \
   "$REPO/target/release/rods-ctrl" serve >"$LOGDIR/ctrl.log" 2>&1 &
 echo $! >"$LOGDIR/ctrl.pid"

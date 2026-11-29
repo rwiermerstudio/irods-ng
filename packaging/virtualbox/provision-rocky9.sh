@@ -543,6 +543,8 @@ Environment=RODS_MOVER_PUBLIC_KEY_FILE=${CERTS}/mover_public_key
 Environment=RODS_RULE_ENGINE_URL=unix:///run/irods-ng/rule-engine.sock
 Environment=RODS_INTERNAL_UDS=/run/irods-ng/ctrl-internal.sock
 Environment=RODS_YODA_FAST_PEPS=1
+# Post-PEPs run synchronously, as on iRODS (Yoda metadata ingest relies on the ordering).
+Environment=RODS_PEP_POST_MODE=sync
 Environment=RODS_ZONE_NAME=${RODS_ZONE}
 ExecStart=${PREFIX}/bin/rods-ctrl serve
 Restart=always

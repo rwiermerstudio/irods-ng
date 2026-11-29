@@ -437,7 +437,7 @@ async fn add_resource(e: &Env, name: &str) {
 }
 
 fn wreq(path: &str, truncate: bool, parents: bool) -> WriteReq {
-    WriteReq { path: p(path), resource: None, create: true, truncate, parents, open_flags: 0, force: true, size_hint: 0 }
+    WriteReq { path: p(path), purpose: super::write::Purpose::Write, resource: None, create: true, truncate, parents, open_flags: 0, force: true, size_hint: 0 }
 }
 
 async fn replica_row(e: &Env, rid: Uuid) -> (ReplicaStatus, i64, Option<String>, String) {
@@ -543,4 +543,134 @@ async fn write_permissions_inheritance_and_failed_create(pool: PgPool) {
     let failed = format!("{home}/failed.txt");
     assert!(matches!(begin(&wire, wreq(&failed, true, false)).await, Err(OpError::Mover(_))));
     assert!(obj_at(&e, &failed).await.is_none());
+}
+
+// ---------------------------------------------------------------------------------------
+// read::open / copy::copy
+// ---------------------------------------------------------------------------------------
+
+use super::copy::{copy, CopyReq};
+use super::read::{open, ReadReq};
+
+async fn write_file(e: &Env, ctx: &OpCtx<'_>, path: &str, data: &'static [u8]) -> super::write::WriteHandle {
+    let h = begin(ctx, wreq(path, true, true)).await.unwrap();
+    e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(data)).await.unwrap();
+    let written = e.state.mover.finalize(&h.replica).await.unwrap();
+    commit(ctx, &h, &written, None).await.unwrap();
+    h
+}
+
+fn creq(src: &str, dst: &str) -> CopyReq {
+    CopyReq { src: p(src), dst: p(dst), resource: None, force: false, parents: false }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn read_pick_follows_the_profile(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let http = ctx(&e, &alice, &Profile::HTTP);
+    let path = format!("/{ZONE}/home/{ALICE}/r.txt");
+    let first = write_file(&e, &wire, &path, b"one").await;
+
+    // A second good replica on another resource.
+    add_resource(&e, "bResc").await;
+    let second = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
+         SELECT $1, $2, resource_id, 1, 'b/r.txt', 3, 'good' FROM resources WHERE name = 'bResc'",
+    )
+    .bind(second)
+    .bind(first.object_id)
+    .execute(&e.state.pool)
+    .await
+    .unwrap();
+    async fn pick(c: &OpCtx<'_>, path: &str) -> Result<Uuid, OpError> {
+        open(c, ReadReq { path: p(path), resource: None }).await.map(|h| h.replica.replica_id)
+    }
+    let set = |sql: &'static str| {
+        let pool = e.state.pool.clone();
+        async move { sqlx::query(sql).execute(&pool).await.unwrap() }
+    };
+
+    // Both good and up: the lowest replica number, under both profiles.
+    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
+    assert_eq!(pick(&http, &path).await.unwrap(), first.replica.replica_id);
+    let h = open(&http, ReadReq { path: p(&path), resource: None }).await.unwrap();
+    assert_eq!((h.size, h.irods_checksum.is_some()), (3, true));
+
+    // The first resource down: only HTTP skips it.
+    set("UPDATE resources SET status = 'down' WHERE name = 'aResc'").await;
+    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
+    assert_eq!(pick(&http, &path).await.unwrap(), second);
+
+    // HTTP can be pointed at a resource.
+    set("UPDATE resources SET status = 'up' WHERE name = 'aResc'").await;
+    let on_b = open(&http, ReadReq { path: p(&path), resource: Some("bResc".into()) }).await.unwrap();
+    assert_eq!(on_b.replica.replica_id, second);
+
+    // No good replica: the wire still reads the first one, HTTP finds nothing.
+    set("UPDATE replicas SET status = 'stale'").await;
+    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
+    assert!(matches!(pick(&http, &path).await, Err(OpError::NotFound(_))));
+
+    // A missing object, and no ReadObject on someone else's object.
+    assert!(matches!(open(&wire, ReadReq { path: p(&format!("{path}.no")), resource: None }).await, Err(OpError::NotFound(_))));
+    let admin = claims(&e, ADMIN).await;
+    let theirs = format!("/{ZONE}/home/{ADMIN}/r.txt");
+    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
+    assert!(matches!(pick(&http, &theirs).await, Err(OpError::Denied(_))));
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn copy_under_wire_and_internal(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let src = format!("{home}/src.txt");
+    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &src, b"payload").await;
+
+    for (i, prof) in [&Profile::IRODS_WIRE, &Profile::INTERNAL].into_iter().enumerate() {
+        let ctx = ctx(&e, &alice, prof);
+        // Onto itself: refused before anything is touched.
+        assert!(matches!(copy(&ctx, creq(&src, &src)).await, Err(OpError::Invalid(_))));
+
+        let dst = format!("{home}/c{i}/dst.txt");
+        // A missing collection is an error; the internal RPC asks for it to be created.
+        assert!(matches!(copy(&ctx, creq(&src, &dst)).await, Err(OpError::NotFound(_))));
+        let parents = *prof == Profile::INTERNAL;
+        if !parents {
+            mkdir(&e, &alice, &format!("{home}/c{i}"), false).await.unwrap();
+        }
+        let out = copy(&ctx, CopyReq { parents, ..creq(&src, &dst) }).await.unwrap();
+        assert_eq!(out.bytes, 7);
+        let oid = obj_at(&e, &dst).await.unwrap();
+        let (rid, status): (Uuid, ReplicaStatus) =
+            sqlx::query_as("SELECT replica_id, status FROM replicas WHERE object_id = $1")
+                .bind(oid)
+                .fetch_one(&e.state.pool)
+                .await
+                .unwrap();
+        assert_eq!(status, ReplicaStatus::Good);
+        assert_eq!(e.mover.get_id(rid).unwrap(), b"payload");
+
+        // A failed transfer leaves no destination behind.
+        let failed = format!("{home}/c{i}/failed.txt");
+        e.mover.fail_next("copy");
+        assert!(matches!(copy(&ctx, creq(&src, &failed)).await, Err(OpError::Mover(_))));
+        assert!(obj_at(&e, &failed).await.is_none());
+
+        // A missing source.
+        assert!(matches!(copy(&ctx, creq(&format!("{home}/nope"), &failed)).await, Err(OpError::NotFound(_))));
+    }
+
+    // Only the wire checks CreateObject on the destination collection itself; both refuse
+    // to write into someone else's home.
+    let admin_home = format!("/{ZONE}/home/{ADMIN}");
+    for prof in [&Profile::IRODS_WIRE, &Profile::INTERNAL] {
+        let r = copy(&ctx(&e, &alice, prof), creq(&src, &format!("{admin_home}/x.txt"))).await;
+        assert!(matches!(r, Err(OpError::Denied(_))), "{r:?}");
+    }
 }

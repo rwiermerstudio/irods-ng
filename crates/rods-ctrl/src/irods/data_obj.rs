@@ -1,5 +1,5 @@
 //! Data object stat, streaming open/read/write/lseek/close, unlink, rename, truncate, chksum, copy.
-use rods_core::{ReplicaStatus, TargetKind};
+use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
 use sqlx::Row;
@@ -231,6 +231,7 @@ pub(super) async fn open_data_obj(
         let ctx = crate::ctx::OpCtx::from_wire(state, &claims, conn.native_prot, scope, ticket.as_deref());
         let req = ops::write::WriteReq {
             path: lpath,
+            purpose: ops::write::Purpose::Write,
             resource: resc_hint.map(str::to_string),
             create: is_creating,
             truncate: is_create || (open_flags & O_TRUNC) != 0,
@@ -867,7 +868,6 @@ pub(super) async fn handle_data_obj_copy(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     let (src_owned, dst_owned) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let s = parse_data_obj_inp_native(&mut r).obj_path;
@@ -883,178 +883,15 @@ pub(super) async fn handle_data_obj_copy(
     if src_owned.is_empty() || dst_owned.is_empty() {
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
-    let src = src_owned.trim_end_matches('/');
-    let dst = dst_owned.trim_end_matches('/');
-
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::ApiDataObjCopyPre, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.obj_path = src.to_string();
-            ctx.dst_path = dst.to_string();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-
-    let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) else {
-        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-    };
-    let sc = if sc.is_empty() { "/" } else { sc };
-    let dc = if dc.is_empty() { "/" } else { dc };
-
-    let Some(src_row) = sqlx::query(
-        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
-         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE c.path = $1 AND d.name = $2 \
-         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-    )
-    .bind(sc)
-    .bind(sn)
-    .fetch_optional(&state.pool)
-    .await?
+    let (Ok(src), Ok(dst)) = (crate::path::LogicalPath::parse(&src_owned), crate::path::LogicalPath::parse(&dst_owned))
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
-
-    let src_oid: Uuid = src_row.get(0);
-    let src_rid: Uuid = src_row.get(1);
-    let src_ppath: String = src_row.get(2);
-    let src_murl: String = src_row.get(3);
-
-    if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, TargetKind::Object, src_oid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            < PermissionLevel::ReadObject
-    {
-        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-    }
-
-    let Some(dst_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dc)
-    .await?
-    else {
-        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-    };
-
-    if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, TargetKind::Collection, dst_cid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            < PermissionLevel::CreateObject
-    {
-        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-    }
-
-    // Upsert destination object & replica. An existing destination keeps its replica (and
-    // so its resource and mover); a new one goes to the default resource.
-    let existing_dst: Option<(Uuid, Uuid, String, String)> = sqlx::query(
-        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
-         FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE d.collection_id = $1 AND d.name = $2 \
-         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-    )
-    .bind(dst_cid)
-    .bind(dn)
-    .fetch_optional(&state.pool)
-    .await?
-    .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)));
-
-    let (dst_oid, dst_loc, created) = if let Some((oid, rid, ppath, murl)) = existing_dst {
-        if !claims.is_admin
-            && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-                .await
-                .unwrap_or(PermissionLevel::Null)
-                < PermissionLevel::ModifyObject
-        {
-            return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-        }
-        (oid, ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, false)
-    } else {
-        let leaf = crate::catalog::resources::pick_leaf(&mut *state.pool.acquire().await?, None)
-            .await?
-            .ok_or_else(|| crate::error::OpError::Internal(sqlx::Error::RowNotFound.into()))?;
-        let (dst_resc_id, dst_murl) = (leaf.resource_id, leaf.mover_url);
-        let oid = Uuid::new_v4();
-        let rid = Uuid::new_v4();
-        let rel = format!(
-            "{}/{}",
-            dc.trim_start_matches(&format!("/{}/", state.zone_name))
-                .trim_start_matches('/'),
-            dn
-        );
-        sqlx::query(
-            "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
-             VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-        )
-        .bind(oid)
-        .bind(dst_cid)
-        .bind(dn)
-        .bind(claims.principal_id)
-        .execute(&state.pool)
-        .await?;
-        // 'intermediate' until the mover has confirmed the bytes.
-        sqlx::query(
-            "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-             VALUES ($1, $2, $3, 0, $4, 0, $5)",
-        )
-        .bind(rid)
-        .bind(oid)
-        .bind(dst_resc_id)
-        .bind(&rel)
-        .bind(ReplicaStatus::Intermediate)
-        .execute(&state.pool)
-        .await?;
-        sqlx::query(
-            "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
-             SELECT 'object', $1, principal_id, permission_level FROM acls \
-             WHERE target_kind = 'collection' AND target_id = $2 ON CONFLICT DO NOTHING",
-        )
-        .bind(oid)
-        .bind(dst_cid)
-        .execute(&state.pool)
-        .await?;
-        (oid, ReplicaLoc { replica_id: rid, physical_path: rel, mover_url: dst_murl }, true)
-    };
-
-    let src_loc = ReplicaLoc { replica_id: src_rid, physical_path: src_ppath, mover_url: src_murl };
-    let written = match state.mover.copy(&src_loc, &dst_loc).await {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::error!(src, dst, error = %format!("{e:#}"), "DATA_OBJ_COPY failed");
-            ops::write::abandon_replica(state, dst_oid, &dst_loc, created).await;
-            return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("copy failed: {e:#}")).into());
-        }
-    };
-    sqlx::query(
-        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
-    )
-    .bind(written.bytes as i64)
-    .bind(written.irods_checksum())
-    .bind(dst_loc.replica_id)
-    .bind(ReplicaStatus::Good)
-    .execute(&state.pool)
-    .await?;
-    sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
-        .bind(dst_oid)
-        .execute(&state.pool)
-        .await?;
-
-    state
-        .pep
-        .fire_post(crate::pep::PepId::AcPostProcForCopy, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.obj_path = dst.to_string();
-            ctx.data_size = written.bytes as i64;
-            ctx
-        })
-        .await;
-
+    let ctx = conn.op_ctx(state)?;
+    // DATA_OBJ_COPY has always ignored `destRescName`: a new destination goes to the
+    // default resource.
+    let req = ops::copy::CopyReq { src, dst, resource: None, force: true, parents: false };
+    ops::copy::copy(&ctx, req).await?;
     write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())
 }

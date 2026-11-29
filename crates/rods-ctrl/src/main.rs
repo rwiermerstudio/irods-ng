@@ -43,7 +43,6 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rand::rngs::OsRng;
-use rand::seq::SliceRandom;
 use rods_core::{
     encode_signing_key, encode_verifying_key, sign_payload, signing_key_from_b64, verify_receipt,
     verify_session, verifying_key_from_b64, AuditAccess, AuditActor, AuditEvent, AuditOutcome,
@@ -1164,6 +1163,7 @@ async fn initiate_upload(
 fn http_write_req(path: &str, resource: Option<String>, force: bool, size: u64) -> Result<ops::write::WriteReq, ApiError> {
     Ok(ops::write::WriteReq {
         path: path::LogicalPath::parse(path)?,
+        purpose: ops::write::Purpose::Write,
         resource,
         create: true,
         truncate: false,
@@ -1210,35 +1210,19 @@ async fn copy_object_endpoint(
     Json(req): Json<CopyObjectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let src_path = req.src_path.trim_end_matches('/').to_string();
-    let dst_path = req.dst_path.trim_end_matches('/').to_string();
-    if src_path == dst_path {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "source and destination are the same object".into()));
-    }
-    let Json(src) = initiate_download(
-        State(state.clone()),
-        headers.clone(),
-        Json(InitiateDownloadRequest { logical_path: src_path.clone(), resource_name: None }),
-    )
-    .await?;
-    let src_ppath: String = sqlx::query_scalar("SELECT physical_path FROM replicas WHERE replica_id = $1")
-        .bind(src.replica_id)
-        .fetch_one(&state.pool)
-        .await?;
     let ctx = ctx::OpCtx::from_http(&state, &claims);
-    let h = ops::write::begin(&ctx, http_write_req(&dst_path, req.resource_name.clone(), req.force, src.size_bytes)?).await?;
-    let src_loc = mover::ReplicaLoc { replica_id: src.replica_id, physical_path: src_ppath, mover_url: src.mover_url };
-
-    let written = match state.mover.copy(&src_loc, &h.replica).await {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
-            // Drop the new replica; an overwritten object keeps its old replicas.
-            ops::write::abandon(&ctx, &h).await;
-            return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}")));
-        }
+    let copy = ops::copy::CopyReq {
+        src: path::LogicalPath::parse(&req.src_path)?,
+        dst: path::LogicalPath::parse(&req.dst_path)?,
+        resource: req.resource_name,
+        force: req.force,
+        parents: false,
     };
-    let out = ops::write::commit(&ctx, &h, &written, None).await?;
+    let out = match ops::copy::copy(&ctx, copy).await {
+        Ok(out) => out,
+        Err(error::OpError::Mover(e)) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}"))),
+        Err(e) => return Err(e.into()),
+    };
     Ok(Json(serde_json::json!({
         "bytes": out.bytes,
         "sha256": out.sha256_hex,
@@ -1251,93 +1235,21 @@ async fn initiate_download(
     Json(req): Json<InitiateDownloadRequest>,
 ) -> Result<Json<InitiateDownloadResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
-
-    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &obj_name)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("data object not found: {}", req.logical_path),
-        )
-    })?;
-
-    acl::require_permission(
-        &state.pool,
-        &claims,
-        TargetKind::Object,
-        object_id,
-        PermissionLevel::ReadObject,
+    let ctx = ctx::OpCtx::from_http(&state, &claims);
+    let h = ops::read::open(
+        &ctx,
+        ops::read::ReadReq { path: path::LogicalPath::parse(&req.logical_path)?, resource: req.resource_name },
     )
     .await?;
-
-    let row = if let Some(ref rname) = req.resource_name {
-        let (root_kind, leaf_ids) = resc::resolve_descendant_leaves(&state, rname).await?;
-        let rows = sqlx::query(
-            "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
-             FROM replicas r \
-             JOIN resources res ON r.resource_id = res.resource_id \
-             WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
-               AND r.resource_id = ANY($2) \
-             ORDER BY r.replica_num ASC",
-        )
-        .bind(object_id)
-        .bind(&leaf_ids)
-        .fetch_all(&state.pool)
-        .await?;
-
-        if root_kind == "random" {
-            let mut rng = rand::thread_rng();
-            let chosen_idx = (0..rows.len()).collect::<Vec<_>>().choose(&mut rng).copied();
-            chosen_idx.map(|i| rows.into_iter().nth(i).unwrap())
-        } else {
-            rows.into_iter().next()
-        }
-    } else {
-        sqlx::query(
-            "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
-             FROM replicas r \
-             JOIN resources res ON r.resource_id = res.resource_id \
-             WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
-             ORDER BY r.replica_num ASC LIMIT 1",
-        )
-        .bind(object_id)
-        .fetch_optional(&state.pool)
-        .await?
-    }
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no good replica found for {}", req.logical_path),
-        )
-    })?;
-
-    let replica_id: Uuid = row.get("replica_id");
-    let physical_path: String = row.get("physical_path");
-    let size_bytes: i64 = row.get("size_bytes");
-    let sha256: Option<String> = row.get("checksum");
-    let mover_url: String = row.get("mover_url");
-
-    // Track replica access time; a failure must not block the download.
-    best_effort::log_and_continue(
-        sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
-            .bind(replica_id)
-            .execute(&state.pool)
-            .await,
-        "replica access time update",
-    );
-
-    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url: mover_url.clone() };
     let ticket = state
         .mover
-        .client_ticket(&loc, TicketOp::Download, size_bytes as u64, transfer_ticket_ttl_secs(size_bytes.max(0) as u64))
+        .client_ticket(&h.replica, TicketOp::Download, h.size, transfer_ticket_ttl_secs(h.size))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
     Ok(Json(InitiateDownloadResponse {
-        replica_id,
-        size_bytes: size_bytes as u64,
-        sha256,
-        mover_url,
+        replica_id: h.replica.replica_id,
+        size_bytes: h.size,
+        sha256: h.checksum,
+        mover_url: h.replica.mover_url,
         ticket,
     }))
 }

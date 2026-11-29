@@ -6,6 +6,8 @@
 //! `ctx::Profile`.
 
 pub(crate) mod collection;
+pub(crate) mod copy;
+pub(crate) mod read;
 pub(crate) mod rename;
 pub(crate) mod unlink;
 pub(crate) mod write;

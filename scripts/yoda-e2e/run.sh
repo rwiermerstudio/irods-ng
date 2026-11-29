@@ -515,12 +515,25 @@ if [ "${YODA_API_SUITE:-0}" = 1 ]; then
     >"$LOGS/cron.log" 2>&1 &
   CRON_PID=$!
   PIDS+=($CRON_PID)
+  API_RC=0
   (cd "$YODA_SRC/yoda-ruleset/tests" && \
     timeout "${YODA_API_SUITE_TIMEOUT:-2400}" "$YODA_SRC/venv-portal/bin/python" -m pytest -p no:cacheprovider \
       --skip-ui --environment="$RT/environment.json" -o junit_family=xunit2 \
       --junitxml "$WORK/yoda-api-suite.xml" -q -rfE "${TESTS[@]}") \
-    2>&1 | tee "$LOGS/yoda-api-suite.log" || true
+    2>&1 | tee "$LOGS/yoda-api-suite.log" || API_RC=$?
   kill "$CRON_PID" 2>/dev/null || true
+  # Yoda writes its troubleshooting / job logs to /var/lib/irods/log; keep them with ours.
+  cp /var/lib/irods/log/*.log "$LOGS/" 2>/dev/null || true
+  if [ "$API_RC" != 0 ]; then
+    echo "FAIL: Yoda's API suite exited with $API_RC"
+    if [ -f /var/lib/irods/log/troubleshoot_publications.log ]; then
+      echo "--- /var/lib/irods/log/troubleshoot_publications.log (tail)"
+      tail -20 /var/lib/irods/log/troubleshoot_publications.log
+    fi
+    echo "--- rule engine: troubleshooting messages"
+    grep -E "check_[a-z_]+:|troubleshoot" "$LOGS/rule_engine.log" | tail -20 || true
+    [ "$RC" = 0 ] && RC=$API_RC
+  fi
   "$YODA_SRC/venv-portal/bin/python" "$HERE/junit_summary.py" "$WORK/yoda-api-suite.xml" >>"$REPORT" || true
 fi
 

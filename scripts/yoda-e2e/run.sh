@@ -327,6 +327,7 @@ RODS_INTERNAL_UDS="$CTRL_UDS" \
 RODS_ZONE_NAME="$ZONE" \
 RODS_ADMIN_USER=rods \
 RODS_DB_MAX_CONNS=40 \
+RODS_PEP_POST_MODE=sync \
 RUST_LOG="${RUST_LOG:-info}" \
   "$BIN/rods-ctrl" serve >"$LOGS/ctrl.log" 2>&1 &
 CTRL_PID=$!

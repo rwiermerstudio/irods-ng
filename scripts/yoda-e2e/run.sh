@@ -108,15 +108,23 @@ wait_port() {
 checkout() {
   local repo=$1 ref=$2 dir=$3
   if [ ! -d "$dir/.git" ]; then
-    git clone -q --depth 1 --branch "$ref" "$repo" "$dir"
+    # A partial directory (e.g. restored from a cache) would make git fall
+    # back to the enclosing repository; start from a clean clone instead.
+    rm -rf "$dir"
+    git clone -q --depth 1 --branch "$ref" "$repo" "$dir" >&2 \
+      || { echo "FAIL: cannot clone $repo ($ref)" >&2; return 1; }
+  fi
+  if [ "$(git -C "$dir" rev-parse --show-toplevel)" != "$(cd "$dir" && pwd -P)" ]; then
+    echo "FAIL: $dir is not a git checkout of $repo" >&2
+    return 1
   fi
   git -C "$dir" rev-parse --short HEAD
 }
 log "Fetching stock Yoda sources"
-RULESET_REV="$(checkout "$YODA_RULESET_REPO" "$YODA_RULESET_REF" "$YODA_SRC/yoda-ruleset")"
-PORTAL_REV="$(checkout "$YODA_PORTAL_REPO" "$YODA_PORTAL_REF" "$YODA_SRC/yoda-portal")"
-ANSIBLE_REV="$(checkout "$YODA_ANSIBLE_REPO" "$YODA_ANSIBLE_REF" "$YODA_SRC/yoda")"
-WEB_MOCK_REV="$(checkout "$YODA_WEB_MOCK_REPO" "$YODA_WEB_MOCK_REF" "$YODA_SRC/yoda-web-mock")"
+RULESET_REV="$(checkout "$YODA_RULESET_REPO" "$YODA_RULESET_REF" "$YODA_SRC/yoda-ruleset")" || exit 1
+PORTAL_REV="$(checkout "$YODA_PORTAL_REPO" "$YODA_PORTAL_REF" "$YODA_SRC/yoda-portal")" || exit 1
+ANSIBLE_REV="$(checkout "$YODA_ANSIBLE_REPO" "$YODA_ANSIBLE_REF" "$YODA_SRC/yoda")" || exit 1
+WEB_MOCK_REV="$(checkout "$YODA_WEB_MOCK_REPO" "$YODA_WEB_MOCK_REF" "$YODA_SRC/yoda-web-mock")" || exit 1
 echo "yoda-ruleset $RULESET_REV, yoda-portal $PORTAL_REV, yoda (ansible) $ANSIBLE_REV, yoda-web-mock $WEB_MOCK_REV"
 # Guard: the Yoda code itself must stay unmodified. Configuration files that
 # a Yoda deployment generates (rules_uu.cfg, flask.cfg) are untracked.
@@ -259,7 +267,7 @@ for f in admin-remove-orphan-vault-if-empty.sh admin-vaultactions.sh admin-vault
   install -m 0755 "$YODA_SRC/yoda-ruleset/tools/admin/$f" "$EXEC_BIN/$f"
 done
 install -m 0755 "$YODA_SRC/yoda-ruleset/tools/securecopy.sh" "$EXEC_BIN/securecopy.sh"
-RULESET_REAL="$(readlink -f "$YODA_SRC/yoda-ruleset")"
+RULESET_REAL="$(readlink -f "$YODA_SRC/yoda-ruleset")" || exit 1
 if [ "$(readlink -f /etc/irods/yoda-ruleset 2>/dev/null)" != "$RULESET_REAL" ]; then
   if [ -e /etc/irods/yoda-ruleset ] && [ ! -L /etc/irods/yoda-ruleset ]; then
     echo "WARN: /etc/irods/yoda-ruleset is another ruleset; vault publication and copy back may fail"

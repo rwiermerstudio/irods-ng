@@ -256,15 +256,6 @@ pub fn xml_escape(s: &str) -> String {
     out
 }
 
-pub fn xml_unescape(s: &str) -> String {
-    s.replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#96;", "`")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
-}
-
 /// Append the character for an entity / character reference (`&gt;`, `&#96;`, ...).
 ///
 /// quick-xml (>= 0.38) reports references as separate `Event::GeneralRef` events instead of

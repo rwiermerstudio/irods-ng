@@ -154,6 +154,9 @@ def _make_rei(
     )
 
 
+CAT_INSUFFICIENT_PRIVILEGE_LEVEL = -830000
+
+
 class Callback:
     """iRODS PREP callback gateway backed by rods-ctrl internal HTTP APIs,
     loaded stock Python rules, and the IRL (.r) interpreter.
@@ -178,6 +181,9 @@ class Callback:
         self.stdout_parts: List[str] = []
         self.stderr_parts: List[str] = []
         self._open_fds: Dict[int, Dict[str, Any]] = {}
+        # >0 while a msiSudo* action (or the server-side policy it triggers, such as
+        # acCreateUserZoneCollections on mkgroup) runs with elevated privileges.
+        self._elevated = 0
         self._next_fd = 10
 
     def _headers(self) -> Dict[str, str]:
@@ -398,9 +404,16 @@ class Callback:
         allowed = 1 if r.get("data", {}).get("allowed") else 0
         return self._ok(path, perm, allowed)
 
+    def _privileged(self) -> bool:
+        """iRODS honours admin mode (msiSetACL "admin:...", msiCreateCollByAdmin) only for
+        a rodsadmin client, or inside a privileged server operation (msiSudo*)."""
+        return bool(getattr(self._rei, "_is_admin", False)) or self._elevated > 0
+
     def msiSetACL(self, recursive: str, access: str, user: str, path: str) -> Dict[str, Any]:
         is_admin = str(access).startswith("admin:")
         perm = str(access).split(":", 1)[1] if is_admin else str(access)
+        if is_admin and not self._privileged():
+            return self._err(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, recursive, access, user, path)
         r = self._msi_rpc(
             "set_acl",
             {
@@ -665,7 +678,11 @@ class Callback:
         code = self._sudo_policy("Pre", op, policy_args)
         if code is not None:
             return self._err(code, *ret_args)
-        status = action()
+        self._elevated += 1
+        try:
+            status = action()
+        finally:
+            self._elevated -= 1
         if status:
             return self._err(status, *ret_args)
         self._sudo_policy("Post", op, policy_args)
@@ -843,6 +860,8 @@ class Callback:
 
     # --- Admin collection helpers (uuPolicies.r) ---
     def acCreateCollByAdmin(self, parent: str, child: str) -> Dict[str, Any]:
+        if not self._privileged():
+            return self._err(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, parent, child)
         path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
         self._msi_rpc("coll_create", {"path": path, "recursive": True}, as_admin=True)
         # msiCreateCollByAdmin registers the collection with the child user as its
@@ -855,6 +874,8 @@ class Callback:
         return self._ok(parent, child)
 
     def acDeleteCollByAdminIfPresent(self, parent: str, child: str) -> Dict[str, Any]:
+        if not self._privileged():
+            return self._err(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, parent, child)
         path = f"{str(parent).rstrip('/')}/{str(child).lstrip('/')}"
         self._msi_rpc("rm_coll", {"path": path, "recursive": True}, as_admin=True)
         return self._ok(parent, child)

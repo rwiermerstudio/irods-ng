@@ -294,9 +294,9 @@ jobs:
       - name: Cache Yoda checkouts and virtualenvs
         uses: actions/cache@v4
         with:
-          path: target/yoda-e2e/src
-          key: yoda-e2e-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-${{ github.run_id }}
-          restore-keys: yoda-e2e-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-
+          path: ~/yoda-e2e-src
+          key: yoda-e2e-src-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-${{ github.run_id }}
+          restore-keys: yoda-e2e-src-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-
 
       - name: Build release workspace
         run: cargo build --release --workspace --locked
@@ -309,10 +309,11 @@ jobs:
           PG_PASSWORD: rods_ci_password
           PG_DB: rods_ng_yoda_e2e
           YODA_API_SUITE: "1"
+          YODA_SRC: /home/runner/yoda-e2e-src
         run: |
           # Refresh the cached Yoda checkouts so the test always runs current stock Yoda.
           for d in yoda-ruleset yoda-portal yoda yoda-web-mock; do
-            [ -d "target/yoda-e2e/src/$d/.git" ] && git -C "target/yoda-e2e/src/$d" pull -q --ff-only || true
+            [ -d "$YODA_SRC/$d/.git" ] && git -C "$YODA_SRC/$d" pull -q --ff-only || true
           done
           ./scripts/yoda-e2e/run.sh
 

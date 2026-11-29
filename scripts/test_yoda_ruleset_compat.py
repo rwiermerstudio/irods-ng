@@ -255,9 +255,24 @@ def test_callback_msis() -> None:
     r4 = cb.msi_json_arrayops(r2["arguments"][0], "alice", "rm", 0)
     assert r4["arguments"][0] == '["bob"]' and r4["arguments"][3] == 1
 
-    # acCreateCollByAdmin / acDeleteCollByAdminIfPresent
+    # Admin mode (msiSetACL "admin:...", acCreateCollByAdmin) needs a rodsadmin client
+    # or a privileged msiSudo* action, as on iRODS.
+    n = len(cb._rpc_calls)
+    assert cb.msiSetACL("default", "admin:own", "researcher", "/tempZone/home/research-x")["code"] == -830000
+    assert cb.acCreateCollByAdmin("/tempZone/home", "research-x")["code"] == -830000
+    assert cb.acDeleteCollByAdminIfPresent("/tempZone/home", "research-x")["code"] == -830000
+    assert len(cb._rpc_calls) == n, "denied admin-mode calls must not reach rods-ctrl"
+    assert cb.msiSetACL("default", "own", "researcher", "/tempZone/home/research-x")["status"]
+    cb._elevated += 1  # inside a msiSudo* action
+    assert cb.msiSetACL("default", "admin:inherit", "", "/tempZone/home/research-x")["status"]
+    cb._elevated -= 1
+    cb._rei._is_admin = True
+
+    # acCreateCollByAdmin / acDeleteCollByAdminIfPresent (child becomes the owner)
     cb.acCreateCollByAdmin("/tempZone/home", "research-x")
-    assert cb._rpc_calls[-1] == ("coll_create", {"path": "/tempZone/home/research-x", "recursive": True})
+    assert cb._rpc_calls[-2] == ("coll_create", {"path": "/tempZone/home/research-x", "recursive": True})
+    assert cb._rpc_calls[-1] == ("set_acl", {"path": "/tempZone/home/research-x", "principal": "research-x",
+                                             "permission": "own", "recursive": False})
     cb.acDeleteCollByAdminIfPresent("/tempZone/home", "research-x")
     assert cb._rpc_calls[-1] == ("rm_coll", {"path": "/tempZone/home/research-x", "recursive": True})
 

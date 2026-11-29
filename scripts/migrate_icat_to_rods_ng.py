@@ -223,12 +223,19 @@ def migrate(
             mid = int(m["user_id"])
             if gid != mid and gid in principal_ids and mid in principal_ids:
                 membership_rows.append((det_uuid(NS_USER, gid), det_uuid(NS_USER, mid)))
-        stats["principal_memberships"] = copy_rows(
-            dc,
-            "principal_memberships",
-            ("group_id", "member_id"),
-            membership_rows,
+        # The principals_public_group trigger (migration 0008) has already put every
+        # migrated user into `public`, and iRODS's own r_user_group lists those same
+        # memberships. Stage the rows and skip the ones that already exist.
+        dc.execute(
+            "CREATE TEMP TABLE migrate_memberships (group_id uuid, member_id uuid) ON COMMIT DROP"
         )
+        copy_rows(dc, "migrate_memberships", ("group_id", "member_id"), membership_rows)
+        dc.execute(
+            "INSERT INTO principal_memberships (group_id, member_id) "
+            "SELECT group_id, member_id FROM migrate_memberships ON CONFLICT DO NOTHING"
+        )
+        dc.execute("SELECT count(*) FROM principal_memberships")
+        stats["principal_memberships"] = int(dc.fetchone()[0])
 
         # 4. Resources (insert with parent_id NULL first, then update parent_id)
         sc.execute(

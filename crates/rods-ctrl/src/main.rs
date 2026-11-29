@@ -2,9 +2,12 @@ mod acl;
 mod best_effort;
 mod audit;
 mod auth;
+mod catalog;
+mod ctx;
 #[cfg(all(test, feature = "db-tests"))]
 mod db_tests;
 mod delay;
+mod error;
 mod genquery1;
 mod internal_api;
 mod irods;
@@ -13,6 +16,7 @@ mod irods_wire;
 mod mover_io;
 mod native_pw;
 mod pam_temp;
+mod path;
 mod pep;
 mod query;
 mod quota;
@@ -263,12 +267,7 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, ApiError> {
     Ok(trimmed.to_string())
 }
 
-/// Escape `\\`, `%` and `_` so `s` matches only itself in a SQL `LIKE` pattern (the
-/// default escape character is the backslash). Use it for every path prefix such as
-/// `format!("{}/%", like_escape(coll))`: collection names may contain `_` and `%`.
-pub(crate) fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
-}
+pub(crate) use path::like_escape;
 
 pub(crate) fn split_logical_path(path: &str) -> Result<(String, String), ApiError> {
     let norm = normalize_path(path)?;
@@ -430,9 +429,7 @@ async fn run_migrations_and_bootstrap(
     let mut parent_id: Option<Uuid> = None;
     for p in paths {
         let cid: Option<Uuid> =
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(&p)
-                .fetch_optional(pool)
+            crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &p)
                 .await?;
         parent_id = Some(if let Some(id) = cid {
             id
@@ -559,9 +556,7 @@ async fn create_user(
 
     // Create home collection
     let home_parent: Option<Uuid> =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(format!("/{}/home", claims.zone_name))
-            .fetch_optional(&state.pool)
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &format!("/{}/home", claims.zone_name))
             .await?;
     if let Some(pid) = home_parent {
         sqlx::query(
@@ -654,9 +649,7 @@ async fn create_collection(
             cur.push('/');
             cur.push_str(seg);
             let existing: Option<Uuid> =
-                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                    .bind(&cur)
-                    .fetch_optional(&state.pool)
+                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
                     .await?;
             if let Some(id) = existing {
                 deepest_existing = Some(id);
@@ -688,9 +681,7 @@ async fn create_collection(
             cur.push('/');
             cur.push_str(seg);
             let existing: Option<Uuid> =
-                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                    .bind(&cur)
-                    .fetch_optional(&state.pool)
+                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
                     .await?;
             parent_id = Some(if let Some(id) = existing {
                 id
@@ -715,9 +706,7 @@ async fn create_collection(
     } else {
         let (parent_path, _) = split_logical_path(&target)?;
         let parent_id: Uuid =
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(&parent_path)
-                .fetch_optional(&state.pool)
+            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &parent_path)
                 .await?
                 .ok_or_else(|| {
                     ApiError(
@@ -761,9 +750,7 @@ async fn list_collection(
     let claims = authenticate(&headers, &state)?;
     let path = normalize_path(&q.path)?;
 
-    let coll_id: Uuid = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(&path)
-        .fetch_optional(&state.pool)
+    let coll_id: Uuid = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &path)
         .await?
         .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("collection not found: {path}")))?;
 
@@ -918,9 +905,7 @@ async fn ensure_trash_collection(
     let mut parent = zone_root_id;
     for path in &segments {
         if let Some(cid) =
-            sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(path)
-                .fetch_optional(pool)
+            crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, path)
                 .await?
         {
             parent = cid;
@@ -953,14 +938,7 @@ async fn delete_object(
     let claims = authenticate(&headers, &state)?;
     let (coll_path, name) = split_logical_path(&q.path)?;
 
-    let object_id: Uuid = sqlx::query_scalar(
-        "SELECT o.object_id FROM data_objects o \
-         JOIN collections c ON o.collection_id = c.collection_id \
-         WHERE c.path = $1 AND o.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&name)
-    .fetch_optional(&state.pool)
+    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &name)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -1107,9 +1085,7 @@ async fn register_object(
     }
     let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
     let coll_id: Uuid =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&coll_path)
-            .fetch_optional(&state.pool)
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &coll_path)
             .await?
             .ok_or_else(|| {
                 ApiError(
@@ -1120,12 +1096,7 @@ async fn register_object(
 
     let leaf = resc::resolve_upload_leaf(&state, req.resource_name.as_deref()).await?;
 
-    let existing_obj: Option<Uuid> = sqlx::query_scalar(
-        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
-    )
-    .bind(coll_id)
-    .bind(&obj_name)
-    .fetch_optional(&state.pool)
+    let existing_obj: Option<Uuid> = crate::catalog::objects::find_id(&mut *state.pool.acquire().await?, coll_id, &obj_name)
     .await?;
 
     let is_new = existing_obj.is_none();
@@ -1256,14 +1227,7 @@ async fn modify_sysmeta(
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
-    let object_id: Uuid = sqlx::query_scalar(
-        "SELECT d.object_id FROM data_objects d \
-         JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&obj_name)
-    .fetch_optional(&state.pool)
+    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &obj_name)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -1334,14 +1298,7 @@ async fn move_path(
 
     // 1. Check if src is a data object
     if let Ok((src_coll, src_name)) = split_logical_path(&src) {
-        let obj_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT d.object_id FROM data_objects d \
-             JOIN collections c ON c.collection_id = d.collection_id \
-             WHERE c.path = $1 AND d.name = $2",
-        )
-        .bind(&src_coll)
-        .bind(&src_name)
-        .fetch_optional(&state.pool)
+        let obj_id: Option<Uuid> = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &src_coll, &src_name)
         .await?;
 
         if let Some(oid) = obj_id {
@@ -1357,18 +1314,14 @@ async fn move_path(
 
             // If dst is an existing collection, move inside it keeping src_name
             let dst_is_coll: Option<Uuid> =
-                sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                    .bind(&dst)
-                    .fetch_optional(&state.pool)
+                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &dst)
                     .await?;
             let (dst_coll_id, dst_name) = if let Some(cid) = dst_is_coll {
                 (cid, src_name)
             } else {
                 let (d_coll, d_name) = split_logical_path(&dst)?;
                 let cid: Uuid =
-                    sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                        .bind(&d_coll)
-                        .fetch_optional(&state.pool)
+                    crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &d_coll)
                         .await?
                         .ok_or_else(|| {
                             ApiError(
@@ -1403,9 +1356,7 @@ async fn move_path(
 
     // 2. Otherwise check if src is a collection
     let src_cid: Uuid =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&src)
-            .fetch_optional(&state.pool)
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &src)
             .await?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("path not found: {src}")))?;
 
@@ -1420,9 +1371,7 @@ async fn move_path(
 
     let (dst_parent_path, _) = split_logical_path(&dst)?;
     let dst_parent_id: Uuid =
-        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&dst_parent_path)
-            .fetch_optional(&state.pool)
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &dst_parent_path)
             .await?
             .ok_or_else(|| {
                 ApiError(
@@ -1477,14 +1426,7 @@ async fn resolve_replica_for_restore(
     resource: Option<&str>,
 ) -> Result<(Uuid, String, String), ApiError> {
     let (coll_path, name) = split_logical_path(logical_path)?;
-    let object_id: Uuid = sqlx::query_scalar(
-        "SELECT d.object_id FROM data_objects d \
-         JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&name)
-    .fetch_optional(&state.pool)
+    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &name)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -1643,9 +1585,7 @@ async fn initiate_upload(
     let claims = authenticate(&headers, &state)?;
     let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
 
-    let coll_id: Uuid = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(&coll_path)
-        .fetch_optional(&state.pool)
+    let coll_id: Uuid = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &coll_path)
         .await?
         .ok_or_else(|| {
             ApiError(
@@ -1655,12 +1595,7 @@ async fn initiate_upload(
         })?;
 
     // Check existing object + enforce ACL before allocating replicas
-    let existing_obj_pre: Option<Uuid> = sqlx::query_scalar(
-        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
-    )
-    .bind(coll_id)
-    .bind(&obj_name)
-    .fetch_optional(&state.pool)
+    let existing_obj_pre: Option<Uuid> = crate::catalog::objects::find_id(&mut *state.pool.acquire().await?, coll_id, &obj_name)
     .await?;
 
     match existing_obj_pre {
@@ -1707,12 +1642,7 @@ async fn initiate_upload(
 
     let mut tx = state.pool.begin().await?;
 
-    let existing_obj: Option<Uuid> = sqlx::query_scalar(
-        "SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2",
-    )
-    .bind(coll_id)
-    .bind(&obj_name)
-    .fetch_optional(&mut *tx)
+    let existing_obj: Option<Uuid> = crate::catalog::objects::find_id(&mut tx, coll_id, &obj_name)
     .await?;
 
     let is_new_object = existing_obj.is_none();
@@ -2016,14 +1946,7 @@ async fn initiate_download(
     let claims = authenticate(&headers, &state)?;
     let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
 
-    let object_id: Uuid = sqlx::query_scalar(
-        "SELECT o.object_id FROM data_objects o \
-         JOIN collections c ON o.collection_id = c.collection_id \
-         WHERE c.path = $1 AND o.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&obj_name)
-    .fetch_optional(&state.pool)
+    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &obj_name)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -2126,21 +2049,13 @@ async fn resolve_avu_target(
     match target_kind {
         "collection" => {
             let p = normalize_path(logical_path)?;
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(p)
-                .fetch_optional(pool)
+            crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &p)
                 .await?
                 .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "collection not found".into()))
         }
         "object" => {
             let (coll, name) = split_logical_path(logical_path)?;
-            sqlx::query_scalar(
-                "SELECT o.object_id FROM data_objects o JOIN collections c ON o.collection_id = c.collection_id \
-                 WHERE c.path = $1 AND o.name = $2",
-            )
-            .bind(coll)
-            .bind(name)
-            .fetch_optional(pool)
+            crate::catalog::objects::find_id_raw(&mut *pool.acquire().await?, &coll, &name)
             .await?
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "data object not found".into()))
         }
@@ -2896,16 +2811,4 @@ async fn reload_peps_endpoint(
         "registered_peps": count,
         "version": state.pep.manifest_version(),
     })))
-}
-
-#[cfg(test)]
-mod like_escape_tests {
-    use super::like_escape;
-
-    #[test]
-    fn escapes_like_metacharacters() {
-        assert_eq!(like_escape("/z/home/run_1"), "/z/home/run\\_1");
-        assert_eq!(like_escape("50%/a\\b"), "50\\%/a\\\\b");
-        assert_eq!(like_escape("/z/ü"), "/z/ü");
-    }
 }

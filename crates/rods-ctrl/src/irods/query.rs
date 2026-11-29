@@ -428,19 +428,12 @@ pub(super) async fn handle_mod_avu(
             let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
                 return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
             };
-            let id: Option<Uuid> = sqlx::query_scalar(
-                "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
-            )
-            .bind(cp)
-            .bind(n)
-            .fetch_optional(&state.pool)
+            let id: Option<Uuid> = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, cp, n)
             .await?;
             ("object", id)
         }
         "-C" | "-c" => {
-            let id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(target.trim_end_matches('/'))
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, target.trim_end_matches('/'))
                 .await?;
             ("collection", id)
         }

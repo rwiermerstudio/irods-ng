@@ -42,9 +42,7 @@ async fn ensure_collection_chain(state: &AppState, owner: Uuid, path: &str) -> R
     for part in path.split('/').filter(|s| !s.is_empty()) {
         cur.push('/');
         cur.push_str(part);
-        let id: Option<Uuid> = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-            .bind(&cur)
-            .fetch_optional(&state.pool)
+        let id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
             .await?;
         let id = match id {
             Some(id) => id,

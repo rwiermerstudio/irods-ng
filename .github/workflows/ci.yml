@@ -36,6 +36,9 @@ jobs:
       - name: Check Python syntax (rods-rule-engine & scripts)
         run: python3 -m py_compile crates/rods-rule-engine/*.py scripts/*.py
 
+      - name: Check rods-ctrl layering (SQL only in catalog/, see scripts/check-layering.sh)
+        run: scripts/check-layering.sh
+
   build-and-test:
     name: Build & Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}
@@ -111,12 +114,12 @@ jobs:
         with:
           key: x86_64-unknown-linux-gnu
 
-      - name: Database-backed tests (HTTP, wire and internal RPC per operation)
+      - name: Database-backed tests (catalog/, and HTTP, wire and internal RPC per operation)
         env:
           # sqlx::test creates (and drops) one database per test; keep its bookkeeping out
           # of the database the end-to-end steps below migrate.
           DATABASE_URL: postgres://rods:rods_ci_password@127.0.0.1:5432/postgres
-        run: cargo test -p rods-ctrl --features db-tests --locked db_tests
+        run: cargo test -p rods-ctrl --features db-tests --locked
 
       - name: Build release workspace
         run: cargo build --release --workspace --locked

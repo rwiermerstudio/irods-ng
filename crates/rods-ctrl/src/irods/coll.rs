@@ -52,9 +52,7 @@ pub(super) async fn handle_coll_create(
         cur.push('/');
         cur.push_str(part);
         let existing: Option<Uuid> =
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(&cur)
-                .fetch_optional(&state.pool)
+            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &cur)
                 .await?;
         if let Some(cid) = existing {
             parent_id = Some(cid);
@@ -146,11 +144,7 @@ pub(super) async fn handle_rm_coll(
     {
         return Err(IrodsError::new(code, &reason).into());
     }
-    let Some(cid) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT collection_id FROM collections WHERE path = $1",
-    )
-    .bind(path)
-    .fetch_optional(&state.pool)
+    let Some(cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path)
     .await?
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
@@ -219,11 +213,7 @@ pub(super) async fn handle_open_collection(
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
 
-    let Some(coll_id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT collection_id FROM collections WHERE path = $1",
-    )
-    .bind(path)
-    .fetch_optional(&state.pool)
+    let Some(coll_id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path)
     .await?
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());

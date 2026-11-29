@@ -261,11 +261,7 @@ pub(super) async fn open_data_obj(
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
-    let Some(coll_id) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT collection_id FROM collections WHERE path = $1",
-    )
-    .bind(coll_path)
-    .fetch_optional(&state.pool)
+    let Some(coll_id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, coll_path)
     .await?
     else {
         return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
@@ -816,13 +812,7 @@ pub(super) async fn handle_data_obj_unlink(
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
-    let Some(oid) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(coll_path)
-    .bind(obj_name)
-    .fetch_optional(&state.pool)
+    let Some(oid) = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll_path, obj_name)
     .await?
     else {
         // iRODS answers an unlink of a missing data object with CAT_NO_ROWS_FOUND
@@ -874,11 +864,7 @@ pub(super) async fn handle_data_obj_rename(
     let src = src_owned.trim_end_matches('/');
     let dst = dst_owned.trim_end_matches('/');
 
-    let src_coll_id: Option<Uuid> = sqlx::query_scalar(
-        "SELECT collection_id FROM collections WHERE path = $1",
-    )
-    .bind(src)
-    .fetch_optional(&state.pool)
+    let src_coll_id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, src)
     .await?;
 
     if let crate::pep::PepDecision::Deny { code, reason } = state
@@ -899,9 +885,7 @@ pub(super) async fn handle_data_obj_rename(
     // and the destination name must be free.
     let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
     let dst_parent = if dst_parent.is_empty() { "/" } else { dst_parent };
-    let Some(dst_parent_cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(dst_parent)
-        .fetch_optional(&state.pool)
+    let Some(dst_parent_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dst_parent)
         .await?
     else {
         return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "destination collection does not exist").into());
@@ -933,13 +917,7 @@ pub(super) async fn handle_data_obj_rename(
             }
             None => {
                 let oid: Option<Uuid> = match src.rsplit_once('/') {
-                    Some((sc, sn)) => sqlx::query_scalar(
-                        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                         WHERE c.path = $1 AND d.name = $2",
-                    )
-                    .bind(sc)
-                    .bind(sn)
-                    .fetch_optional(&state.pool)
+                    Some((sc, sn)) => crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, sc, sn)
                     .await?,
                     None => None,
                 };
@@ -969,9 +947,7 @@ pub(super) async fn handle_data_obj_rename(
         let dst_parent_id: Option<Uuid> = if dst_parent.is_empty() {
             None
         } else {
-            sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-                .bind(dst_parent)
-                .fetch_optional(&state.pool)
+            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dst_parent)
                 .await?
         };
         // One transaction, so a failure cannot leave the root moved and its children not.
@@ -997,11 +973,7 @@ pub(super) async fn handle_data_obj_rename(
     }
 
     if let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) {
-        if let Some(dst_cid) = sqlx::query_scalar::<_, Uuid>(
-            "SELECT collection_id FROM collections WHERE path = $1",
-        )
-        .bind(dc)
-        .fetch_optional(&state.pool)
+        if let Some(dst_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dc)
         .await?
         {
             sqlx::query(
@@ -1301,11 +1273,7 @@ pub(super) async fn handle_data_obj_copy(
         return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
 
-    let Some(dst_cid) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT collection_id FROM collections WHERE path = $1",
-    )
-    .bind(dc)
-    .fetch_optional(&state.pool)
+    let Some(dst_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dc)
     .await?
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());

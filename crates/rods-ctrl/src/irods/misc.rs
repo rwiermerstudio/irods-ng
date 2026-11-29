@@ -19,22 +19,14 @@ const O_WRONLY_CREAT_TRUNC: i32 = 0o1 | 0o100 | 0o1000;
 
 /// `(kind, id)` of the data object or collection at `path`.
 async fn resolve(state: &AppState, path: &str) -> Result<Option<(&'static str, Uuid)>> {
-    if let Some(id) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(path)
-        .fetch_optional(&state.pool)
+    if let Some(id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path)
         .await?
     {
         return Ok(Some(("collection", id)));
     }
     let Some((coll, name)) = path.rsplit_once('/') else { return Ok(None) };
     let coll = if coll.is_empty() { "/" } else { coll };
-    Ok(sqlx::query_scalar::<_, Uuid>(
-        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(coll)
-    .bind(name)
-    .fetch_optional(&state.pool)
+    Ok(crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll, name)
     .await?
     .map(|id| ("object", id)))
 }

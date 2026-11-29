@@ -421,14 +421,7 @@ async fn transfer_and_verify(
 
 async fn resolve_object_id(pool: &sqlx::PgPool, logical_path: &str) -> Result<Uuid, ApiError> {
     let (coll_path, obj_name) = split_logical_path(logical_path)?;
-    sqlx::query_scalar(
-        "SELECT o.object_id \
-         FROM data_objects o JOIN collections c ON o.collection_id = c.collection_id \
-         WHERE c.path = $1 AND o.name = $2",
-    )
-    .bind(&coll_path)
-    .bind(&obj_name)
-    .fetch_optional(pool)
+    crate::catalog::objects::find_id_raw(&mut *pool.acquire().await?, &coll_path, &obj_name)
     .await?
     .ok_or_else(|| {
         ApiError(

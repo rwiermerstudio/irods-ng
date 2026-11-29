@@ -45,6 +45,14 @@ impl fmt::Display for IrodsError {
 
 impl std::error::Error for IrodsError {}
 
+/// Service-layer errors reach wire clients with the code chosen in `OpError::irods_code`.
+impl From<crate::error::OpError> for IrodsError {
+    fn from(e: crate::error::OpError) -> Self {
+        e.log_if_server_side();
+        Self { code: e.irods_code(), msg: e.public_message() }
+    }
+}
+
 impl From<(i32, String)> for IrodsError {
     fn from((code, msg): (i32, String)) -> Self {
         Self { code, msg }
@@ -74,6 +82,14 @@ pub(crate) fn disposition(e: anyhow::Error) -> Disposition {
     }
     if let Some(db) = e.downcast_ref::<sqlx::Error>() {
         return Disposition::Reply(from_sqlx(db), Some(format!("{e:#}")));
+    }
+    if let Some(op) = e.downcast_ref::<crate::error::OpError>() {
+        let cause = matches!(op, crate::error::OpError::Internal(_) | crate::error::OpError::Mover(_))
+            .then(|| format!("{e:#}"));
+        return Disposition::Reply(
+            IrodsError { code: op.irods_code(), msg: op.public_message() },
+            cause,
+        );
     }
     if e.downcast_ref::<std::io::Error>().is_some() {
         return Disposition::Close(e);
@@ -125,6 +141,22 @@ mod tests {
         match disposition(sqlx::Error::PoolTimedOut.into()) {
             Disposition::Reply(ie, _) => assert_eq!(ie.code, CAT_SQL_ERR),
             other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn service_errors_keep_their_codes() {
+        use crate::error::OpError;
+        let cases: [(OpError, i32); 3] = [
+            (OpError::NotFound("/z/x".into()), USER_FILE_DOES_NOT_EXIST),
+            (OpError::from(sqlx::Error::PoolTimedOut), CAT_SQL_ERR),
+            (OpError::Policy { code: -1_100_000, reason: "locked".into() }, -1_100_000),
+        ];
+        for (op, code) in cases {
+            match disposition(op.into()) {
+                Disposition::Reply(ie, _) => assert_eq!(ie.code, code),
+                other => panic!("unexpected {other:?}"),
+            }
         }
     }
 

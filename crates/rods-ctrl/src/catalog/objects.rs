@@ -1,0 +1,83 @@
+//! Data objects: read side.
+
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::error::OpError;
+use crate::path::LogicalPath;
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct ObjRow {
+    #[sqlx(rename = "object_id")]
+    pub id: Uuid,
+    #[sqlx(rename = "collection_id")]
+    pub coll_id: Uuid,
+    pub name: String,
+    pub owner_id: Uuid,
+    pub legacy_id: Option<i64>,
+    pub data_type_name: String,
+}
+
+const COLS: &str = "d.object_id, d.collection_id, d.name, d.owner_id, d.legacy_id, d.data_type_name";
+
+/// The object `name` in collection `coll_id`, if any.
+pub(crate) async fn find(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<ObjRow>, OpError> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLS} FROM data_objects d WHERE d.collection_id = $1 AND d.name = $2"
+    ))
+    .bind(coll_id)
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Only the id of object `name` in collection `coll_id`.
+pub(crate) async fn find_id(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar("SELECT object_id FROM data_objects WHERE collection_id = $1 AND name = $2")
+        .bind(coll_id)
+        .bind(name)
+        .fetch_optional(c)
+        .await?)
+}
+
+/// Only the id of object `name` in the collection at `coll_path`, for call sites that
+/// still carry `String` paths during the migration. The strings are matched as is.
+pub(crate) async fn find_id_raw(c: &mut PgConnection, coll_path: &str, name: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2",
+    )
+    .bind(coll_path)
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The object at `path`, if any. `/` is never an object.
+pub(crate) async fn find_by_path(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<ObjRow>, OpError> {
+    let Some((coll, name)) = path.split() else {
+        return Ok(None);
+    };
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLS} FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2"
+    ))
+    .bind(coll.as_str())
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The object at `path`, or `NotFound`.
+pub(crate) async fn require_by_path(c: &mut PgConnection, path: &LogicalPath) -> Result<ObjRow, OpError> {
+    find_by_path(c, path)
+        .await?
+        .ok_or_else(|| OpError::NotFound(path.to_string()))
+}
+
+pub(crate) async fn by_id(c: &mut PgConnection, id: Uuid) -> Result<Option<ObjRow>, OpError> {
+    Ok(sqlx::query_as(&format!("SELECT {COLS} FROM data_objects d WHERE d.object_id = $1"))
+        .bind(id)
+        .fetch_optional(c)
+        .await?)
+}

@@ -2276,8 +2276,8 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.cmd {
         Command::Keygen { out_dir } => {
-            let ctrl_sk = SigningKey::generate(&mut OsRng);
-            let mover_sk = SigningKey::generate(&mut OsRng);
+            let ctrl_sk = rods_core::ticket::generate_signing_key();
+            let mover_sk = rods_core::ticket::generate_signing_key();
             if let Some(dir) = out_dir {
                 write_keygen_files(&dir, &ctrl_sk, &mover_sk)?;
                 return Ok(());

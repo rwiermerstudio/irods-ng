@@ -78,6 +78,6 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (CI on Linux x86_64/ARM64 and macOS).
 - CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS) `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules) and `scripts/test_p0_regressions.py` (internal RPC access and ACLs, truncate, TLS preamble caps, HTTP move, renames of names with `_`/`%`/non-ASCII).
 - CI `integration-pgbouncer`: `scripts/e2e-pgbouncer.sh`.
-- CI `integration-icommands`: stock iCommands 5.1.0 (runner) and 4.3.4 (container) run `scripts/icommands/test_icommands.sh` against a fresh stack from `scripts/icommands/start-stack.sh`.
+- CI `integration-icommands`: stock iCommands 5.1.0 runs `scripts/icommands/test_icommands.sh` against a fresh stack from `scripts/icommands/start-stack.sh`.
 - Local suites against Yoda / DavRODS / stock iRODS: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`.
 - VirtualBox appliance (Rocky 9 + Yoda + DavRODS): `packaging/virtualbox/`.

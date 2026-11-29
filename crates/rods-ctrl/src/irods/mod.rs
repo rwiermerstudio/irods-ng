@@ -317,6 +317,7 @@ pub async fn serve_irods_protocol(
         tls = tls_acceptor.is_some(),
         max_conns,
         idle_timeout_secs = idle_timeout.as_secs(),
+        version = server_version().0,
         "starting native iRODS wire protocol listener"
     );
     let acceptor = Arc::new(tls_acceptor);
@@ -416,8 +417,11 @@ async fn handle_connection(
     }
 
     // 3. Send Version_PI
-    let version_xml = "<Version_PI>\n<status>0</status>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<reconnPort>0</reconnPort>\n<reconnAddr></reconnAddr>\n<cookie>0</cookie>\n</Version_PI>\n";
-    write_msg(&mut stream, "RODS_VERSION", 0, version_xml, "", &[]).await?;
+    let version_xml = format!(
+        "<Version_PI>\n<status>0</status>\n<relVersion>{}</relVersion>\n<apiVersion>d</apiVersion>\n<reconnPort>0</reconnPort>\n<reconnAddr></reconnAddr>\n<cookie>0</cookie>\n</Version_PI>\n",
+        server_version().0
+    );
+    write_msg(&mut stream, "RODS_VERSION", 0, &version_xml, "", &[]).await?;
 
     // 3b. If CS_NEG_USE_SSL negotiated, immediately perform TLS handshake + consume
     // encryption-algorithm header and SHARED_SECRET frame sent by client.
@@ -505,12 +509,13 @@ async fn handle_connection(
                 auth::handle_auth_response(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             GET_MISC_SVR_INFO_AN => {
-                let now = Utc::now().timestamp();
+                let (version, boot) = server_version();
+                let now = *boot;
                 if conn.native_prot {
                     let mut b = NativeBuf::new();
                     b.put_i32(1);
                     b.put_u32(now as u32);
-                    b.put_cstr("rods4.3.3");
+                    b.put_cstr(version);
                     b.put_cstr("d");
                     b.put_cstr(&state.zone_name);
                     b.put_i32(0); // BinBytesBuf_PI.buflen
@@ -518,7 +523,8 @@ async fn handle_connection(
                     write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
                 } else {
                     let xml = format!(
-                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>rods4.3.3</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
+                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>{}</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
+                        version,
                         xml_escape(&state.zone_name)
                     );
                     write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
@@ -711,6 +717,19 @@ async fn handle_connection(
     }
 
     Ok(())
+}
+
+/// The release version reported to clients (`rods<RODS_IRODS_VERSION>`, default 4.3.3)
+/// and the server boot time (first use, i.e. the first connection after start).
+/// iCommands 5.x warn about a major version mismatch with 4.x; python-irodsclient picks
+/// its protocol features from this version, so change it only after testing your clients.
+fn server_version() -> (&'static str, &'static i64) {
+    static V: std::sync::OnceLock<(String, i64)> = std::sync::OnceLock::new();
+    let v = V.get_or_init(|| {
+        let ver = std::env::var("RODS_IRODS_VERSION").ok().filter(|s| !s.trim().is_empty());
+        (format!("rods{}", ver.as_deref().unwrap_or("4.3.3").trim()), Utc::now().timestamp())
+    });
+    (v.0.as_str(), &v.1)
 }
 
 /// Map an iRODS API number to `(category, action, api_name, is_read)`.

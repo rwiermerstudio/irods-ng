@@ -7,6 +7,7 @@ mod coll;
 mod data_obj;
 mod obf;
 mod query;
+mod replica;
 mod transfer;
 mod trash;
 
@@ -42,6 +43,9 @@ const DATA_OBJ_OPEN_AN: i32 = 602;
 const DATA_OBJ_PUT_AN: i32 = 606;
 const DATA_OBJ_GET_AN: i32 = 608;
 const OPR_COMPLETE_AN: i32 = 626;
+const DATA_OBJ_TRIM_AN: i32 = 632;
+const DATA_OBJ_REPL_AN: i32 = 695;
+const DATA_OBJ_PHYMV_AN: i32 = 697;
 const DATA_OBJ_COPY_OLD_AN: i32 = 613;
 const DATA_OBJ_UNLINK_AN: i32 = 615;
 const EXEC_MY_RULE_AN: i32 = 625;
@@ -514,6 +518,15 @@ async fn handle_connection(
             DATA_OBJ_GET_AN => {
                 transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
+            DATA_OBJ_REPL_AN => {
+                replica::handle_data_obj_repl(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_TRIM_AN => {
+                replica::handle_data_obj_trim(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJ_PHYMV_AN => {
+                replica::handle_data_obj_phymv(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
             OPR_COMPLETE_AN => {
                 transfer::handle_opr_complete(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
@@ -646,6 +659,9 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
         DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        DATA_OBJ_REPL_AN => Some(("data", "data.replicate", "DATA_OBJ_REPL_AN", false)),
+        DATA_OBJ_TRIM_AN => Some(("data", "data.trim", "DATA_OBJ_TRIM_AN", false)),
+        DATA_OBJ_PHYMV_AN => Some(("data", "data.phymv", "DATA_OBJ_PHYMV_AN", false)),
         DATA_OBJ_UNLINK_AN => Some(("data", "data.delete", "DATA_OBJ_UNLINK_AN", false)),
         DATA_OBJ_RENAME_AN => Some(("data", "data.move", "DATA_OBJ_RENAME_AN", false)),
         DATA_OBJ_TRUNCATE_AN => Some(("data", "data.truncate", "DATA_OBJ_TRUNCATE_AN", false)),

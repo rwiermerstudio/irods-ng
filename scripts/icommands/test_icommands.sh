@@ -81,6 +81,16 @@ check "imeta ls -d (no AVUs)" "^None" imeta ls -d "$T/med.bin"
 check "imeta ls -R (no AVUs)" "^None" imeta ls -R resc2
 check "iqstat (no rules)" "No delayed rules" iqstat
 check "ils -A owner ACL" "rods#tempZone:own" ils -A "$T/med.bin"
+# Replicas: irepl, itrim, iphymv (resc2 has its own mover).
+check "irepl -R resc2" "" irepl -R resc2 "$T/med.bin"
+check "ils -l two replicas" "1 resc2 .* med.bin" ils -l "$T/med.bin"
+check "irepl again (no-op)" "" irepl -R resc2 "$T/med.bin"
+check "itrim -N 1 -S demoResc" "(objects|files) trimmed = 1" itrim -N 1 -S demoResc "$T/med.bin"
+check "iget from resc2" "" iget -f "$T/med.bin" "$WORK/med.r2"
+check "iget from resc2 content" "" cmp "$WORK/med.bin" "$WORK/med.r2"
+check "iphymv -R demoResc" "" iphymv -R demoResc "$T/med.bin"
+check "ils -l after iphymv" "demoResc .* med.bin" ils -l "$T/med.bin"
+check_fails "no replica left on resc2" bash -c "ils -l '$T/med.bin' | grep -q resc2"
 check "ichmod read" "" ichmod read public "$T/small.bin"
 check "icp" "" icp "$T/small.bin" "$T/small_cp.bin"
 check "imv" "" imv "$T/small_cp.bin" "$T/a/small_mv.bin"

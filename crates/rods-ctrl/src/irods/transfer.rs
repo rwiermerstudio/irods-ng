@@ -23,13 +23,13 @@ const SINGLE_BUF_MAX: i64 = 32 * 1024 * 1024;
 const PUT_OPEN_FLAGS: i32 = 0o1 | 0o100 | 0o1000;
 const OVERWRITE_WITHOUT_FORCE_FLAG: i32 = -312000;
 
-struct PutGetInp {
-    path: String,
-    data_size: i64,
-    kvp: HashMap<String, String>,
+pub(super) struct PutGetInp {
+    pub(super) path: String,
+    pub(super) data_size: i64,
+    pub(super) kvp: HashMap<String, String>,
 }
 
-fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> PutGetInp {
+pub(super) fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> PutGetInp {
     if conn.native_prot {
         let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
         PutGetInp {

@@ -59,10 +59,7 @@ pub(super) async fn handle_get_file_descriptor_info(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let fd = fd_of(&json_input(conn, xml, raw));
     let Some(f) = conn.open_files.get_mut(&fd) else {
         write_api_err(
@@ -122,10 +119,7 @@ pub(super) async fn handle_replica_close(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let inp = json_input(conn, xml, raw);
     let fd = fd_of(&inp);
     let flag = |k: &str| inp.get(k).and_then(|x| x.as_bool()).unwrap_or(true);

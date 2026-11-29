@@ -5,6 +5,7 @@
 mod auth;
 mod coll;
 mod data_obj;
+mod error;
 mod fd_info;
 mod fd_io;
 mod obf;
@@ -40,6 +41,7 @@ use crate::irods_wire::{
     build_rerror_xml, read_msg, write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream,
 };
 use crate::AppState;
+pub(crate) use error::IrodsError;
 
 // iRODS API numbers and error codes, shared with the internal RPC and the PEP dispatcher.
 #[allow(unused_imports)]
@@ -291,7 +293,7 @@ async fn handle_connection(
     tls_acceptor: Arc<Option<TlsAcceptor>>,
     idle_timeout: std::time::Duration,
 ) -> Result<()> {
-    let mut stream = IrodsStream::Plain(tcp);
+    let mut stream = IrodsStream::plain(tcp);
     let mut conn = ConnState::new(&state.zone_name, Some(peer.ip().to_string()));
 
     // 1. Expect RODS_CONNECT StartupPack_PI (with idle timeout)
@@ -413,6 +415,7 @@ async fn handle_connection(
             AuditTarget::default()
         };
 
+        // TLS start/stop replace the stream, so they run outside the handler block below.
         match api_num {
             SSL_START_AN => {
                 if let Some(acc) = tls_acceptor.as_ref() {
@@ -421,11 +424,21 @@ async fn handle_connection(
                 } else {
                     write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, "TLS not configured").await?;
                 }
+                continue;
             }
             SSL_END_AN => {
                 write_msg(&mut stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
                 stream = stream.downgrade_tls().await?;
+                continue;
             }
+            _ => {}
+        }
+
+        // A handler either writes its reply and returns Ok, or returns an error and writes
+        // nothing; the error becomes the reply below (see `error.rs`).
+        stream.take_last_reply();
+        let handled: Result<()> = async {
+        match api_num {
             AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
                 auth::handle_pam_auth(&mut stream, &state, &mut conn, req.int_info, &req.main_msg, &req.main_bytes).await?;
             }
@@ -566,9 +579,36 @@ async fn handle_connection(
             }
             other => {
                 warn!(api_num = other, native = conn.native_prot, "unsupported iRODS API number");
-                write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, &format!("unsupported API {other}")).await?;
+                return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("unsupported API {other}")).into());
             }
         }
+        Ok(())
+        }
+        .await;
+
+        let (reply_code, reply_error) = match handled {
+            Ok(()) => (stream.take_last_reply().unwrap_or(0), None),
+            Err(e) => match error::disposition(e) {
+                error::Disposition::Close(e) => return Err(e),
+                error::Disposition::Reply(ie, None) => {
+                    // The handler's own error reply (possibly after intermediate frames of a
+                    // multi-frame exchange, as before).
+                    debug!(api_num, code = ie.code, msg = %ie.msg, "iRODS API error reply");
+                    write_api_err(&mut stream, &conn, ie.code, &ie.msg).await?;
+                    (ie.code, Some(ie.msg))
+                }
+                error::Disposition::Reply(ie, Some(cause)) => {
+                    warn!(api_num, user = %conn.client_user, code = ie.code, error = %cause, "iRODS API request failed");
+                    if stream.take_last_reply().is_some() {
+                        // Failed after part of the exchange was written: the client's view of
+                        // the protocol is unknown, so close as before.
+                        return Err(anyhow!("API {api_num} failed mid-exchange: {cause}"));
+                    }
+                    write_api_err(&mut stream, &conn, ie.code, &ie.msg).await?;
+                    (ie.code, Some(ie.msg))
+                }
+            },
+        };
 
         if state.audit.is_enabled() {
             if let Some((category, action, api_name, is_read)) = classify_irods_api(api_num) {
@@ -597,9 +637,9 @@ async fn handle_connection(
                     timestamp: Utc::now(),
                     duration_ms: dur_ms,
                     outcome: AuditOutcome {
-                        status: "ok".to_string(),
-                        code: 0,
-                        error: None,
+                        status: error::audit_status(reply_code).to_string(),
+                        code: reply_code,
+                        error: reply_error.filter(|m| !m.is_empty()),
                     },
                     actor: AuditActor {
                         principal_id,
@@ -713,6 +753,8 @@ async fn write_api_err(
 ) -> Result<()> {
     if conn.native_prot {
         write_msg_bytes(stream, "RODS_API_REPLY", code, &[], &[], &[]).await
+    } else if msg.is_empty() {
+        write_msg(stream, "RODS_API_REPLY", code, "", "", &[]).await
     } else {
         let err = build_rerror_xml(code, msg);
         write_msg(stream, "RODS_API_REPLY", code, "", &err, &[]).await
@@ -728,9 +770,9 @@ async fn write_api_ok(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> 
     }
 }
 
-fn require_auth(conn: &ConnState) -> Result<&SessionClaims, (i32, &'static str)> {
+fn require_auth(conn: &ConnState) -> Result<&SessionClaims, IrodsError> {
     conn.claims
         .as_ref()
-        .ok_or((CAT_INVALID_AUTHENTICATION, "not authenticated"))
+        .ok_or_else(|| IrodsError::new(CAT_INVALID_AUTHENTICATION, "not authenticated"))
 }
 

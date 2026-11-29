@@ -71,13 +71,7 @@ pub(super) async fn handle_obj_stat(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let path = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         parse_data_obj_inp_native(&mut r).obj_path
@@ -108,8 +102,7 @@ pub(super) async fn handle_obj_stat(
                 < PermissionLevel::ReadMetadata
             && !super::ticket::ticket_allows(state, conn, path, None, false, false).await?
         {
-            write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-            return Ok(());
+            return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
         }
         let id_str: String = row.get(1);
         let owner: String = row.get(2);
@@ -147,8 +140,7 @@ pub(super) async fn handle_obj_stat(
                     < PermissionLevel::ReadMetadata
                 && !super::ticket::ticket_allows(state, conn, path, Some(oid), false, false).await?
             {
-                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-                return Ok(());
+                return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
             }
             let id_str: String = row.get(1);
             let owner: String = row.get(2);
@@ -225,7 +217,7 @@ pub(super) async fn open_data_obj(
 ) -> Result<std::result::Result<i32, (i32, String)>> {
     let claims = match require_auth(conn) {
         Ok(c) => c.clone(),
-        Err((code, msg)) => return Ok(Err((code, msg.to_string()))),
+        Err(e) => return Ok(Err((e.code, e.msg))),
     };
     let path = path.to_string();
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
@@ -656,8 +648,7 @@ pub(super) async fn handle_data_obj_lseek(
         )
     };
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     };
     let new_off = match whence {
         0 => offset.max(0) as u64,
@@ -802,13 +793,7 @@ pub(super) async fn handle_data_obj_unlink(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let (path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -825,12 +810,10 @@ pub(super) async fn handle_data_obj_unlink(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
     let Some(oid) = sqlx::query_scalar::<_, Uuid>(
@@ -844,8 +827,7 @@ pub(super) async fn handle_data_obj_unlink(
     else {
         // iRODS answers an unlink of a missing data object with CAT_NO_ROWS_FOUND
         // (the catalog lookup fails); clients such as yoda-portal rely on it.
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
     if !claims.is_admin
         && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
@@ -853,8 +835,7 @@ pub(super) async fn handle_data_obj_unlink(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::DeleteObject
     {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
     // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
     let purge = kvp.contains_key("forceFlag")
@@ -877,13 +858,7 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let (src_owned, dst_owned) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let s = parse_data_obj_inp_native(&mut r).obj_path;
@@ -892,8 +867,7 @@ pub(super) async fn handle_data_obj_rename(
     } else {
         let paths = crate::irods_wire::xml_all_tags(xml, "objPath");
         if paths.len() < 2 {
-            write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-            return Ok(());
+            return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
         }
         (paths[0].clone(), paths[1].clone())
     };
@@ -918,8 +892,7 @@ pub(super) async fn handle_data_obj_rename(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
 
     // Permissions as on iRODS: modify on the source, create in the destination collection,
@@ -931,8 +904,7 @@ pub(super) async fn handle_data_obj_rename(
         .fetch_optional(&state.pool)
         .await?
     else {
-        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "destination collection does not exist").await?;
-        return Ok(());
+        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "destination collection does not exist").into());
     };
     let dst_taken = sqlx::query(
         "SELECT 1 FROM collections WHERE path = $1 UNION ALL \
@@ -946,12 +918,10 @@ pub(super) async fn handle_data_obj_rename(
     .await?
     .is_some();
     if dst_taken {
-        write_api_err(stream, conn, CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "destination exists").await?;
-        return Ok(());
+        return Err(IrodsError::new(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "destination exists").into());
     }
     if src_coll_id.is_some() && (dst == src || dst.starts_with(&format!("{src}/"))) {
-        write_api_err(stream, conn, CAT_INVALID_ARGUMENT, "cannot move a collection into itself").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "cannot move a collection into itself").into());
     }
     if !claims.is_admin {
         let src_ok = match src_coll_id {
@@ -981,8 +951,7 @@ pub(super) async fn handle_data_obj_rename(
                             >= PermissionLevel::ModifyObject
                     }
                     None => {
-                        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "source does not exist").await?;
-                        return Ok(());
+                        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "source does not exist").into());
                     }
                 }
             }
@@ -992,8 +961,7 @@ pub(super) async fn handle_data_obj_rename(
             .unwrap_or(PermissionLevel::Null)
             >= PermissionLevel::CreateObject;
         if !src_ok || !dst_ok {
-            write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no permission to move").await?;
-            return Ok(());
+            return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission to move").into());
         }
     }
 
@@ -1058,13 +1026,7 @@ pub(super) async fn handle_data_obj_truncate(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let _claims = require_auth(conn)?;
     let (path, new_size) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -1091,8 +1053,7 @@ pub(super) async fn handle_data_obj_truncate(
         None => false,
     };
     if !exists {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     }
     if let crate::pep::PepDecision::Deny { code, reason } = state
         .pep
@@ -1104,8 +1065,7 @@ pub(super) async fn handle_data_obj_truncate(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
     if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
         if let Some(row) = sqlx::query(
@@ -1158,13 +1118,7 @@ pub(super) async fn handle_data_obj_chksum(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let (path, kvp) = if conn.native_prot {
         let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
         (inp.obj_path, inp.kvp)
@@ -1175,8 +1129,7 @@ pub(super) async fn handle_data_obj_chksum(
     let force = kvp.contains_key("forceChksum");
     let verify = kvp.contains_key("verifyChksum");
     let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
-        return Ok(());
+        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "no such data object").into());
     };
     let Some(row) = sqlx::query(
         "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum), d.object_id \
@@ -1191,8 +1144,7 @@ pub(super) async fn handle_data_obj_chksum(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_api_err(stream, conn, OBJ_PATH_DOES_NOT_EXIST, "no such data object").await?;
-        return Ok(());
+        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "no such data object").into());
     };
     let rid: Uuid = row.get(0);
     let ppath: String = row.get(1);
@@ -1205,19 +1157,16 @@ pub(super) async fn handle_data_obj_chksum(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadObject
     {
-        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no read permission").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no read permission").into());
     }
     let mut chksum = stored.clone();
     if stored.is_empty() || force || verify {
         let Some(actual) = mover_checksum(state, rid, &ppath, &murl).await else {
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, "cannot checksum the replica").await?;
-            return Ok(());
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, "cannot checksum the replica").into());
         };
         if verify {
             if !stored.is_empty() && stored != actual {
-                write_api_err(stream, conn, USER_CHKSUM_MISMATCH, "checksum mismatch").await?;
-                return Ok(());
+                return Err(IrodsError::new(USER_CHKSUM_MISMATCH, "checksum mismatch").into());
             }
         } else {
             sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
@@ -1274,13 +1223,7 @@ pub(super) async fn handle_data_obj_copy(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let (src_owned, dst_owned) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let s = parse_data_obj_inp_native(&mut r).obj_path;
@@ -1289,14 +1232,12 @@ pub(super) async fn handle_data_obj_copy(
     } else {
         let paths = crate::irods_wire::xml_all_tags(xml, "objPath");
         if paths.len() < 2 {
-            write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-            return Ok(());
+            return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
         }
         (paths[0].clone(), paths[1].clone())
     };
     if src_owned.is_empty() || dst_owned.is_empty() {
-        write_msg(stream, "RODS_API_REPLY", SYS_INTERNAL_ERR, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
     let src = src_owned.trim_end_matches('/');
     let dst = dst_owned.trim_end_matches('/');
@@ -1311,13 +1252,11 @@ pub(super) async fn handle_data_obj_copy(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
 
     let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
     let sc = if sc.is_empty() { "/" } else { sc };
     let dc = if dc.is_empty() { "/" } else { dc };
@@ -1335,8 +1274,7 @@ pub(super) async fn handle_data_obj_copy(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
 
     let src_oid: Uuid = src_row.get(0);
@@ -1350,8 +1288,7 @@ pub(super) async fn handle_data_obj_copy(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadObject
     {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
 
     let Some(dst_cid) = sqlx::query_scalar::<_, Uuid>(
@@ -1361,8 +1298,7 @@ pub(super) async fn handle_data_obj_copy(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
 
     if !claims.is_admin
@@ -1371,8 +1307,7 @@ pub(super) async fn handle_data_obj_copy(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::CreateObject
     {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
 
     // Upsert destination object & replica. An existing destination keeps its replica (and
@@ -1397,8 +1332,7 @@ pub(super) async fn handle_data_obj_copy(
                 .unwrap_or(PermissionLevel::Null)
                 < PermissionLevel::ModifyObject
         {
-            write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-            return Ok(());
+            return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
         }
         (oid, ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, false)
     } else {
@@ -1451,8 +1385,7 @@ pub(super) async fn handle_data_obj_copy(
         Err(e) => {
             tracing::error!(src, dst, error = %format!("{e:#}"), "DATA_OBJ_COPY failed");
             mover_io::abandon_write(state, dst_oid, &dst_loc, created).await;
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, &format!("copy failed: {e:#}")).await?;
-            return Ok(());
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("copy failed: {e:#}")).into());
         }
     };
     sqlx::query(

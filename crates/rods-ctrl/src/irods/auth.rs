@@ -119,13 +119,11 @@ pub(super) async fn handle_pam_auth(
         .lookup_principal(&state.pool, &user, &conn.client_zone)
         .await?
     else {
-        write_api_err(stream, conn, CAT_INVALID_USER, "invalid user").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_USER, "invalid user").into());
     };
 
     if !state.auth.verify_password(&principal, &password) {
-        write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "authentication failed").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "authentication failed").into());
     }
 
     conn.pam_authenticated = true;
@@ -186,8 +184,7 @@ pub(super) async fn handle_auth_plugin_json(
         .to_string();
 
     let Some(principal) = state.auth.lookup_principal(&state.pool, &user, &zone).await? else {
-        write_api_err(stream, conn, CAT_INVALID_USER, "invalid user").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_USER, "invalid user").into());
     };
 
     let resp_json = if next_op == "auth_agent_auth_response" || req_json.get("digest").is_some() {
@@ -196,8 +193,7 @@ pub(super) async fn handle_auth_plugin_json(
             .and_then(|v| v.as_str())
             .and_then(|d| B64.decode(d.trim()).ok());
         if !verify_native_response(state, conn, &principal, response).await? {
-            write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
-            return Ok(());
+            return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "native auth failed").into());
         }
         conn.client_user = user.clone();
         conn.client_zone = zone.clone();
@@ -284,8 +280,7 @@ pub(super) async fn handle_auth_plugin_json(
             .unwrap_or("")
             .to_string();
         if !state.auth.verify_password(&principal, &password) {
-            write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "authentication failed").await?;
-            return Ok(());
+            return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "authentication failed").into());
         }
         conn.pam_authenticated = true;
         conn.auth_passwords.push(password.clone());
@@ -341,13 +336,11 @@ pub(super) async fn handle_auth_response(
     };
 
     let Some(principal) = state.auth.lookup_principal(&state.pool, &user, &zone).await? else {
-        write_api_err(stream, conn, CAT_INVALID_USER, "invalid user").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_USER, "invalid user").into());
     };
 
     if !verify_native_response(state, conn, &principal, response).await? {
-        write_api_err(stream, conn, CAT_INVALID_AUTHENTICATION, "native auth failed").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "native auth failed").into());
     }
 
     conn.client_user = user.clone();

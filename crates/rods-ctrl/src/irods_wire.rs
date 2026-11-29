@@ -17,30 +17,64 @@ use tokio_rustls::TlsAcceptor;
 
 /// Bidirectional stream that starts as plain TCP and can upgrade in-place to TLS
 /// upon receiving `SSL_START_AN` (1100), and downgrade on `SSL_END_AN` (1101).
-pub enum IrodsStream {
+///
+/// It also remembers the status of the last `RODS_API_REPLY` written, so the dispatch loop
+/// knows whether a handler has answered and with what (audit outcome, error replies).
+pub struct IrodsStream {
+    io: StreamIo,
+    last_reply: Option<i32>,
+}
+
+enum StreamIo {
     Plain(TcpStream),
     Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl IrodsStream {
+    pub fn plain(tcp: TcpStream) -> Self {
+        Self { io: StreamIo::Plain(tcp), last_reply: None }
+    }
+
     pub async fn upgrade_tls(self, acceptor: &TlsAcceptor) -> Result<Self> {
-        match self {
-            IrodsStream::Plain(tcp) => {
+        let io = match self.io {
+            StreamIo::Plain(tcp) => {
                 let tls = acceptor.accept(tcp).await?;
-                Ok(IrodsStream::Tls(Box::new(tls)))
+                StreamIo::Tls(Box::new(tls))
             }
-            tls @ IrodsStream::Tls(_) => Ok(tls),
-        }
+            tls @ StreamIo::Tls(_) => tls,
+        };
+        Ok(Self { io, last_reply: self.last_reply })
     }
 
     pub async fn downgrade_tls(self) -> Result<Self> {
-        match self {
-            IrodsStream::Tls(mut tls) => {
+        let io = match self.io {
+            StreamIo::Tls(mut tls) => {
+                // Best effort: the client may already have dropped its TLS state.
                 let _ = tls.shutdown().await;
                 let (tcp, _server_conn) = tls.into_inner();
-                Ok(IrodsStream::Plain(tcp))
+                StreamIo::Plain(tcp)
             }
-            plain @ IrodsStream::Plain(_) => Ok(plain),
+            plain @ StreamIo::Plain(_) => plain,
+        };
+        Ok(Self { io, last_reply: self.last_reply })
+    }
+
+    /// Status (`intInfo`) of the last `RODS_API_REPLY` written since the previous call.
+    pub fn take_last_reply(&mut self) -> Option<i32> {
+        self.last_reply.take()
+    }
+}
+
+/// A stream iRODS frames are written to. `IrodsStream` records the reply status; other
+/// writers (tests) ignore it.
+pub trait FrameSink: AsyncWrite + Unpin {
+    fn note_frame(&mut self, _msg_type: &str, _int_info: i32) {}
+}
+
+impl FrameSink for IrodsStream {
+    fn note_frame(&mut self, msg_type: &str, int_info: i32) {
+        if msg_type == "RODS_API_REPLY" {
+            self.last_reply = Some(int_info);
         }
     }
 }
@@ -51,9 +85,9 @@ impl AsyncRead for IrodsStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            IrodsStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            IrodsStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        match &mut self.get_mut().io {
+            StreamIo::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            StreamIo::Tls(s) => Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -64,23 +98,23 @@ impl AsyncWrite for IrodsStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.get_mut() {
-            IrodsStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            IrodsStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        match &mut self.get_mut().io {
+            StreamIo::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            StreamIo::Tls(s) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            IrodsStream::Plain(s) => Pin::new(s).poll_flush(cx),
-            IrodsStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        match &mut self.get_mut().io {
+            StreamIo::Plain(s) => Pin::new(s).poll_flush(cx),
+            StreamIo::Tls(s) => Pin::new(s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match self.get_mut() {
-            IrodsStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            IrodsStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        match &mut self.get_mut().io {
+            StreamIo::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            StreamIo::Tls(s) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -197,7 +231,7 @@ pub async fn read_msg<S: AsyncRead + Unpin>(stream: &mut S) -> Result<Option<Iro
     }))
 }
 
-pub async fn write_msg<S: AsyncWrite + Unpin>(
+pub async fn write_msg<S: FrameSink>(
     stream: &mut S,
     msg_type: &str,
     int_info: i32,
@@ -208,7 +242,7 @@ pub async fn write_msg<S: AsyncWrite + Unpin>(
     write_msg_bytes(stream, msg_type, int_info, main_msg.as_bytes(), error_msg.as_bytes(), bs).await
 }
 
-pub async fn write_msg_bytes<S: AsyncWrite + Unpin>(
+pub async fn write_msg_bytes<S: FrameSink>(
     stream: &mut S,
     msg_type: &str,
     int_info: i32,
@@ -248,6 +282,7 @@ pub async fn write_msg_bytes<S: AsyncWrite + Unpin>(
         stream.write_all(bs).await?;
     }
     stream.flush().await?;
+    stream.note_frame(msg_type, int_info);
     Ok(())
 }
 
@@ -489,6 +524,8 @@ mod framing_tests {
             Poll::Ready(Ok(()))
         }
     }
+
+    impl FrameSink for CountingWriter {}
 
     async fn roundtrip(bs_len: usize) -> (IrodsMsg, usize, Vec<u8>) {
         let bs: Vec<u8> = (0..bs_len).map(|i| (i % 251) as u8).collect();

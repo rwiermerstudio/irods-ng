@@ -121,20 +121,15 @@ pub(super) async fn handle_data_obj_put(
     raw: &[u8],
     bs: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw);
     if !inp.kvp.contains_key("forceFlag") && object_exists(state, &inp.path).await? {
-        write_api_err(stream, conn, OVERWRITE_WITHOUT_FORCE_FLAG, "object exists, use -f").await?;
-        return Ok(());
+        return Err(IrodsError::new(OVERWRITE_WITHOUT_FORCE_FLAG, "object exists, use -f").into());
     }
     let fd = match open_data_obj(state, conn, true, &inp.path, PUT_OPEN_FLAGS, &inp.kvp).await? {
         Ok(fd) => fd,
         Err((code, msg)) => {
-            write_api_err(stream, conn, code, &msg).await?;
-            return Ok(());
+            return Err(IrodsError::new(code, &msg).into());
         }
     };
     // iput -K: the client sends its checksum; close_data_obj compares it with the replica's.
@@ -146,8 +141,7 @@ pub(super) async fn handle_data_obj_put(
         let n = write_fd(state, conn, fd, bytes::Bytes::copy_from_slice(bs)).await?;
         if n < 0 {
             crate::best_effort::log_and_continue(close_data_obj(state, conn, fd).await, "close after failed put");
-            write_api_err(stream, conn, n, "write failed").await?;
-            return Ok(());
+            return Err(IrodsError::new(n, "write failed").into());
         }
         let status = close_data_obj(state, conn, fd).await?;
         if status < 0 {
@@ -168,16 +162,12 @@ pub(super) async fn handle_data_obj_get(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    if let Err((code, msg)) = require_auth(conn) {
-        write_api_err(stream, conn, code, msg).await?;
-        return Ok(());
-    }
+    require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw);
     let fd = match open_data_obj(state, conn, false, &inp.path, 0, &inp.kvp).await? {
         Ok(fd) => fd,
         Err((code, msg)) => {
-            write_api_err(stream, conn, code, &msg).await?;
-            return Ok(());
+            return Err(IrodsError::new(code, &msg).into());
         }
     };
     let size = conn.open_files.get(&fd).map(|f| f.size as i64).unwrap_or(0);
@@ -187,8 +177,7 @@ pub(super) async fn handle_data_obj_get(
         let data = read_fd(state, conn, fd, size as usize).await?.unwrap_or_default();
         let _ = close_data_obj(state, conn, fd).await?;
         if (data.len() as i64) < size {
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, "short read from the mover").await?;
-            return Ok(());
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, "short read from the mover").into());
         }
         // Status 0 tells the client the data is in the reply's byte stream.
         let body = portal_opr_out(conn, 0, &chksum);

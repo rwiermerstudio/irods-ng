@@ -19,13 +19,7 @@ pub(super) async fn handle_coll_create(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     let (raw_path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let p = r.get_cstr().unwrap_or_default();
@@ -48,8 +42,7 @@ pub(super) async fn handle_coll_create(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
 
     let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
@@ -67,8 +60,7 @@ pub(super) async fn handle_coll_create(
             parent_id = Some(cid);
         } else {
             if idx < parts.len() - 1 && !recursive {
-                write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-                return Ok(());
+                return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
             }
             if let Some(pid) = parent_id {
                 if !claims.is_admin
@@ -77,8 +69,7 @@ pub(super) async fn handle_coll_create(
                         .unwrap_or(PermissionLevel::Null)
                         < PermissionLevel::CreateObject
                 {
-                    write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-                    return Ok(());
+                    return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
                 }
             }
             let new_id = Uuid::new_v4();
@@ -131,13 +122,7 @@ pub(super) async fn handle_rm_coll(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c,
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?;
     // CollInp_PI: str collName; int flags; int oprType; struct KeyValPair_PI;
     let (raw_path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
@@ -159,8 +144,7 @@ pub(super) async fn handle_rm_coll(
         })
         .await
     {
-        write_api_err(stream, conn, code, &reason).await?;
-        return Ok(());
+        return Err(IrodsError::new(code, &reason).into());
     }
     let Some(cid) = sqlx::query_scalar::<_, Uuid>(
         "SELECT collection_id FROM collections WHERE path = $1",
@@ -169,8 +153,7 @@ pub(super) async fn handle_rm_coll(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
     if !claims.is_admin
         && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
@@ -178,8 +161,7 @@ pub(super) async fn handle_rm_coll(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::DeleteObject
     {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
     let zone = &state.zone_name;
     let trash_home = super::trash::user_trash_home(zone, &claims.username);
@@ -190,8 +172,7 @@ pub(super) async fn handle_rm_coll(
         format!("{}/home", super::trash::trash_root(zone)),
     ];
     if protected.iter().any(|p| p == path) {
-        write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "cannot remove a zone collection").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "cannot remove a zone collection").into());
     }
     let has_children = sqlx::query(
         "SELECT 1 FROM collections WHERE parent_id = $1 UNION ALL SELECT 1 FROM data_objects WHERE collection_id = $1 LIMIT 1",
@@ -201,8 +182,7 @@ pub(super) async fn handle_rm_coll(
     .await?
     .is_some();
     if has_children && !kvp.contains_key("recursiveOpr") {
-        write_api_err(stream, conn, CAT_COLLECTION_NOT_EMPTY, "collection not empty").await?;
-        return Ok(());
+        return Err(IrodsError::new(CAT_COLLECTION_NOT_EMPTY, "collection not empty").into());
     }
     // irmtrash empties the user's trash home but keeps it; anything else in the trash, or
     // with -f, is deleted; otherwise the collection moves to the trash.
@@ -229,13 +209,7 @@ pub(super) async fn handle_open_collection(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = match require_auth(conn) {
-        Ok(c) => c.clone(),
-        Err((code, msg)) => {
-            write_api_err(stream, conn, code, msg).await?;
-            return Ok(());
-        }
-    };
+    let claims = require_auth(conn)?.clone();
     let path = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         r.get_cstr().unwrap_or_default()
@@ -252,8 +226,7 @@ pub(super) async fn handle_open_collection(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
     };
 
     if !claims.is_admin
@@ -262,8 +235,7 @@ pub(super) async fn handle_open_collection(
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadMetadata
     {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ACCESS_PERMISSION, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
 
     let mut entries = std::collections::VecDeque::new();
@@ -377,8 +349,7 @@ pub(super) async fn handle_open_collection(
     }
 
     if conn.open_colls.len() >= MAX_OPEN_COLLS {
-        write_api_err(stream, conn, SYS_INTERNAL_ERR, "too many open collections").await?;
-        return Ok(());
+        return Err(IrodsError::new(SYS_INTERNAL_ERR, "too many open collections").into());
     }
     let handle = conn.next_coll_handle;
     conn.next_coll_handle += 1;
@@ -401,12 +372,10 @@ pub(super) async fn handle_read_collection(
             .unwrap_or(-1)
     };
     let Some(coll) = conn.open_colls.get_mut(&handle) else {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
     let Some(ent) = coll.entries.pop_front() else {
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
     if conn.native_prot {
         let mut nb = NativeBuf::new();

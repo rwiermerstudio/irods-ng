@@ -9,13 +9,13 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use chrono::Utc;
 use rods_core::irods::err;
-use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, SessionClaims, TicketOp};
+use rods_core::{PermissionLevel, SessionClaims};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::acl;
-use crate::mover_io;
+use crate::{mover, ops};
 use crate::genquery1::{self, GenQuery1Req, GenQuery1Resp};
 use crate::{authenticate, ApiError, AppState};
 
@@ -666,7 +666,7 @@ async fn msi_op(
                 }));
             }
             let len = length.unwrap_or(src.size).min(READ_OBJECT_MAX);
-            let bytes = mover_io::read_range(&state, &src.loc, offset, len)
+            let bytes = state.mover.read_range(&src.loc, offset, len)
                 .await
                 .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             Ok(Json(InternalMsiResp {
@@ -682,11 +682,11 @@ async fn msi_op(
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            let written = match mover_io::write_all(&state, &loc, bytes::Bytes::from(data)).await {
+            let written = match mover::write_all(&*state.mover, &loc, bytes::Bytes::from(data)).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(path = %path, error = %format!("{e:#}"), "write_object failed");
-                    mover_io::abandon_write(&state, oid, &loc, created).await;
+                    ops::write::abandon(&state, oid, &loc, created).await;
                     return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
@@ -711,11 +711,11 @@ async fn msi_op(
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &dst_path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            let written = match mover_io::copy_replica(&state, &src.loc, &loc).await {
+            let written = match state.mover.copy(&src.loc, &loc).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "copy_object failed");
-                    mover_io::abandon_write(&state, oid, &loc, created).await;
+                    ops::write::abandon(&state, oid, &loc, created).await;
                     return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
@@ -737,7 +737,7 @@ async fn msi_op(
             if !force && !src.checksum.is_empty() {
                 return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": src.checksum }) }));
             }
-            let sum = mover_io::vault_checksum(&state, &src.loc)
+            let sum = state.mover.checksum(&src.loc)
                 .await
                 .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
@@ -888,29 +888,16 @@ async fn msi_op(
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             let murl: String = rrow.get(0);
-            let ticket = CapabilityTicket {
-                replica_id: Uuid::new_v4(),
-                op: TicketOp::Vault,
-                physical_path: path,
-                max_bytes: 0,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
+            let op = match req.op.as_str() {
+                "vault_stat" => mover::VaultOp::Stat,
+                "vault_checksum" => mover::VaultOp::Checksum,
+                _ => mover::VaultOp::DirList,
             };
-            let tok = sign_payload(&ticket, &state.ctrl_sk)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let ep = match req.op.as_str() {
-                "vault_stat" => "stat",
-                "vault_checksum" => "checksum",
-                _ => "dir_list",
-            };
-            let resp = state
-                .http
-                .get(format!("{}/v1/vault/{ep}", murl.trim_end_matches('/')))
-                .header("x-rods-ticket", tok)
-                .send()
+            let data = state
+                .mover
+                .vault(&murl, op, &path)
                 .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-            let data: serde_json::Value = resp.json().await.unwrap_or_else(|_| serde_json::json!({}));
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             Ok(Json(InternalMsiResp { status: 0, data }))
         }
         "delay_exec" => {
@@ -980,7 +967,7 @@ async fn msi_op(
 const READ_OBJECT_MAX: u64 = 64 * 1024 * 1024;
 
 struct SrcReplica {
-    loc: mover_io::ReplicaLoc,
+    loc: mover::ReplicaLoc,
     size: u64,
     checksum: String,
 }
@@ -1005,7 +992,7 @@ async fn replica_for_path(state: &AppState, path: &str) -> Result<Option<SrcRepl
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(row.map(|row| SrcReplica {
-        loc: mover_io::ReplicaLoc {
+        loc: mover::ReplicaLoc {
             replica_id: row.get(0),
             physical_path: row.get(1),
             mover_url: row.get(2),
@@ -1021,7 +1008,7 @@ async fn dst_replica_for_write(
     state: &AppState,
     claims: &SessionClaims,
     path: &str,
-) -> Result<Option<(Uuid, mover_io::ReplicaLoc, bool)>, ApiError> {
+) -> Result<Option<(Uuid, mover::ReplicaLoc, bool)>, ApiError> {
     let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
         return Ok(None);
     };
@@ -1040,7 +1027,7 @@ async fn dst_replica_for_write(
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     if let Some(row) = existing {
         acl::require_permission(&state.pool, claims, TargetKind::Object, row.get(0), PermissionLevel::ModifyObject).await?;
-        let loc = mover_io::ReplicaLoc {
+        let loc = mover::ReplicaLoc {
             replica_id: row.get(1),
             physical_path: row.get(2),
             mover_url: row.get(3),
@@ -1088,7 +1075,7 @@ async fn dst_replica_for_write(
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Some((oid, mover_io::ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, true)))
+    Ok(Some((oid, mover::ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, true)))
 }
 
 /// Record a finished rule write (size and checksum from the mover's receipt) and fire
@@ -1098,8 +1085,8 @@ async fn commit_rule_write(
     claims: &SessionClaims,
     path: &str,
     oid: Uuid,
-    loc: &mover_io::ReplicaLoc,
-    written: &mover_io::Written,
+    loc: &mover::ReplicaLoc,
+    written: &mover::Written,
 ) -> Result<(), ApiError> {
     sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3")
         .bind(written.bytes as i64)

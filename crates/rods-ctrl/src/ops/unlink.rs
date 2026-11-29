@@ -15,7 +15,7 @@ use crate::catalog::objects;
 use crate::catalog::replicas::{self, ReplicaFile};
 use crate::ctx::{OpCtx, TrashLayout};
 use crate::error::OpError;
-use crate::mover_io::{self, ReplicaLoc};
+use crate::mover::{self, ReplicaLoc};
 use crate::path::LogicalPath;
 use crate::pep::PepId;
 
@@ -161,7 +161,7 @@ pub(crate) async fn trash_collection(ctx: &OpCtx<'_>, coll: &CollRow) -> Result<
 async fn delete_files(ctx: &OpCtx<'_>, files: Vec<ReplicaFile>) {
     for f in files {
         let loc = ReplicaLoc { replica_id: f.replica_id, physical_path: f.physical_path, mover_url: f.mover_url };
-        mover_io::delete_quietly(ctx.state, &loc).await;
+        mover::delete_quietly(&*ctx.state.mover, &loc).await;
     }
 }
 

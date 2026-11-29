@@ -68,11 +68,6 @@ pub(super) struct OpenFile {
     pub size: u64,
     pub writable: bool,
     pub dirty: bool,
-    pub upload_ticket: Option<String>,
-    pub download_ticket: Option<String>,
-    /// Expiry of `upload_ticket`/`download_ticket`; they are re-signed before use once close
-    /// to it, so a transfer can stay open for longer than one ticket lifetime.
-    pub tickets_exp: i64,
     /// Set by GET_FILE_DESCRIPTOR_INFO: other connections open the same replica with it
     /// (python-irodsclient multi-threaded transfers).
     pub replica_token: Option<String>,
@@ -86,6 +81,17 @@ pub(super) struct OpenFile {
     pub write_error: Option<String>,
     /// Background fetch of the range a sequential reader asks for next.
     pub read_ahead: Option<fd_io::ReadAhead>,
+}
+
+impl OpenFile {
+    /// The replica as the mover client sees it.
+    pub(super) fn loc(&self) -> crate::mover::ReplicaLoc {
+        crate::mover::ReplicaLoc {
+            replica_id: self.replica_id,
+            physical_path: self.physical_path.clone(),
+            mover_url: self.mover_url.clone(),
+        }
+    }
 }
 
 impl Drop for OpenFile {

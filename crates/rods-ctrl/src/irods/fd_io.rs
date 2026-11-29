@@ -12,11 +12,13 @@
 //!   one call later, as with buffered writes on a local file system.
 //! * [`ReadAhead`]: after a read that did not reach end of file, the next range of the same
 //!   length is fetched in the background, so a sequential reader gets it from memory.
+use std::sync::Arc;
+
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::mover_io::{self, ReplicaLoc};
+use crate::mover::{Mover, ReplicaLoc};
 
 /// Chunks queued per descriptor before a write waits for the mover.
 pub(super) const WRITE_BEHIND_DEPTH: usize = 2;
@@ -24,7 +26,6 @@ pub(super) const WRITE_BEHIND_DEPTH: usize = 2;
 struct Chunk {
     offset: u64,
     body: Bytes,
-    ticket: String,
 }
 
 pub(crate) struct WriteBehind {
@@ -33,11 +34,11 @@ pub(crate) struct WriteBehind {
 }
 
 impl WriteBehind {
-    pub(super) fn new(http: reqwest::Client, loc: ReplicaLoc) -> Self {
+    pub(super) fn new(mover: Arc<dyn Mover>, loc: ReplicaLoc) -> Self {
         let (tx, mut rx) = mpsc::channel::<Chunk>(WRITE_BEHIND_DEPTH);
         let task = tokio::spawn(async move {
             while let Some(c) = rx.recv().await {
-                if let Err(e) = mover_io::put_chunk(&http, &loc, &c.ticket, c.offset, c.body).await {
+                if let Err(e) = mover.put_chunk(&loc, c.offset, c.body).await {
                     // Dropping `rx` makes every later `queue` fail, so the error surfaces.
                     return Err(format!("{e:#}"));
                 }
@@ -49,10 +50,9 @@ impl WriteBehind {
 
     /// Queue a chunk; waits only while [`WRITE_BEHIND_DEPTH`] chunks are already queued.
     /// `Err` means an earlier chunk failed: call [`WriteBehind::finish`] for the reason.
-    pub(super) async fn queue(&self, offset: u64, body: Bytes, ticket: String) -> Result<(), ()> {
-        self.tx.send(Chunk { offset, body, ticket }).await.map_err(|_| ())
+    pub(super) async fn queue(&self, offset: u64, body: Bytes) -> Result<(), ()> {
+        self.tx.send(Chunk { offset, body }).await.map_err(|_| ())
     }
-
     /// Wait until every queued chunk is stored, and return the first failure.
     pub(super) async fn finish(self) -> Result<(), String> {
         drop(self.tx);
@@ -70,14 +70,8 @@ pub(crate) struct ReadAhead {
 }
 
 impl ReadAhead {
-    pub(super) fn start(
-        http: reqwest::Client,
-        url: String,
-        ticket: String,
-        offset: u64,
-        len: u64,
-    ) -> Self {
-        let task = tokio::spawn(async move { fetch_range(&http, &url, &ticket, offset, len).await });
+    pub(super) fn start(mover: Arc<dyn Mover>, loc: ReplicaLoc, offset: u64, len: u64) -> Self {
+        let task = tokio::spawn(async move { mover.read_range(&loc, offset, len).await.map_err(|e| format!("{e:#}")) });
         Self { offset, len, task: Some(task) }
     }
 
@@ -99,25 +93,4 @@ impl Drop for ReadAhead {
             t.abort();
         }
     }
-}
-
-/// `GET` one byte range from the mover.
-pub(super) async fn fetch_range(
-    http: &reqwest::Client,
-    url: &str,
-    ticket: &str,
-    offset: u64,
-    len: u64,
-) -> Result<Bytes, String> {
-    let resp = http
-        .get(url)
-        .header("x-rods-ticket", ticket)
-        .header("range", format!("bytes={offset}-{}", offset + len - 1))
-        .send()
-        .await
-        .map_err(|e| format!("mover read request failed: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("mover read failed: HTTP {}", resp.status()));
-    }
-    resp.bytes().await.map_err(|e| format!("mover read body failed: {e}"))
 }

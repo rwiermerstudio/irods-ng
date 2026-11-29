@@ -8,6 +8,7 @@
 pub(crate) mod collection;
 pub(crate) mod rename;
 pub(crate) mod unlink;
+pub(crate) mod write;
 
 use rods_core::{PermissionLevel, TargetKind};
 use sqlx::PgConnection;

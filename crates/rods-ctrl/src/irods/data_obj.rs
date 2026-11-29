@@ -1,10 +1,7 @@
 //! Data object stat, streaming open/read/write/lseek/close, unlink, rename, truncate, chksum, copy.
 use rods_core::{ReplicaStatus, TargetKind};
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
-use chrono::Utc;
-use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, TicketOp};
+use rods_core::PermissionLevel;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -15,7 +12,8 @@ use crate::irods_native::{
 use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream,
 };
-use crate::mover_io::{self, ReplicaLoc};
+use crate::mover::{self, ReplicaLoc};
+use crate::ops;
 use crate::AppState;
 
 use super::replica_tokens;
@@ -326,17 +324,8 @@ pub(super) async fn open_data_obj(
             // one (and each other) wrote.
             let trunc = !secondary && (is_create || (open_flags & O_TRUNC) != 0);
             if trunc {
-                let up_ticket = CapabilityTicket {
-                    replica_id: rid,
-                    op: TicketOp::Upload,
-                    physical_path: ppath.clone(),
-                    max_bytes: u64::MAX,
-                    mover_url: murl.clone(),
-                    exp: Utc::now().timestamp() + 120,
-                };
-                let tok = sign_payload(&up_ticket, &state.ctrl_sk)?;
                 let loc = ReplicaLoc { replica_id: rid, physical_path: ppath.clone(), mover_url: murl.clone() };
-                if let Err(e) = mover_io::truncate(state, &loc, &tok, 0).await {
+                if let Err(e) = state.mover.truncate(&loc, 0).await {
                     tracing::error!(path = %path, error = %format!("{e:#}"), "truncate on open failed");
                     return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
                 }
@@ -401,17 +390,13 @@ pub(super) async fn open_data_obj(
             // Create the empty file before the descriptor is handed out. This also lets
             // the mover hash the upload as it arrives instead of re-reading it at close.
             let loc = ReplicaLoc { replica_id: rid, physical_path: rel_path.clone(), mover_url: murl.clone() };
-            let tok = mover_io::ticket(state, &loc, TicketOp::Upload, 120)?;
-            if let Err(e) = mover_io::truncate(state, &loc, &tok, 0).await {
+            if let Err(e) = state.mover.truncate(&loc, 0).await {
                 tracing::error!(path = %path, error = %format!("{e:#}"), "creating the replica file failed");
-                mover_io::abandon_write(state, oid, &loc, true).await;
+                ops::write::abandon(state, oid, &loc, true).await;
                 return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
             }
             (oid, rid, rel_path, murl, 0u64, true)
         };
-
-    let (upload_ticket, download_ticket, tickets_exp) =
-        sign_fd_tickets(state, replica_id, &physical_path, &mover_url, writable)?;
 
     let fd = conn.next_fd;
     conn.next_fd += 1;
@@ -428,9 +413,6 @@ pub(super) async fn open_data_obj(
             size: initial_size,
             writable,
             dirty: is_create || truncated,
-            upload_ticket,
-            download_ticket,
-            tickets_exp,
             replica_token: None,
             secondary,
             verify_chksum: None,
@@ -440,45 +422,6 @@ pub(super) async fn open_data_obj(
         },
     );
     Ok(Ok(fd))
-}
-
-/// Lifetime of the mover tickets an open descriptor holds. They are re-signed before use
-/// when less than [`mover_io::TICKET_REFRESH_MARGIN_SECS`] is left, so a slow transfer can
-/// keep a descriptor open for as long as it needs.
-const FD_TICKET_TTL_SECS: i64 = 3600;
-
-fn sign_fd_tickets(
-    state: &AppState,
-    replica_id: Uuid,
-    physical_path: &str,
-    mover_url: &str,
-    writable: bool,
-) -> Result<(Option<String>, Option<String>, i64)> {
-    let loc = ReplicaLoc {
-        replica_id,
-        physical_path: physical_path.to_string(),
-        mover_url: mover_url.to_string(),
-    };
-    let exp = Utc::now().timestamp() + FD_TICKET_TTL_SECS;
-    let up = if writable {
-        Some(mover_io::ticket(state, &loc, TicketOp::Upload, FD_TICKET_TTL_SECS)?)
-    } else {
-        None
-    };
-    let down = Some(mover_io::ticket(state, &loc, TicketOp::Download, FD_TICKET_TTL_SECS)?);
-    Ok((up, down, exp))
-}
-
-/// Re-sign the descriptor's tickets if they are about to expire.
-pub(super) fn refresh_fd_tickets(state: &AppState, f: &mut OpenFile) -> Result<()> {
-    if f.tickets_exp - Utc::now().timestamp() < mover_io::TICKET_REFRESH_MARGIN_SECS {
-        let (up, down, exp) =
-            sign_fd_tickets(state, f.replica_id, &f.physical_path, &f.mover_url, f.writable)?;
-        f.upload_ticket = up;
-        f.download_ticket = down;
-        f.tickets_exp = exp;
-    }
-    Ok(())
 }
 
 pub(super) async fn handle_data_obj_read(
@@ -538,17 +481,15 @@ pub(super) async fn read_fd(
     if len == 0 || f.offset >= f.size {
         return Ok(Ok(bytes::Bytes::new()));
     }
-    refresh_fd_tickets(state, f)?;
     let want = (len as u64).min(f.size - f.offset);
-    let tok = f.download_ticket.clone().unwrap_or_default();
-    let url = format!("{}/v1/objects/{}", f.mover_url.trim_end_matches('/'), f.replica_id);
+    let loc = f.loc();
     let prefetched = match f.read_ahead.take() {
         Some(ra) if ra.offset == f.offset && ra.len == want => Some(ra.take().await),
         _ => None, // dropping a read-ahead that does not match cancels it
     };
     let slice = match prefetched {
         Some(r) => r,
-        None => fd_io::fetch_range(&state.http, &url, &tok, f.offset, want).await,
+        None => state.mover.read_range(&loc, f.offset, want).await.map_err(|e| format!("{e:#}")),
     };
     let slice = match slice {
         Ok(b) => b,
@@ -561,7 +502,7 @@ pub(super) async fn read_fd(
     // Writable descriptors can change under a prefetch; only read-only ones read ahead.
     if !f.writable && slice.len() as u64 == want && f.offset < f.size {
         let next = (len as u64).min(f.size - f.offset);
-        f.read_ahead = Some(fd_io::ReadAhead::start(state.http.clone(), url, tok, f.offset, next));
+        f.read_ahead = Some(fd_io::ReadAhead::start(state.mover.clone(), loc, f.offset, next));
     }
     Ok(Ok(slice))
 }
@@ -601,20 +542,10 @@ pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs
         return Ok(SYS_INTERNAL_ERR);
     }
     if !bs.is_empty() {
-        refresh_fd_tickets(state, f)?;
-        let tok = f.upload_ticket.clone().unwrap_or_default();
         let n = bs.len() as u64;
-        let wb = f.write_behind.get_or_insert_with(|| {
-            fd_io::WriteBehind::new(
-                state.http.clone(),
-                ReplicaLoc {
-                    replica_id: f.replica_id,
-                    physical_path: f.physical_path.clone(),
-                    mover_url: f.mover_url.clone(),
-                },
-            )
-        });
-        if wb.queue(f.offset, bs, tok).await.is_err() {
+        let loc = f.loc();
+        let wb = f.write_behind.get_or_insert_with(|| fd_io::WriteBehind::new(state.mover.clone(), loc));
+        if wb.queue(f.offset, bs).await.is_err() {
             crate::best_effort::log_and_continue(flush_writes(f).await, "flush after failed write");
             return Ok(SYS_INTERNAL_ERR);
         }
@@ -699,38 +630,28 @@ pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i
         if let Err(e) = flush_writes(&mut f).await {
             tracing::error!(path = %f.logical_path, error = %e, "close: an earlier write failed");
             if !f.secondary {
-                let loc = ReplicaLoc {
-                    replica_id: f.replica_id,
-                    physical_path: f.physical_path.clone(),
-                    mover_url: f.mover_url.clone(),
-                };
-                mover_io::abandon_write(state, f.object_id, &loc, false).await;
+                ops::write::abandon(state, f.object_id, &f.loc(), false).await;
             }
             return Ok(SYS_INTERNAL_ERR);
         }
         // A descriptor opened with another descriptor's replica token (a python-irodsclient
         // transfer thread) leaves finalizing to the descriptor that owns the token.
         if f.dirty && !f.secondary {
-            let loc = ReplicaLoc {
-                replica_id: f.replica_id,
-                physical_path: f.physical_path.clone(),
-                mover_url: f.mover_url.clone(),
-            };
-            let tok = mover_io::ticket(state, &loc, TicketOp::Upload, 300)?;
+            let loc = f.loc();
             // Make sure a zero-byte object has a file before finalize, without touching data
             // that other connections may have written to the same replica.
             let fin = async {
                 if f.size == 0 {
-                    mover_io::touch(state, &loc, &tok).await?;
+                    mover::touch(&*state.mover, &loc).await?;
                 }
-                mover_io::finalize(state, &loc, &tok).await
+                state.mover.finalize(&loc).await
             }
             .await;
             let written = match fin {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(path = %f.logical_path, error = %format!("{e:#}"), "finalize on close failed");
-                    mover_io::abandon_write(state, f.object_id, &loc, false).await;
+                    ops::write::abandon(state, f.object_id, &loc, false).await;
                     return Ok(SYS_INTERNAL_ERR);
                 }
             };
@@ -905,18 +826,9 @@ pub(super) async fn handle_data_obj_truncate(
             let rid: Uuid = row.get(0);
             let ppath: String = row.get(1);
             let murl: String = row.get(2);
-            let ticket = CapabilityTicket {
-                replica_id: rid,
-                op: TicketOp::Upload,
-                physical_path: ppath,
-                max_bytes: new_size + 1024,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
-            };
-            let tok = sign_payload(&ticket, &state.ctrl_sk)?;
-            let loc = ReplicaLoc { replica_id: rid, physical_path: ticket.physical_path, mover_url: murl };
+            let loc = ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl };
             // The catalog size follows the stored bytes, so it only changes if the mover did.
-            if let Err(e) = mover_io::truncate(state, &loc, &tok, new_size).await {
+            if let Err(e) = state.mover.truncate(&loc, new_size).await {
                 tracing::warn!(path = %path, error = %format!("{e:#}"), "DATA_OBJ_TRUNCATE: mover truncate failed");
                 return Err(IrodsError::new(UNIX_FILE_TRUNCATE_ERR, "truncate failed on the storage resource").into());
             }
@@ -1016,25 +928,8 @@ async fn mover_checksum(state: &AppState, rid: Uuid, ppath: &str, murl: &str) ->
     if murl.is_empty() {
         return None;
     }
-    let ticket = CapabilityTicket {
-        replica_id: rid,
-        op: TicketOp::Vault,
-        physical_path: ppath.to_string(),
-        max_bytes: 0,
-        mover_url: murl.to_string(),
-        exp: Utc::now().timestamp() + 120,
-    };
-    let tok = sign_payload(&ticket, &state.ctrl_sk).ok()?;
-    let resp = state
-        .http
-        .get(format!("{}/v1/vault/checksum", murl.trim_end_matches('/')))
-        .header("x-rods-ticket", tok)
-        .send()
-        .await
-        .ok()?;
-    let v = resp.json::<serde_json::Value>().await.ok()?;
-    let raw = hex::decode(v.get("sha256_hex")?.as_str()?).ok()?;
-    Some(format!("sha2:{}", B64.encode(raw)))
+    let loc = ReplicaLoc { replica_id: rid, physical_path: ppath.to_string(), mover_url: murl.to_string() };
+    state.mover.checksum(&loc).await.ok()
 }
 
 
@@ -1198,11 +1093,11 @@ pub(super) async fn handle_data_obj_copy(
     };
 
     let src_loc = ReplicaLoc { replica_id: src_rid, physical_path: src_ppath, mover_url: src_murl };
-    let written = match mover_io::copy_replica(state, &src_loc, &dst_loc).await {
+    let written = match state.mover.copy(&src_loc, &dst_loc).await {
         Ok(w) => w,
         Err(e) => {
             tracing::error!(src, dst, error = %format!("{e:#}"), "DATA_OBJ_COPY failed");
-            mover_io::abandon_write(state, dst_oid, &dst_loc, created).await;
+            ops::write::abandon(state, dst_oid, &dst_loc, created).await;
             return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("copy failed: {e:#}")).into());
         }
     };

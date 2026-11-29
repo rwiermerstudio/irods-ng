@@ -2,13 +2,13 @@
 # Layering rules of the rods-ctrl service layer (docs: service-layer design, section 2).
 #
 #   1. Only catalog/ contains SQL.
-#   2. Only the mover client builds capability tickets or sets x-rods-ticket.
+#   2. Only the mover client (mover/) builds capability tickets or sets x-rods-ticket.
 #   3. ops/ never sees axum, the wire stream, XML or native buffers.
 #   4. catalog/ functions take a connection, never a pool.
 #
-# Rules 1 and 2 are being introduced step by step: the files that still break them are
-# listed below. A listed file that no longer breaks its rule also fails the check, so
-# each migration PR has to shrink the list. Run from the repository root.
+# Rule 1 is being introduced step by step: the files that still break it are listed
+# below. A listed file that no longer breaks the rule also fails the check, so each
+# migration PR has to shrink the list. Run from the repository root.
 set -euo pipefail
 
 SRC=crates/rods-ctrl/src
@@ -31,7 +31,6 @@ SQL_ALLOWED=(
   irods/ticket.rs
   irods/transfer.rs
   main.rs
-  mover_io.rs
   native_pw.rs
   pam_temp.rs
   pep.rs
@@ -40,16 +39,6 @@ SQL_ALLOWED=(
   repl.rs
   resc.rs
   tickets.rs
-)
-
-# Files outside the mover client (mover_io.rs today, mover/ later) that still sign
-# capability tickets or set x-rods-ticket.
-MOVER_ALLOWED=(
-  internal_api.rs
-  irods/data_obj.rs
-  irods/fd_io.rs
-  main.rs
-  repl.rs
 )
 
 SQL_RE='sqlx::query|query_as|query_scalar|\bsqlx::raw_sql'
@@ -80,7 +69,7 @@ for f in "${FILES[@]}"; do
     *) sql_ok=0 ;;
   esac
   case $f in
-    mover_io.rs | mover/*) mover_ok=1 ;;
+    mover/*) mover_ok=1 ;;
     *) mover_ok=0 ;;
   esac
 
@@ -88,7 +77,7 @@ for f in "${FILES[@]}"; do
     in_list "$f" "${SQL_ALLOWED[@]}" || err "$f contains SQL; move it to catalog/ (rule 1)"
   fi
   if [[ $mover_ok == 0 ]] && grep -Eq "$MOVER_RE" "$path"; then
-    in_list "$f" "${MOVER_ALLOWED[@]}" || err "$f signs mover tickets; go through the mover client (rule 2)"
+    err "$f signs mover tickets; go through the mover client (rule 2)"
   fi
   case $f in
     ops/*)
@@ -110,13 +99,8 @@ for f in "${SQL_ALLOWED[@]}"; do
     err "$f no longer contains SQL; remove it from SQL_ALLOWED"
   fi
 done
-for f in "${MOVER_ALLOWED[@]}"; do
-  if [[ ! -f $SRC/$f ]] || ! grep -Eq "$MOVER_RE" "$SRC/$f"; then
-    err "$f no longer signs mover tickets; remove it from MOVER_ALLOWED"
-  fi
-done
 
 if [[ $fail == 0 ]]; then
-  echo "layering: ok (${#SQL_ALLOWED[@]} files still hold SQL, ${#MOVER_ALLOWED[@]} still sign mover tickets)"
+  echo "layering: ok (${#SQL_ALLOWED[@]} files still hold SQL)"
 fi
 exit $fail

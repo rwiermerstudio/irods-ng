@@ -452,7 +452,7 @@ async fn wire_error_reply_keeps_connection(pool: PgPool) {
     let e = env(pool).await;
     let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
     let r = w.call(OBJ_STAT_AN, &data_obj_inp(&format!("{HOME}/missing"), &[])).await;
-    assert_eq!(r.int_info, OBJ_PATH_DOES_NOT_EXIST);
+    assert_eq!(r.int_info, USER_FILE_DOES_NOT_EXIST);
     // Same connection, next request still served.
     let r = w.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
     assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T);
@@ -497,7 +497,7 @@ async fn wire_coll_create_and_rm(pool: PgPool) {
     let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
     let deep = format!("{HOME}/w/x/y");
     let r = w.call(COLL_CREATE_AN, &coll_inp(&deep, &[])).await;
-    assert_eq!(r.int_info, OBJ_PATH_DOES_NOT_EXIST, "parents need recursiveOpr");
+    assert_eq!(r.int_info, USER_FILE_DOES_NOT_EXIST, "parents need recursiveOpr");
     let r = w.call(COLL_CREATE_AN, &coll_inp(&deep, &["recursiveOpr"])).await;
     assert_eq!(r.int_info, 0, "{}", r.error_msg);
     assert!(coll_exists(&e.state.pool, &deep).await);
@@ -597,7 +597,7 @@ async fn internal_get_obj_type(pool: PgPool) {
     assert_eq!(msi(&e, "get_obj_type", serde_json::json!({ "path": HOME })).await.1["obj_type"], "-c");
     assert_eq!(msi(&e, "get_obj_type", serde_json::json!({ "path": p })).await.1["obj_type"], "-d");
     let (st, _) = msi(&e, "get_obj_type", serde_json::json!({ "path": format!("{HOME}/nope") })).await;
-    assert_eq!(st, OBJ_PATH_DOES_NOT_EXIST);
+    assert_eq!(st, USER_FILE_DOES_NOT_EXIST);
 }
 
 #[sqlx::test(migrations = false)]

@@ -23,7 +23,7 @@ fn api_error_code(e: &ApiError) -> i32 {
     tracing::warn!(status = %e.0, error = %e.1, "replica operation failed");
     match e.0 {
         StatusCode::NOT_FOUND if e.1.starts_with("resource") => SYS_RESC_DOES_NOT_EXIST,
-        StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
+        StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
         StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
         _ => SYS_INTERNAL_ERR,

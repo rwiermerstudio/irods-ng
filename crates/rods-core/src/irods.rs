@@ -51,12 +51,17 @@ pub mod api {
 /// Error codes, as returned in `intInfo` of a `RODS_API_REPLY` and as rule `status`.
 pub mod err {
     pub const SYS_RESC_DOES_NOT_EXIST: i32 = -78000;
+    pub const SYS_RESC_QUOTA_EXCEEDED: i32 = -110000;
     pub const SYS_INVALID_INPUT_PARAM: i32 = -130000;
     pub const SYS_INTERNAL_ERR: i32 = -154000;
     pub const SYS_NOT_SUPPORTED: i32 = -169000;
-    pub const OBJ_PATH_DOES_NOT_EXIST: i32 = -310000;
+    /// What stock iRODS answers for a missing logical path (stat, open, AVU target).
+    /// (`OBJ_PATH_DOES_NOT_EXIST` is -358000 and is not used by the server.)
+    pub const USER_FILE_DOES_NOT_EXIST: i32 = -310000;
     pub const OVERWRITE_WITHOUT_FORCE_FLAG: i32 = -312000;
     pub const USER_CHKSUM_MISMATCH: i32 = -314000;
+    pub const INTERMEDIATE_REPLICA_ACCESS: i32 = -405000;
+    pub const LOCKED_DATA_OBJECT_ACCESS: i32 = -406000;
     pub const CAT_SQL_ERR: i32 = -806000;
     pub const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
     pub const CAT_NO_ROWS_FOUND: i32 = -808000;

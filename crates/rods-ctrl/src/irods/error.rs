@@ -109,9 +109,9 @@ mod tests {
 
     #[test]
     fn irods_error_passes_through_anyhow() {
-        let e: anyhow::Error = IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "nope").into();
+        let e: anyhow::Error = IrodsError::new(USER_FILE_DOES_NOT_EXIST, "nope").into();
         match disposition(e) {
-            Disposition::Reply(ie, _) => assert_eq!(ie, IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "nope")),
+            Disposition::Reply(ie, _) => assert_eq!(ie, IrodsError::new(USER_FILE_DOES_NOT_EXIST, "nope")),
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -147,6 +147,6 @@ mod tests {
         assert_eq!(audit_status(0), "ok");
         assert_eq!(audit_status(2), "ok");
         assert_eq!(audit_status(CAT_NO_ACCESS_PERMISSION), "denied");
-        assert_eq!(audit_status(OBJ_PATH_DOES_NOT_EXIST), "error");
+        assert_eq!(audit_status(USER_FILE_DOES_NOT_EXIST), "error");
     }
 }

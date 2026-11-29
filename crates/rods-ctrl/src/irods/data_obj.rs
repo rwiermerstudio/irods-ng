@@ -102,7 +102,7 @@ pub(super) async fn handle_obj_stat(
                 < PermissionLevel::ReadMetadata
             && !super::ticket::ticket_allows(state, conn, path, None, false, false).await?
         {
-            return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+            return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
         }
         let id_str: String = row.get(1);
         let owner: String = row.get(2);
@@ -140,7 +140,7 @@ pub(super) async fn handle_obj_stat(
                     < PermissionLevel::ReadMetadata
                 && !super::ticket::ticket_allows(state, conn, path, Some(oid), false, false).await?
             {
-                return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
             }
             let id_str: String = row.get(1);
             let owner: String = row.get(2);
@@ -154,7 +154,7 @@ pub(super) async fn handle_obj_stat(
         }
     }
 
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
     Ok(())
 }
 
@@ -257,7 +257,7 @@ pub(super) async fn open_data_obj(
     }
 
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
+        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
@@ -268,7 +268,7 @@ pub(super) async fn open_data_obj(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
+        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
     };
 
     // `replicaToken` (from GET_FILE_DESCRIPTOR_INFO on another connection): open exactly that
@@ -350,7 +350,7 @@ pub(super) async fn open_data_obj(
             }
         } else {
             if !writable {
-                return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
+                return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
             }
             if !claims.is_admin
                 && acl::effective_permission(&state.pool, &claims, TargetKind::Collection, coll_id)
@@ -813,7 +813,7 @@ pub(super) async fn handle_data_obj_unlink(
         return Err(IrodsError::new(code, &reason).into());
     }
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
     let Some(oid) = sqlx::query_scalar::<_, Uuid>(
@@ -904,7 +904,7 @@ pub(super) async fn handle_data_obj_rename(
         .fetch_optional(&state.pool)
         .await?
     else {
-        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "destination collection does not exist").into());
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "destination collection does not exist").into());
     };
     let dst_taken = sqlx::query(
         "SELECT 1 FROM collections WHERE path = $1 UNION ALL \
@@ -951,7 +951,7 @@ pub(super) async fn handle_data_obj_rename(
                             >= PermissionLevel::ModifyObject
                     }
                     None => {
-                        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "source does not exist").into());
+                        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "source does not exist").into());
                     }
                 }
             }
@@ -1015,7 +1015,7 @@ pub(super) async fn handle_data_obj_rename(
             return Ok(());
         }
     }
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
     Ok(())
 }
 
@@ -1129,7 +1129,7 @@ pub(super) async fn handle_data_obj_chksum(
     let force = kvp.contains_key("forceChksum");
     let verify = kvp.contains_key("verifyChksum");
     let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "no such data object").into());
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
     let Some(row) = sqlx::query(
         "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum), d.object_id \
@@ -1144,7 +1144,7 @@ pub(super) async fn handle_data_obj_chksum(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "no such data object").into());
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
     let rid: Uuid = row.get(0);
     let ppath: String = row.get(1);
@@ -1256,7 +1256,7 @@ pub(super) async fn handle_data_obj_copy(
     }
 
     let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let sc = if sc.is_empty() { "/" } else { sc };
     let dc = if dc.is_empty() { "/" } else { dc };
@@ -1274,7 +1274,7 @@ pub(super) async fn handle_data_obj_copy(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
     let src_oid: Uuid = src_row.get(0);
@@ -1298,7 +1298,7 @@ pub(super) async fn handle_data_obj_copy(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
     if !claims.is_admin

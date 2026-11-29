@@ -426,7 +426,7 @@ pub(super) async fn handle_mod_avu(
     let (tkind, tid) = match obj_type.as_str() {
         "-d" | "-D" => {
             let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
-                return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
             };
             let id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
@@ -463,7 +463,7 @@ pub(super) async fn handle_mod_avu(
     };
 
     let Some(tid) = tid else {
-        return Err(IrodsError::new(OBJ_PATH_DOES_NOT_EXIST, "target does not exist").into());
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "target does not exist").into());
     };
 
     // iRODS: AVUs on data objects and collections need the matching metadata permission;
@@ -699,7 +699,7 @@ pub(super) async fn handle_mod_acl(
             use axum::http::StatusCode;
             match e.0 {
                 StatusCode::NOT_FOUND if e.1.starts_with("principal") => CAT_INVALID_USER,
-                StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
+                StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
                 StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
                 _ => SYS_INTERNAL_ERR,

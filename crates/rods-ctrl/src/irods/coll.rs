@@ -60,7 +60,7 @@ pub(super) async fn handle_coll_create(
             parent_id = Some(cid);
         } else {
             if idx < parts.len() - 1 && !recursive {
-                return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
             }
             if let Some(pid) = parent_id {
                 if !claims.is_admin
@@ -153,7 +153,7 @@ pub(super) async fn handle_rm_coll(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     if !claims.is_admin
         && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
@@ -226,7 +226,7 @@ pub(super) async fn handle_open_collection(
     .fetch_optional(&state.pool)
     .await?
     else {
-        return Err(IrodsError::code(OBJ_PATH_DOES_NOT_EXIST).into());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
     if !claims.is_admin

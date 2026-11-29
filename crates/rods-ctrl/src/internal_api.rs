@@ -245,7 +245,7 @@ pub async fn internal_msi(
                     data: serde_json::json!({ "obj_type": "-d" }),
                 })),
                 _ => Ok(Json(InternalMsiResp {
-                    status: err::OBJ_PATH_DOES_NOT_EXIST,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "obj_type": "" }),
                 })),
             }
@@ -311,7 +311,7 @@ pub async fn internal_msi(
                 }
             }
             Ok(Json(InternalMsiResp {
-                status: err::OBJ_PATH_DOES_NOT_EXIST,
+                status: err::USER_FILE_DOES_NOT_EXIST,
                 data: serde_json::json!({}),
             }))
         }
@@ -355,7 +355,7 @@ pub async fn internal_msi(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let status = if res.rows_affected() == 0 { err::OBJ_PATH_DOES_NOT_EXIST } else { 0 };
+                let status = if res.rows_affected() == 0 { err::USER_FILE_DOES_NOT_EXIST } else { 0 };
                 return Ok(Json(InternalMsiResp {
                     status,
                     data: serde_json::json!({}),
@@ -406,7 +406,7 @@ pub async fn internal_msi(
                 }));
             }
             Ok(Json(InternalMsiResp {
-                status: err::OBJ_PATH_DOES_NOT_EXIST,
+                status: err::USER_FILE_DOES_NOT_EXIST,
                 data: serde_json::json!({ "error": "path not found" }),
             }))
         }
@@ -419,7 +419,7 @@ pub async fn internal_msi(
             let unit = s("unit");
             let Some((tkind, tid)) = resolve_target_id(&state, &obj_type, &target).await? else {
                 return Ok(Json(InternalMsiResp {
-                    status: err::OBJ_PATH_DOES_NOT_EXIST,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "error": "target not found" }),
                 }));
             };
@@ -507,7 +507,7 @@ pub async fn internal_msi(
             let entity_type = s("entity_type");
             let Some((tkind, tid)) = resolve_target_id(&state, &entity_type, &entity_name).await? else {
                 return Ok(Json(InternalMsiResp {
-                    status: err::OBJ_PATH_DOES_NOT_EXIST,
+                    status: err::USER_FILE_DOES_NOT_EXIST,
                     data: serde_json::json!({ "error": "entity not found" }),
                 }));
             };
@@ -585,7 +585,7 @@ pub async fn internal_msi(
             // them the whole object is returned, up to READ_OBJECT_MAX.
             let path = s("path");
             let Some(src) = replica_for_path(&state, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::OBJ_PATH_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
             let length = p.get("length").and_then(|v| v.as_u64());
@@ -613,7 +613,7 @@ pub async fn internal_msi(
                 return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "content_b64 is not valid base64" }) }));
             };
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::OBJ_PATH_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let written = match mover_io::write_all(&state, &loc, bytes::Bytes::from(data)).await {
                 Ok(w) => w,
@@ -635,13 +635,13 @@ pub async fn internal_msi(
             let src_path = s("src");
             let dst_path = s("dst");
             let Some(src) = replica_for_path(&state, &src_path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::OBJ_PATH_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/') {
                 return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
             }
             let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &dst_path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::OBJ_PATH_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let written = match mover_io::copy_replica(&state, &src.loc, &loc).await {
                 Ok(w) => w,
@@ -663,7 +663,7 @@ pub async fn internal_msi(
             let path = s("path");
             let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let Some(src) = replica_for_path(&state, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::OBJ_PATH_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             if !force && !src.checksum.is_empty() {
                 return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": src.checksum }) }));

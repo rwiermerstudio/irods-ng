@@ -111,7 +111,7 @@ async fn create(
     }
     let (kind, target_id, _) = match crate::tickets::resolve_ticket_target(&state.pool, path).await {
         Ok(t) => t,
-        Err(_) => return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, format!("{path} does not exist")))),
+        Err(_) => return Ok(Err((USER_FILE_DOES_NOT_EXIST, format!("{path} does not exist")))),
     };
     let need = if ttype == "write" { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
     let have = acl::effective_permission(&state.pool, claims, kind, target_id)

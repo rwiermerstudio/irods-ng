@@ -225,21 +225,34 @@ pub async fn write_msg_bytes<S: AsyncWrite + Unpin>(
         int_info
     );
     let header_bytes = header.as_bytes();
-    let len_bytes = (header_bytes.len() as u32).to_be_bytes();
-    stream.write_all(&len_bytes).await?;
-    stream.write_all(header_bytes).await?;
-    if !main_bytes.is_empty() {
-        stream.write_all(main_bytes).await?;
+    // Send the frame in as few writes as possible: each separate write is its own syscall and,
+    // under TLS, its own record and TCP segment. Small byte streams (e.g. a 4 KiB data object
+    // read) are copied into the same buffer; large ones are written straight from the caller's
+    // slice to avoid a copy.
+    let inline_bs = bs.len() <= COALESCE_BS_MAX;
+    let mut frame = Vec::with_capacity(
+        4 + header_bytes.len()
+            + main_bytes.len()
+            + error_bytes.len()
+            + if inline_bs { bs.len() } else { 0 },
+    );
+    frame.extend_from_slice(&(header_bytes.len() as u32).to_be_bytes());
+    frame.extend_from_slice(header_bytes);
+    frame.extend_from_slice(main_bytes);
+    frame.extend_from_slice(error_bytes);
+    if inline_bs {
+        frame.extend_from_slice(bs);
     }
-    if !error_bytes.is_empty() {
-        stream.write_all(error_bytes).await?;
-    }
-    if !bs.is_empty() {
+    stream.write_all(&frame).await?;
+    if !inline_bs {
         stream.write_all(bs).await?;
     }
     stream.flush().await?;
     Ok(())
 }
+
+/// Byte streams up to this size are sent in the same write as the message header.
+const COALESCE_BS_MAX: usize = 256 * 1024;
 
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -446,5 +459,66 @@ mod xml_genquery_cond_tests {
     fn escaped_genquery_operators_survive() {
         let xml = "<InxValPair_PI><iiLen>1</iiLen><inx>203</inx><svalue>&lt;&gt; 'rodsgroup'</svalue></InxValPair_PI>";
         assert_eq!(xml_inx_val_pair(xml), vec![(203, "<> 'rodsgroup'".to_string())]);
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    /// Writer that records how many write calls a frame took.
+    #[derive(Default)]
+    struct CountingWriter {
+        buf: Vec<u8>,
+        writes: usize,
+    }
+
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+            let me = self.get_mut();
+            me.writes += 1;
+            me.buf.extend_from_slice(b);
+            Poll::Ready(Ok(b.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn roundtrip(bs_len: usize) -> (IrodsMsg, usize, Vec<u8>) {
+        let bs: Vec<u8> = (0..bs_len).map(|i| (i % 251) as u8).collect();
+        let mut w = CountingWriter::default();
+        write_msg(&mut w, "RODS_API_REPLY", bs_len as i32, "<a>1</a>", "<e/>", &bs)
+            .await
+            .unwrap();
+        let mut r = &w.buf[..];
+        let msg = read_msg(&mut r).await.unwrap().unwrap();
+        assert!(r.is_empty(), "trailing bytes after frame");
+        (msg, w.writes, bs)
+    }
+
+    #[tokio::test]
+    async fn small_frame_is_one_write_and_roundtrips() {
+        // A 4 KiB data object read reply must go out as a single write (one TCP segment /
+        // TLS record), not as length + header + body pieces.
+        let (msg, writes, bs) = roundtrip(4096).await;
+        assert_eq!(writes, 1);
+        assert_eq!(msg.msg_type, "RODS_API_REPLY");
+        assert_eq!(msg.int_info, 4096);
+        assert_eq!(msg.main_msg, "<a>1</a>");
+        assert_eq!(msg.error_msg, "<e/>");
+        assert_eq!(msg.bs, bs);
+    }
+
+    #[tokio::test]
+    async fn large_bs_is_written_without_copy_and_roundtrips() {
+        let (msg, writes, bs) = roundtrip(COALESCE_BS_MAX + 1).await;
+        assert_eq!(writes, 2);
+        assert_eq!(msg.bs, bs);
     }
 }

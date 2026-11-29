@@ -633,7 +633,10 @@ async fn main() -> Result<()> {
         "starting rods-mover"
     );
     let listener = tokio::net::TcpListener::bind(args.bind).await?;
-    axum::serve(listener, app).await?;
+    // TCP_NODELAY: hyper writes the response head and a streamed body in separate writes. With
+    // Nagle on, the body (e.g. a 4 KiB ranged GET) waits for the peer's delayed ACK of the head,
+    // which stalls every small read through rods-ctrl by ~40 ms on Linux.
+    axum::serve(listener, app).tcp_nodelay(true).await?;
     Ok(())
 }
 

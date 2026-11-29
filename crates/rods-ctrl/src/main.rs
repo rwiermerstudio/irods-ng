@@ -2563,7 +2563,9 @@ async fn main() -> Result<()> {
 
             info!(bind = %bind, db_max_conns, "starting rods-ctrl");
             let listener = tokio::net::TcpListener::bind(bind).await?;
-            axum::serve(listener, app).await?;
+            // TCP_NODELAY, like the iRODS listener: avoid Nagle + delayed-ACK stalls on
+            // responses whose head and body hyper writes separately.
+            axum::serve(listener, app).tcp_nodelay(true).await?;
         }
     }
 

@@ -41,7 +41,7 @@ pub enum Table {
     CollAcl,
     RuleExec,
     Tickets,
-    /// Ticket host/user/group restrictions: not stored, so such queries have no rows.
+    /// Ticket restrictions, quotas and user DNs are not stored: such queries have no rows.
     TicketAllowed,
 }
 
@@ -193,6 +193,22 @@ pub fn lookup_col_by_id(id: i32) -> Option<ColMeta> {
         1009 => ColMeta { id, name: "RULE_EXEC_NOTIFICATION_ADDR", table: RuleExec, sql_expr: "re.notification_addr", is_numeric: false },
         1010 => ColMeta { id, name: "RULE_EXEC_LAST_EXE_TIME", table: RuleExec, sql_expr: "re.last_exe_time", is_numeric: false },
         1011 => ColMeta { id, name: "RULE_EXEC_STATUS", table: RuleExec, sql_expr: "re.exe_status", is_numeric: false },
+        // Not stored here (no GSI DNs, no per-user/resource quotas): queries return no rows.
+        1600 => ColMeta { id, name: "USER_AUTH_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        1601 => ColMeta { id, name: "USER_DN", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2000 => ColMeta { id, name: "QUOTA_USER_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2001 => ColMeta { id, name: "QUOTA_RESC_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2002 => ColMeta { id, name: "QUOTA_LIMIT", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2003 => ColMeta { id, name: "QUOTA_OVER", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2004 => ColMeta { id, name: "QUOTA_MODIFY_TIME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2010 => ColMeta { id, name: "QUOTA_USAGE_USER_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2011 => ColMeta { id, name: "QUOTA_USAGE_RESC_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2012 => ColMeta { id, name: "QUOTA_USAGE", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2013 => ColMeta { id, name: "QUOTA_USAGE_MODIFY_TIME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2020 => ColMeta { id, name: "QUOTA_RESC_NAME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2021 => ColMeta { id, name: "QUOTA_USER_NAME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2022 => ColMeta { id, name: "QUOTA_USER_ZONE", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2023 => ColMeta { id, name: "QUOTA_USER_TYPE", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
         // Tickets (iticket ls)
         2200 => ColMeta { id, name: "TICKET_ID", table: Tickets, sql_expr: "t.legacy_id::text", is_numeric: false },
         2201 => ColMeta { id, name: "TICKET_STRING", table: Tickets, sql_expr: "t.ticket_string", is_numeric: false },
@@ -347,7 +363,7 @@ pub fn lookup_col_id_by_name(name: &str) -> Option<i32> {
         "RULE_EXEC_NOTIFICATION_ADDR" => 1009,
         "RULE_EXEC_LAST_EXE_TIME" => 1010,
         "RULE_EXEC_STATUS" => 1011,
-        _ => return (2200..=2230).find(|&id| lookup_col_by_id(id).is_some_and(|m| m.name == n)),
+        _ => return (1600..=2230).find(|&id| lookup_col_by_id(id).is_some_and(|m| m.name == n)),
     };
     Some(id)
 }
@@ -681,7 +697,7 @@ pub async fn execute_genquery1(
 
     // Build FROM + JOIN plan based on the required tables
     use Table::*;
-    // Ticket host/user/group restrictions are not stored: no rows, whatever else is selected
+    // Ticket restrictions, quotas and DNs are not stored: no rows, whatever else is selected
     // (iticket ls also probes them together with USER_COMMENT).
     if tables.contains(&TicketAllowed) {
         return Ok(GenQuery1Resp { col_ids, rows: Vec::new(), total_row_count: 0, has_more: false });

@@ -6,6 +6,7 @@ mod auth;
 mod coll;
 mod data_obj;
 mod fd_info;
+mod misc;
 mod obf;
 mod query;
 mod replica;
@@ -79,6 +80,12 @@ const SSL_START_AN: i32 = 1100;
 const SSL_END_AN: i32 = 1101;
 const GET_FILE_DESCRIPTOR_INFO_APN: i32 = 20000;
 const REPLICA_CLOSE_APN: i32 = 20004;
+const DATA_OBJECT_MODIFY_INFO_APN: i32 = 20001;
+const REPLICA_OPEN_APN: i32 = 20003;
+const TOUCH_APN: i32 = 20007;
+const PROC_STAT_AN: i32 = 690;
+const ZONE_REPORT_AN: i32 = 10205;
+const GENQUERY2_AN: i32 = 10221;
 const AUTH_PLUG_REQ_AN: i32 = 1201;
 const AUTHENTICATION_APN: i32 = 110000;
 
@@ -530,6 +537,24 @@ async fn handle_connection(
             RM_COLL_AN => {
                 coll::handle_rm_coll(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
+            REPLICA_OPEN_APN => {
+                fd_info::handle_replica_open(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            TOUCH_APN => {
+                misc::handle_touch(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            DATA_OBJECT_MODIFY_INFO_APN => {
+                misc::handle_data_object_modify_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            PROC_STAT_AN => {
+                misc::handle_proc_stat(&mut stream, &conn).await?;
+            }
+            ZONE_REPORT_AN => {
+                misc::handle_zone_report(&mut stream, &state, &conn).await?;
+            }
+            GENQUERY2_AN => {
+                misc::handle_genquery2(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
             GET_FILE_DESCRIPTOR_INFO_APN => {
                 fd_info::handle_get_file_descriptor_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
@@ -697,6 +722,10 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
         DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        REPLICA_OPEN_APN => Some(("data", "data.open", "REPLICA_OPEN_APN", true)),
+        TOUCH_APN => Some(("data", "data.touch", "TOUCH_APN", false)),
+        DATA_OBJECT_MODIFY_INFO_APN => Some(("data", "data.modify_info", "DATA_OBJECT_MODIFY_INFO_APN", false)),
+        GENQUERY2_AN => Some(("query", "query.genquery2", "GENQUERY2_AN", true)),
         TICKET_ADMIN_AN => Some(("ticket", "ticket.admin", "TICKET_ADMIN_AN", false)),
         DATA_OBJ_REPL_AN => Some(("data", "data.replicate", "DATA_OBJ_REPL_AN", false)),
         DATA_OBJ_TRIM_AN => Some(("data", "data.trim", "DATA_OBJ_TRIM_AN", false)),

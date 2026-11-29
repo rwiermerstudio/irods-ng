@@ -101,6 +101,24 @@ check_fails "irm collection without -r" irm "$T/tree"
 check "irm -r collection to trash" "" irm -r "$T/tree"
 check "irmtrash" "" irmtrash
 check_fails "trash emptied" bash -c "ils -r /tempZone/trash/home/rods | grep -q med.bin"
+# Newer APIs: istream, itouch, isysmeta mod, iquery (GenQuery2), ips, iquota, iuserinfo, izonereport.
+check "istream write" "" bash -c "echo streamed | istream write '$T/st.txt'"
+check "istream read" "^streamed$" istream read "$T/st.txt"
+check "itouch -s" "" itouch -s 1000000000 "$T/st.txt"
+check "ils -l after itouch" "2001-09-09" ils -l "$T/st.txt"
+check "itouch creates" "" itouch "$T/touched.txt"
+check "ils touched object" " 0 demoResc .* touched.txt" ils -l "$T/touched.txt"
+check "itouch -c does not create" "" itouch -c "$T/not-created.txt"
+check_fails "ils not created" ils "$T/not-created.txt"
+check "isysmeta mod datatype" "" isysmeta mod "$T/st.txt" datatype "text"
+check "isysmeta mod comment" "" isysmeta mod "$T/st.txt" comment "a-comment"
+check "isysmeta ls" "data_type_name: text" isysmeta ls -l "$T/st.txt"
+check "isysmeta ls comment" "a-comment" isysmeta ls -l "$T/st.txt"
+check "iquery" '\[\["[^"]+","st.txt"\]\]' iquery "select COLL_NAME, DATA_NAME where DATA_NAME = 'st.txt' and COLL_NAME = '$T'"
+check "ips" "" ips
+check "iquota" "Resource quotas for user" iquota
+check "iuserinfo" "type: rodsadmin" iuserinfo
+check "izonereport" "demoResc" izonereport
 U=icmd_u_$$
 check "iadmin mkuser" "" iadmin mkuser "$U" rodsuser
 check "iadmin moduser password" "" iadmin moduser "$U" password "pw-$U"

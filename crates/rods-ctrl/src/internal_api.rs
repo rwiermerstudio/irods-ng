@@ -1,6 +1,7 @@
 //! Fast internal HTTP RPC endpoints on rods-ctrl used by the Stock Yoda Rule Engine
 //! for GenQuery1 and all iRODS / UU / Sudo microservices.
 
+use rods_core::{ReplicaStatus, TargetKind};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -322,7 +323,7 @@ pub async fn internal_msi(
                 if claims.is_admin {
                     true
                 } else {
-                    acl::effective_permission(&state.pool, &claims, tkind, tid)
+                    acl::effective_permission(&state.pool, &claims, tkind.parse().map_err(|e: rods_core::UnknownValue| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?, tid)
                         .await
                         .unwrap_or(PermissionLevel::Null)
                         >= needed
@@ -1020,16 +1021,17 @@ async fn dst_replica_for_write(
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
+    acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, oid).await;
     // 'intermediate' until the mover has confirmed the bytes.
     sqlx::query(
         "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+         VALUES ($1, $2, $3, 0, $4, 0, $5)",
     )
     .bind(rid)
     .bind(oid)
     .bind(resc_id)
     .bind(&ppath)
+    .bind(ReplicaStatus::Intermediate)
     .execute(&state.pool)
     .await
     .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1046,10 +1048,11 @@ async fn commit_rule_write(
     loc: &mover_io::ReplicaLoc,
     written: &mover_io::Written,
 ) -> Result<(), ApiError> {
-    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3")
+    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3")
         .bind(written.bytes as i64)
         .bind(written.irods_checksum())
         .bind(loc.replica_id)
+        .bind(ReplicaStatus::Good)
         .execute(&state.pool)
         .await
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1160,7 +1163,7 @@ async fn create_coll_internal(
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             if let Some(pid) = parent_id {
-                acl::inherit_parent_acls(&state.pool, pid, "collection", new_id).await;
+                acl::inherit_parent_acls(&state.pool, pid, TargetKind::Collection, new_id).await;
             }
             parent_id = Some(new_id);
         }

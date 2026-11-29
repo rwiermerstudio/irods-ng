@@ -660,7 +660,7 @@ async fn cmd_ils(args: &[String]) -> Result<()> {
             println!("  {}", obj.name);
         } else {
             for r in obj.replicas {
-                let status_ch = if r.status == "good" { '&' } else { 'X' };
+                let status_ch = if r.status == rods_core::ReplicaStatus::Good { '&' } else { 'X' };
                 println!(
                     "  {:<12} {:>2} {:<15} {:>12} {} {} {}",
                     obj.owner,

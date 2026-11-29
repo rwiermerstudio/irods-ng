@@ -3,7 +3,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rods_core::{
     AclEntry, CreateGroupRequest, GroupInfo, GroupMemberRequest, ListAclsResponse,
-    ModifyUserRequest, PermissionLevel, SessionClaims, SetAclRequest, UserInfo,
+    ModifyUserRequest, PermissionLevel, SessionClaims, SetAclRequest, TargetKind, UserInfo,
 };
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
@@ -20,7 +20,7 @@ use crate::{
 pub(crate) async fn effective_permission_conn(
     conn: &mut sqlx::PgConnection,
     claims: &SessionClaims,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
 ) -> Result<PermissionLevel, ApiError> {
     if claims.is_admin {
@@ -28,23 +28,17 @@ pub(crate) async fn effective_permission_conn(
     }
 
     let owner_id: Option<Uuid> = match target_kind {
-        "collection" => {
+        TargetKind::Collection => {
             sqlx::query_scalar("SELECT owner_id FROM collections WHERE collection_id = $1")
                 .bind(target_id)
                 .fetch_optional(&mut *conn)
                 .await?
         }
-        "object" => {
+        TargetKind::Object => {
             sqlx::query_scalar("SELECT owner_id FROM data_objects WHERE object_id = $1")
                 .bind(target_id)
                 .fetch_optional(&mut *conn)
                 .await?
-        }
-        other => {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("unsupported ACL target kind: {other}"),
-            ));
         }
     };
 
@@ -75,7 +69,7 @@ pub(crate) async fn effective_permission_conn(
 pub(crate) async fn effective_permission(
     pool: &PgPool,
     claims: &SessionClaims,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
 ) -> Result<PermissionLevel, ApiError> {
     if claims.is_admin {
@@ -104,7 +98,7 @@ pub(crate) fn permission_from_i16_floor(level: i16) -> PermissionLevel {
 pub(crate) async fn require_permission_conn(
     conn: &mut sqlx::PgConnection,
     claims: &SessionClaims,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
     required: PermissionLevel,
 ) -> Result<(), ApiError> {
@@ -126,7 +120,7 @@ pub(crate) async fn require_permission_conn(
 pub(crate) async fn require_permission(
     pool: &PgPool,
     claims: &SessionClaims,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
     required: PermissionLevel,
 ) -> Result<(), ApiError> {
@@ -144,11 +138,11 @@ pub(crate) async fn require_permission(
     Ok(())
 }
 
-/// Resolve a logical path to `("collection" | "object", target_id, owner_name)`.
+/// Resolve a logical path to `(kind, target_id, owner_name)`.
 pub(crate) async fn resolve_target_path(
     pool: &PgPool,
     path: &str,
-) -> Result<(&'static str, Uuid, String), ApiError> {
+) -> Result<(TargetKind, Uuid, String), ApiError> {
     let norm = normalize_path(path)?;
 
     if let Some(row) = sqlx::query(
@@ -160,7 +154,7 @@ pub(crate) async fn resolve_target_path(
     .fetch_optional(pool)
     .await?
     {
-        return Ok(("collection", row.get("collection_id"), row.get("owner")));
+        return Ok((TargetKind::Collection, row.get("collection_id"), row.get("owner")));
     }
 
     if let Ok((coll_path, obj_name)) = split_logical_path(&norm) {
@@ -176,7 +170,7 @@ pub(crate) async fn resolve_target_path(
         .fetch_optional(pool)
         .await?
         {
-            return Ok(("object", row.get("object_id"), row.get("owner")));
+            return Ok((TargetKind::Object, row.get("object_id"), row.get("owner")));
         }
     }
 
@@ -215,7 +209,7 @@ pub(crate) async fn resolve_principal(
 
 async fn apply_acl_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
     principal_id: Uuid,
     level: PermissionLevel,
@@ -278,7 +272,7 @@ pub(crate) async fn apply_set_acl(
 
     let perm_lower = req.permission.trim().to_ascii_lowercase();
     if perm_lower == "inherit" || perm_lower == "noinherit" {
-        if target_kind != "collection" {
+        if target_kind != TargetKind::Collection {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
                 "inherit/noinherit can only be applied to collections".into(),
@@ -309,7 +303,7 @@ pub(crate) async fn apply_set_acl(
     let subject_id = resolve_principal(&state.pool, &req.principal, &claims.zone_name).await?;
 
     let mut tx = state.pool.begin().await?;
-    if req.recursive && target_kind == "collection" {
+    if req.recursive && target_kind == TargetKind::Collection {
         let coll_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT collection_id FROM collections \
              WHERE path = $1 OR left(path, length($1) + 1) = $1 || '/'",
@@ -329,24 +323,24 @@ pub(crate) async fn apply_set_acl(
                 require_permission_conn(
                     &mut tx,
                     &claims,
-                    "collection",
+                    TargetKind::Collection,
                     *cid,
                     PermissionLevel::Own,
                 )
                 .await?;
             }
             for oid in &obj_ids {
-                require_permission_conn(&mut tx, &claims, "object", *oid, PermissionLevel::Own)
+                require_permission_conn(&mut tx, &claims, TargetKind::Object, *oid, PermissionLevel::Own)
                     .await?;
             }
         }
 
         for cid in &coll_ids {
-            apply_acl_tx(&mut tx, "collection", *cid, subject_id, level).await?;
+            apply_acl_tx(&mut tx, TargetKind::Collection, *cid, subject_id, level).await?;
         }
 
         for oid in &obj_ids {
-            apply_acl_tx(&mut tx, "object", *oid, subject_id, level).await?;
+            apply_acl_tx(&mut tx, TargetKind::Object, *oid, subject_id, level).await?;
         }
     } else {
         apply_acl_tx(&mut tx, target_kind, target_id, subject_id, level).await?;
@@ -544,7 +538,7 @@ pub(crate) async fn remove_group_member(
 pub(crate) async fn inherit_parent_acls(
     pool: &PgPool,
     parent_coll_id: Uuid,
-    target_kind: &str,
+    target_kind: TargetKind,
     target_id: Uuid,
 ) {
     let inherited: Option<String> =
@@ -557,7 +551,7 @@ pub(crate) async fn inherit_parent_acls(
     if inherited.as_deref() != Some("1") {
         return;
     }
-    if target_kind == "collection" {
+    if target_kind == TargetKind::Collection {
         let _ = sqlx::query(
             "UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1",
         )

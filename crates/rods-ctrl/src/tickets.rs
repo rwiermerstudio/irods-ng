@@ -3,6 +3,7 @@
 //! Honors iRODS 5.1 ticket semantics: enforces uses_limit, write_file_limit (without
 //! incrementing past the limit), write_byte_limit, and expiration timestamps.
 
+use rods_core::TargetKind;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -27,7 +28,7 @@ fn generate_ticket_string() -> String {
 pub(crate) async fn resolve_ticket_target(
     pool: &PgPool,
     logical_path: &str,
-) -> Result<(&'static str, Uuid, String), ApiError> {
+) -> Result<(TargetKind, Uuid, String), ApiError> {
     let norm = normalize_path(logical_path)?;
     if let Some(cid) =
         sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
@@ -35,7 +36,7 @@ pub(crate) async fn resolve_ticket_target(
             .fetch_optional(pool)
             .await?
     {
-        return Ok(("collection", cid, norm));
+        return Ok((TargetKind::Collection, cid, norm));
     }
     let (coll_path, name) = split_logical_path(&norm)?;
     let oid: Uuid = sqlx::query_scalar(
@@ -48,7 +49,7 @@ pub(crate) async fn resolve_ticket_target(
     .fetch_optional(pool)
     .await?
     .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("target not found: {norm}")))?;
-    Ok(("object", oid, norm))
+    Ok((TargetKind::Object, oid, norm))
 }
 
 /// `POST /v1/tickets` — create a read or write ticket (`iticket create`).
@@ -106,7 +107,7 @@ pub(crate) async fn create_ticket(
         ticket_id,
         ticket_string,
         ticket_type: ttype,
-        target_kind: target_kind.into(),
+        target_kind: target_kind.to_string(),
         target_path,
         owner_name: claims.username,
         uses_limit,

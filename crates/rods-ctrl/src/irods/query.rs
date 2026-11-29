@@ -496,14 +496,14 @@ pub(super) async fn handle_mod_avu(
             "rm" | "rmi" | "rmw" => PermissionLevel::DeleteMetadata,
             _ => PermissionLevel::ModifyMetadata,
         };
-        let allowed = match tkind {
-            "object" | "collection" => {
-                acl::effective_permission(&state.pool, claims, tkind, tid)
+        let allowed = match tkind.parse::<rods_core::TargetKind>() {
+            Ok(kind) => {
+                acl::effective_permission(&state.pool, claims, kind, tid)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     >= needed
             }
-            _ => false,
+            Err(_) => false,
         };
         if !allowed {
             write_api_err(stream, conn, CAT_NO_ACCESS_PERMISSION, "no metadata permission").await?;

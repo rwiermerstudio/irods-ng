@@ -1,4 +1,5 @@
 //! Data object stat, streaming open/read/write/lseek/close, unlink, rename, truncate, chksum, copy.
+use rods_core::{ReplicaStatus, TargetKind};
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -101,7 +102,7 @@ pub(super) async fn handle_obj_stat(
     {
         let cid: Uuid = row.get(0);
         if !claims.is_admin
-            && acl::effective_permission(&state.pool, claims, "collection", cid)
+            && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
                 .await
                 .unwrap_or(PermissionLevel::Null)
                 < PermissionLevel::ReadMetadata
@@ -140,7 +141,7 @@ pub(super) async fn handle_obj_stat(
         {
             let oid: Uuid = row.get(0);
             if !claims.is_admin
-                && acl::effective_permission(&state.pool, claims, "object", oid)
+                && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::ReadMetadata
@@ -324,7 +325,7 @@ pub(super) async fn open_data_obj(
                 PermissionLevel::ReadObject
             };
             if !claims.is_admin
-                && acl::effective_permission(&state.pool, &claims, "object", oid)
+                && acl::effective_permission(&state.pool, &claims, TargetKind::Object, oid)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < req_perm
@@ -360,7 +361,7 @@ pub(super) async fn open_data_obj(
                 return Ok(Err((OBJ_PATH_DOES_NOT_EXIST, String::new())));
             }
             if !claims.is_admin
-                && acl::effective_permission(&state.pool, &claims, "collection", coll_id)
+                && acl::effective_permission(&state.pool, &claims, TargetKind::Collection, coll_id)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::CreateObject
@@ -389,12 +390,13 @@ pub(super) async fn open_data_obj(
             .await?;
             sqlx::query(
                 "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-                 VALUES ($1, $2, $3, 0, $4, 0, 'good')",
+                 VALUES ($1, $2, $3, 0, $4, 0, $5)",
             )
             .bind(rid)
             .bind(oid)
             .bind(resc_id)
             .bind(&rel_path)
+            .bind(ReplicaStatus::Good)
             .execute(&state.pool)
             .await?;
             // Copy inherited ACLs from parent collection
@@ -748,11 +750,12 @@ pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i
             let (final_size, sha2_irods) = (written.bytes as i64, written.irods_checksum());
 
             sqlx::query(
-                "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3",
+                "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
             )
             .bind(final_size)
             .bind(&sha2_irods)
             .bind(f.replica_id)
+            .bind(ReplicaStatus::Good)
             .execute(&state.pool)
             .await?;
             sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
@@ -845,7 +848,7 @@ pub(super) async fn handle_data_obj_unlink(
         return Ok(());
     };
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, "object", oid)
+        && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::DeleteObject
@@ -953,7 +956,7 @@ pub(super) async fn handle_data_obj_rename(
     if !claims.is_admin {
         let src_ok = match src_coll_id {
             Some(cid) => {
-                acl::effective_permission(&state.pool, claims, "collection", cid)
+                acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     >= PermissionLevel::ModifyObject
@@ -972,7 +975,7 @@ pub(super) async fn handle_data_obj_rename(
                 };
                 match oid {
                     Some(oid) => {
-                        acl::effective_permission(&state.pool, claims, "object", oid)
+                        acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
                             .await
                             .unwrap_or(PermissionLevel::Null)
                             >= PermissionLevel::ModifyObject
@@ -984,7 +987,7 @@ pub(super) async fn handle_data_obj_rename(
                 }
             }
         };
-        let dst_ok = acl::effective_permission(&state.pool, claims, "collection", dst_parent_cid)
+        let dst_ok = acl::effective_permission(&state.pool, claims, TargetKind::Collection, dst_parent_cid)
             .await
             .unwrap_or(PermissionLevel::Null)
             >= PermissionLevel::CreateObject;
@@ -1197,7 +1200,7 @@ pub(super) async fn handle_data_obj_chksum(
     let stored: String = row.get(3);
     let oid: Uuid = row.get(4);
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, "object", oid)
+        && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadObject
@@ -1342,7 +1345,7 @@ pub(super) async fn handle_data_obj_copy(
     let src_murl: String = src_row.get(3);
 
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, "object", src_oid)
+        && acl::effective_permission(&state.pool, claims, TargetKind::Object, src_oid)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadObject
@@ -1363,7 +1366,7 @@ pub(super) async fn handle_data_obj_copy(
     };
 
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, "collection", dst_cid)
+        && acl::effective_permission(&state.pool, claims, TargetKind::Collection, dst_cid)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::CreateObject
@@ -1389,7 +1392,7 @@ pub(super) async fn handle_data_obj_copy(
 
     let (dst_oid, dst_loc, created) = if let Some((oid, rid, ppath, murl)) = existing_dst {
         if !claims.is_admin
-            && acl::effective_permission(&state.pool, claims, "object", oid)
+            && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
                 .await
                 .unwrap_or(PermissionLevel::Null)
                 < PermissionLevel::ModifyObject
@@ -1421,12 +1424,13 @@ pub(super) async fn handle_data_obj_copy(
         // 'intermediate' until the mover has confirmed the bytes.
         sqlx::query(
             "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-             VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+             VALUES ($1, $2, $3, 0, $4, 0, $5)",
         )
         .bind(rid)
         .bind(oid)
         .bind(dst_resc_id)
         .bind(&rel)
+        .bind(ReplicaStatus::Intermediate)
         .execute(&state.pool)
         .await?;
         let _ = sqlx::query(
@@ -1452,11 +1456,12 @@ pub(super) async fn handle_data_obj_copy(
         }
     };
     sqlx::query(
-        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3",
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
     )
     .bind(written.bytes as i64)
     .bind(written.irods_checksum())
     .bind(dst_loc.replica_id)
+    .bind(ReplicaStatus::Good)
     .execute(&state.pool)
     .await?;
     sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")

@@ -1,4 +1,5 @@
 //! Collection create, remove, and directory-stream handlers.
+use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
 use sqlx::Row;
@@ -71,7 +72,7 @@ pub(super) async fn handle_coll_create(
             }
             if let Some(pid) = parent_id {
                 if !claims.is_admin
-                    && acl::effective_permission(&state.pool, claims, "collection", pid)
+                    && acl::effective_permission(&state.pool, claims, TargetKind::Collection, pid)
                         .await
                         .unwrap_or(PermissionLevel::Null)
                         < PermissionLevel::CreateObject
@@ -172,7 +173,7 @@ pub(super) async fn handle_rm_coll(
         return Ok(());
     };
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, "collection", cid)
+        && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::DeleteObject
@@ -256,7 +257,7 @@ pub(super) async fn handle_open_collection(
     };
 
     if !claims.is_admin
-        && acl::effective_permission(&state.pool, &claims, "collection", coll_id)
+        && acl::effective_permission(&state.pool, &claims, TargetKind::Collection, coll_id)
             .await
             .unwrap_or(PermissionLevel::Null)
             < PermissionLevel::ReadMetadata

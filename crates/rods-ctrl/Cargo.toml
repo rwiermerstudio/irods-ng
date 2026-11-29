@@ -27,7 +27,7 @@ md-5.workspace = true
 quick-xml.workspace = true
 rand.workspace = true
 reqwest.workspace = true
-rods-core = { path = "../rods-core" }
+rods-core = { path = "../rods-core", features = ["sqlx"] }
 rods-genquery2 = { path = "../rods-genquery2" }
 rustls.workspace = true
 serde.workspace = true

@@ -7,6 +7,7 @@ mod internal_api;
 mod irods;
 mod irods_native;
 mod irods_wire;
+mod mover_io;
 mod pam_temp;
 mod pep;
 mod query;
@@ -1575,6 +1576,14 @@ async fn restore_status_endpoint(
     Ok((status, Json(body)))
 }
 
+/// Lifetime of an HTTP API transfer ticket. The client uses one ticket for every chunk of
+/// the transfer, so it has to outlast the whole transfer: 15 minutes, plus enough for the
+/// object at 1 MiB/s, capped at 7 days.
+fn transfer_ticket_ttl_secs(size_bytes: u64) -> i64 {
+    let at_slow_link = size_bytes / (1024 * 1024);
+    (900 + at_slow_link).min(7 * 24 * 3600) as i64
+}
+
 async fn initiate_upload(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1735,7 +1744,7 @@ async fn initiate_upload(
         physical_path: rel_physical,
         max_bytes: req.size_bytes.max(1),
         mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + 900,
+        exp: Utc::now().timestamp() + transfer_ticket_ttl_secs(req.size_bytes),
     };
     let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1844,6 +1853,90 @@ async fn complete_upload(
     Ok(StatusCode::OK)
 }
 
+#[derive(Deserialize)]
+struct CopyObjectRequest {
+    src_path: String,
+    dst_path: String,
+    #[serde(default)]
+    resource_name: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+/// `POST /v1/objects/copy`: server-side copy of one data object. The data streams from the
+/// source replica's mover to the destination's in chunks; it does not pass through the
+/// client. The same ACL, quota, lock and replication rules apply as for a download followed
+/// by an upload (`initiate_download`, `initiate_upload`, `complete_upload` are reused), and
+/// the destination is committed only after the mover's receipt matches the bytes read.
+async fn copy_object_endpoint(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CopyObjectRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let src_path = req.src_path.trim_end_matches('/').to_string();
+    let dst_path = req.dst_path.trim_end_matches('/').to_string();
+    if src_path == dst_path {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "source and destination are the same object".into()));
+    }
+    let Json(src) = initiate_download(
+        State(state.clone()),
+        headers.clone(),
+        Json(InitiateDownloadRequest { logical_path: src_path.clone(), resource_name: None }),
+    )
+    .await?;
+    let src_ppath: String = sqlx::query_scalar("SELECT physical_path FROM replicas WHERE replica_id = $1")
+        .bind(src.replica_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let Json(up) = initiate_upload(
+        State(state.clone()),
+        headers.clone(),
+        Json(InitiateUploadRequest {
+            logical_path: dst_path.clone(),
+            resource_name: req.resource_name.clone(),
+            size_bytes: src.size_bytes,
+            force: req.force,
+        }),
+    )
+    .await?;
+    let (dst_oid, dst_ppath): (Uuid, String) =
+        sqlx::query_as("SELECT object_id, physical_path FROM replicas WHERE replica_id = $1")
+            .bind(up.replica_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let src_loc = mover_io::ReplicaLoc { replica_id: src.replica_id, physical_path: src_ppath, mover_url: src.mover_url };
+    let dst_loc = mover_io::ReplicaLoc { replica_id: up.replica_id, physical_path: dst_ppath, mover_url: up.mover_url };
+
+    let written = match mover_io::copy_replica(&state, &src_loc, &dst_loc).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
+            // Drop the new replica; an overwritten object keeps its old replicas.
+            mover_io::delete_quietly(&state, &dst_loc).await;
+            let _ = sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await;
+            let _ = sqlx::query("UPDATE replicas SET status = 'good' WHERE object_id = $1 AND status = 'write_locked'")
+                .bind(dst_oid)
+                .execute(&state.pool)
+                .await;
+            let _ = sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
+                .bind(dst_oid)
+                .execute(&state.pool)
+                .await;
+            return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}")));
+        }
+    };
+    complete_upload(
+        State(state.clone()),
+        headers,
+        Json(CompleteUploadRequest { signed_receipt: written.signed_receipt.clone() }),
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "bytes": written.bytes,
+        "sha256": written.sha256_hex,
+    })))
+}
+
 async fn initiate_download(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1936,7 +2029,7 @@ async fn initiate_download(
         physical_path,
         max_bytes: size_bytes as u64,
         mover_url: mover_url.clone(),
-        exp: Utc::now().timestamp() + 900,
+        exp: Utc::now().timestamp() + transfer_ticket_ttl_secs(size_bytes.max(0) as u64),
     };
     let ticket = sign_payload(&ticket_payload, &state.ctrl_sk)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -2509,6 +2602,7 @@ async fn main() -> Result<()> {
                 .route("/v1/collections/list", get(list_collection))
                 .route("/v1/objects", delete(delete_object))
                 .route("/v1/objects/move", post(move_path))
+                .route("/v1/objects/copy", post(copy_object_endpoint))
                 .route("/v1/objects/register", post(register_object))
                 .route(
                     "/v1/objects/sysmeta",

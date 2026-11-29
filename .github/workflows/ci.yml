@@ -151,6 +151,16 @@ jobs:
             ./target/release/rods-mover &
           MOVER_PID=$!
 
+          # Rule engine with an empty ruleset, for the msiDataObjCopy / long-rule checks.
+          python3 -m venv /tmp/prc-venv
+          /tmp/prc-venv/bin/pip install --quiet python-irodsclient requests
+          mkdir -p /tmp/empty-ruleset
+          /tmp/prc-venv/bin/python crates/rods-rule-engine/server.py --bind "unix://$SOCKDIR/rule-engine.sock" \
+            --ctrl-url "unix://$SOCKDIR/ctrl-internal.sock" --ruleset-dir /tmp/empty-ruleset &
+          RE_PID=$!
+          for _ in $(seq 1 100); do [ -S "$SOCKDIR/rule-engine.sock" ] && break; sleep 0.1; done
+
+          RODS_RULE_ENGINE_URL="unix://$SOCKDIR/rule-engine.sock" \
           RODS_CTRL_BIND=127.0.0.1:18088 \
           RODS_IRODS_BIND=127.0.0.1:18247 \
           RODS_IRODS_TLS_CERT="$SOCKDIR/tls.crt" \
@@ -161,7 +171,7 @@ jobs:
             ./target/release/rods-ctrl serve &
           CTRL_PID=$!
 
-          trap 'kill $CTRL_PID $MOVER_PID 2>/dev/null || true' EXIT
+          trap 'kill $CTRL_PID $MOVER_PID $RE_PID 2>/dev/null || true' EXIT
 
           for _ in $(seq 1 50); do
             curl -sf http://127.0.0.1:18088/healthz >/dev/null && [ -S "$SOCKDIR/ctrl-internal.sock" ] && break
@@ -201,10 +211,13 @@ jobs:
 
           # iRODS wire protocol auth: PAM over TLS, native only with PAM temp passwords
           ./target/release/rods-cli iadmin mkuser alice ci_alice_pass_456 user
-          python3 -m venv /tmp/prc-venv
-          /tmp/prc-venv/bin/pip install --quiet python-irodsclient
           /tmp/prc-venv/bin/python scripts/test_auth_native.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
             --user alice --password ci_alice_pass_456
+
+          # Objects over the mover's 64 MiB body limit: server-side copies (wire and
+          # msiDataObjCopy), python-irodsclient multi-threaded put/get, a 20 s rule.
+          /tmp/prc-venv/bin/python scripts/test_large_transfers.py --port 18247 --ca-file "$SOCKDIR/tls.crt" \
+            --user alice --password ci_alice_pass_456 --with-rules
           echo "PASS: full integration test succeeded!"
 
   integration-pgbouncer:

@@ -16,6 +16,63 @@ use uuid::Uuid;
 
 use crate::glacier::{GlacierRestoreResult, GlacierStatus, S3GlacierClient};
 
+/// sha256 of a POSIX upload computed while the chunks arrive, so finalize does not have to
+/// read the whole file back. Only an in-order prefix is hashed: `upto` is the end of the
+/// bytes hashed so far, and finalize hashes the rest from the file. Any write that could
+/// overlap hashed bytes, or bytes still to be hashed from memory, drops the state and
+/// finalize falls back to hashing the whole file, so the result is always the hash of what
+/// is on disk.
+struct UploadHash {
+    hasher: Sha256,
+    upto: u64,
+    /// Lowest offset written out of order (ahead of `upto`) so far.
+    ahead_min: u64,
+}
+
+/// At most this many uploads are tracked; past it the table is cleared (those uploads just
+/// rehash at finalize). Bounds memory if clients abandon uploads.
+const MAX_TRACKED_UPLOADS: usize = 4096;
+
+fn upload_hashes() -> &'static std::sync::Mutex<HashMap<Uuid, UploadHash>> {
+    static H: std::sync::OnceLock<std::sync::Mutex<HashMap<Uuid, UploadHash>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// Account for a write of `body` at `offset`, before it is written to the file. `None`
+/// in the table means "unknown, rehash at finalize".
+fn track_upload_write(replica_id: Uuid, offset: u64, body: &[u8]) {
+    let mut map = upload_hashes().lock().expect("upload hash table poisoned");
+    let Some(h) = map.get_mut(&replica_id) else {
+        return;
+    };
+    let end = offset + body.len() as u64;
+    if offset == h.upto && h.ahead_min >= end {
+        h.hasher.update(body);
+        h.upto = end;
+    } else if offset < h.upto || (offset == h.upto && h.ahead_min < end) {
+        map.remove(&replica_id);
+    } else {
+        h.ahead_min = h.ahead_min.min(offset);
+    }
+}
+
+/// The upload starts over from an empty file (truncate to 0). Only truncate starts tracking:
+/// the caller truncates before handing out the upload, so no write can race with it.
+fn reset_upload_hash(replica_id: Uuid) {
+    let mut map = upload_hashes().lock().expect("upload hash table poisoned");
+    if map.len() >= MAX_TRACKED_UPLOADS {
+        map.clear();
+    }
+    map.insert(
+        replica_id,
+        UploadHash { hasher: Sha256::new(), upto: 0, ahead_min: u64::MAX },
+    );
+}
+
+fn forget_upload_hash(replica_id: Uuid) -> Option<UploadHash> {
+    upload_hashes().lock().expect("upload hash table poisoned").remove(&replica_id)
+}
+
 pub const SUPPORTED_BACKENDS: &[&str] = &[
     "posix",
     "unixfilesystem",
@@ -324,15 +381,21 @@ impl StorageBackend {
                     if let Some(parent) = full_path.parent() {
                         fs::create_dir_all(parent).context("create vault parent dirs")?;
                     }
+                    track_upload_write(replica_id, offset, &body);
                     let file = OpenOptions::new()
                         .create(true)
                         .truncate(false)
                         .write(true)
                         .open(&full_path)
-                        .with_context(|| format!("open {}", full_path.display()))?;
-                    file.write_all_at(&body, offset)
-                        .with_context(|| format!("pwrite at offset {offset}"))?;
-                    Ok(())
+                        .with_context(|| format!("open {}", full_path.display()));
+                    let res = file.and_then(|f| {
+                        f.write_all_at(&body, offset)
+                            .with_context(|| format!("pwrite at offset {offset}"))
+                    });
+                    if res.is_err() {
+                        forget_upload_hash(replica_id);
+                    }
+                    res
                 })
                 .await??;
                 Ok(())
@@ -368,13 +431,19 @@ impl StorageBackend {
         match self {
             StorageBackend::Posix { vault_root } => {
                 let full_path = resolve_safe_path(vault_root, physical_path)?;
+                let partial = forget_upload_hash(replica_id);
                 let (total, sha256) =
                     tokio::task::spawn_blocking(move || -> Result<(u64, String)> {
+                        use std::io::{Seek, SeekFrom};
                         let mut file = fs::File::open(&full_path)
                             .with_context(|| format!("open {} for hashing", full_path.display()))?;
-                        let mut hasher = Sha256::new();
+                        // Continue from the bytes hashed as they arrived, if any.
+                        let (mut hasher, mut total) = match partial {
+                            Some(h) if h.upto <= file.metadata()?.len() => (h.hasher, h.upto),
+                            _ => (Sha256::new(), 0),
+                        };
+                        file.seek(SeekFrom::Start(total))?;
                         let mut buf = vec![0u8; 1024 * 1024];
-                        let mut total = 0u64;
                         loop {
                             let n = file.read(&mut buf)?;
                             if n == 0 {
@@ -635,6 +704,7 @@ impl StorageBackend {
         match self {
             StorageBackend::Posix { vault_root } => {
                 let full_path = resolve_safe_path(vault_root, physical_path)?;
+                forget_upload_hash(replica_id);
                 tokio::task::spawn_blocking(move || -> Result<()> {
                     match fs::remove_file(&full_path) {
                         Ok(()) => Ok(()),
@@ -679,6 +749,11 @@ impl StorageBackend {
                         .write(true)
                         .open(&full_path)?;
                     file.set_len(size)?;
+                    if size == 0 {
+                        reset_upload_hash(replica_id);
+                    } else {
+                        forget_upload_hash(replica_id);
+                    }
                     Ok(())
                 })
                 .await??;
@@ -1131,5 +1206,59 @@ mod tests {
         }
 
         assert!(build_storage_backend("invalid_backend", &root, &stage, HashMap::new()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod upload_hash_tests {
+    use super::*;
+
+    fn sha(b: &[u8]) -> Vec<u8> {
+        Sha256::digest(b).to_vec()
+    }
+
+    #[test]
+    fn in_order_writes_are_hashed_as_they_arrive() {
+        let rid = Uuid::new_v4();
+        reset_upload_hash(rid);
+        track_upload_write(rid, 0, b"hello ");
+        track_upload_write(rid, 6, b"world");
+        let h = forget_upload_hash(rid).expect("tracked");
+        assert_eq!(h.upto, 11);
+        assert_eq!(h.hasher.finalize().to_vec(), sha(b"hello world"));
+    }
+
+    #[test]
+    fn writes_ahead_stop_the_prefix_but_keep_it_valid() {
+        let rid = Uuid::new_v4();
+        reset_upload_hash(rid);
+        track_upload_write(rid, 4, b"5678"); // another stream, ahead
+        track_upload_write(rid, 0, b"1234"); // ends exactly where the other starts
+        track_upload_write(rid, 8, b"9"); // still not contiguous with upto=4? it is ahead
+        let h = forget_upload_hash(rid).expect("tracked");
+        assert_eq!(h.upto, 4, "only the in-order prefix is hashed; the rest comes from the file");
+        assert_eq!(h.hasher.finalize().to_vec(), sha(b"1234"));
+    }
+
+    #[test]
+    fn overlapping_writes_drop_the_state() {
+        let rid = Uuid::new_v4();
+        reset_upload_hash(rid);
+        track_upload_write(rid, 0, b"abcd");
+        track_upload_write(rid, 2, b"XY"); // rewrite of hashed bytes
+        assert!(forget_upload_hash(rid).is_none());
+
+        let rid = Uuid::new_v4();
+        reset_upload_hash(rid);
+        track_upload_write(rid, 2, b"XY"); // ahead
+        track_upload_write(rid, 0, b"abcd"); // in order, but overlaps the write ahead
+        assert!(forget_upload_hash(rid).is_none());
+    }
+
+    #[test]
+    fn untracked_uploads_stay_untracked() {
+        let rid = Uuid::new_v4();
+        track_upload_write(rid, 0, b"abc");
+        assert!(forget_upload_hash(rid).is_none());
     }
 }

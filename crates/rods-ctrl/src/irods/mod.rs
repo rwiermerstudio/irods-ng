@@ -5,8 +5,10 @@
 mod auth;
 mod coll;
 mod data_obj;
+mod fd_info;
 mod obf;
 mod query;
+mod replica_tokens;
 mod transfer;
 mod trash;
 
@@ -69,6 +71,8 @@ const READ_COLLECTION_AN: i32 = 781;
 const CLOSE_COLLECTION_AN: i32 = 782;
 const SSL_START_AN: i32 = 1100;
 const SSL_END_AN: i32 = 1101;
+const GET_FILE_DESCRIPTOR_INFO_APN: i32 = 20000;
+const REPLICA_CLOSE_APN: i32 = 20004;
 const AUTH_PLUG_REQ_AN: i32 = 1201;
 const AUTHENTICATION_APN: i32 = 110000;
 
@@ -85,6 +89,8 @@ const CAT_COLLECTION_NOT_EMPTY: i32 = -821000;
 const USER_CHKSUM_MISMATCH: i32 = -314000;
 const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
 const SYS_INTERNAL_ERR: i32 = -154000;
+const SYS_REPLICA_ACCESS_TOKEN_INVALID: i32 = -1830000;
+const SYS_FILE_DESC_OUT_OF_RANGE: i32 = -1806000;
 const SYS_NOT_SUPPORTED: i32 = -169000;
 const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
 
@@ -110,8 +116,26 @@ pub(super) struct OpenFile {
     pub dirty: bool,
     pub upload_ticket: Option<String>,
     pub download_ticket: Option<String>,
+    /// Expiry of `upload_ticket`/`download_ticket`; they are re-signed before use once close
+    /// to it, so a transfer can stay open for longer than one ticket lifetime.
+    pub tickets_exp: i64,
+    /// Set by GET_FILE_DESCRIPTOR_INFO: other connections open the same replica with it
+    /// (python-irodsclient multi-threaded transfers).
+    pub replica_token: Option<String>,
+    /// Opened with a replica token from another descriptor: closing it never finalizes.
+    pub secondary: bool,
     /// `iput -K`: the client's checksum, compared with the replica's on close.
     pub verify_chksum: Option<String>,
+}
+
+impl Drop for OpenFile {
+    /// A connection that goes away with the descriptor still open must not leave its replica
+    /// token usable.
+    fn drop(&mut self) {
+        if let Some(t) = self.replica_token.take() {
+            replica_tokens::release(&t);
+        }
+    }
 }
 
 pub(super) struct QueryCursor {
@@ -497,6 +521,12 @@ async fn handle_connection(
             RM_COLL_AN => {
                 coll::handle_rm_coll(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
             }
+            GET_FILE_DESCRIPTOR_INFO_APN => {
+                fd_info::handle_get_file_descriptor_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
+            REPLICA_CLOSE_APN => {
+                fd_info::handle_replica_close(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
             DATA_OBJ_CREATE_AN | DATA_OBJ_OPEN_AN => {
                 data_obj::handle_data_obj_open(
                     &mut stream,
@@ -646,6 +676,7 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
         DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        REPLICA_CLOSE_APN => Some(("data", "data.close", "REPLICA_CLOSE_APN", false)),
         DATA_OBJ_UNLINK_AN => Some(("data", "data.delete", "DATA_OBJ_UNLINK_AN", false)),
         DATA_OBJ_RENAME_AN => Some(("data", "data.move", "DATA_OBJ_RENAME_AN", false)),
         DATA_OBJ_TRUNCATE_AN => Some(("data", "data.truncate", "DATA_OBJ_TRUNCATE_AN", false)),

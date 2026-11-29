@@ -31,6 +31,13 @@ echo "iCommands $(ienv 2>/dev/null | sed -n 's/.*irods_version - //p')"
 rm -f ~/.irods/.irodsA
 check "iinit (pam_password)" "" bash -c "echo '$PW' | iinit"
 check "ils (home)" "^$H:" ils
+# Without client-server negotiation the client switches TLS on just for the PAM password
+# (SSL_START/SSL_END) and continues in plain text.
+NH=$WORK/noneg; mkdir -p "$NH/.irods"
+sed -e '/irods_client_server_negotiation/d' -e 's/"irods_client_server_policy": *"[^"]*",//' \
+  ~/.irods/irods_environment.json >"$NH/.irods/irods_environment.json"
+check "iinit without negotiation (SSL_START/SSL_END)" "" bash -c "echo '$PW' | HOME='$NH' iinit"
+check "ils without negotiation" "^$H:" env HOME="$NH" ils
 check "imkdir -p" "" imkdir -p "$T/a/b"
 check "ils -l collection" "C- $T/a" ils -l "$T"
 check "ils -r" "$T/a/b" ils -r "$T"
@@ -81,6 +88,9 @@ check "imeta ls -d (no AVUs)" "^None" imeta ls -d "$T/med.bin"
 check "imeta ls -R (no AVUs)" "^None" imeta ls -R resc2
 check "iqstat (no rules)" "No delayed rules" iqstat
 check "ils -A owner ACL" "rods#tempZone:own" ils -A "$T/med.bin"
+check "iquest --sql ls" "ShowCollAcls" iquest --sql ls
+check "iquest --sql ShowCollAcls" "^own$" iquest --sql ShowCollAcls "$T/a"
+check_fails "iquest --sql unknown alias" iquest --sql "no_such_alias_$$"
 # Replicas: irepl, itrim, iphymv (resc2 has its own mover).
 check "irepl -R resc2" "" irepl -R resc2 "$T/med.bin"
 check "ils -l two replicas" "1 resc2 .* med.bin" ils -l "$T/med.bin"

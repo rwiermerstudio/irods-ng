@@ -10,6 +10,7 @@ mod misc;
 mod obf;
 mod query;
 mod replica;
+mod specific_query;
 mod ticket;
 mod replica_tokens;
 mod transfer;
@@ -73,6 +74,7 @@ const MOD_AVU_METADATA_AN: i32 = 706;
 const MOD_ACCESS_CONTROL_AN: i32 = 707;
 const PAM_AUTH_REQUEST_AN: i32 = 725;
 const TICKET_ADMIN_AN: i32 = 723;
+const SPECIFIC_QUERY_AN: i32 = 722;
 const OPEN_COLLECTION_AN: i32 = 780;
 const READ_COLLECTION_AN: i32 = 781;
 const CLOSE_COLLECTION_AN: i32 = 782;
@@ -578,6 +580,9 @@ async fn handle_connection(
             DATA_OBJ_GET_AN => {
                 transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
+            SPECIFIC_QUERY_AN => {
+                specific_query::handle_specific_query(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
+            }
             TICKET_ADMIN_AN => {
                 ticket::handle_ticket_admin(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
@@ -726,6 +731,7 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         TOUCH_APN => Some(("data", "data.touch", "TOUCH_APN", false)),
         DATA_OBJECT_MODIFY_INFO_APN => Some(("data", "data.modify_info", "DATA_OBJECT_MODIFY_INFO_APN", false)),
         GENQUERY2_AN => Some(("query", "query.genquery2", "GENQUERY2_AN", true)),
+        SPECIFIC_QUERY_AN => Some(("query", "query.specific", "SPECIFIC_QUERY_AN", true)),
         TICKET_ADMIN_AN => Some(("ticket", "ticket.admin", "TICKET_ADMIN_AN", false)),
         DATA_OBJ_REPL_AN => Some(("data", "data.replicate", "DATA_OBJ_REPL_AN", false)),
         DATA_OBJ_TRIM_AN => Some(("data", "data.trim", "DATA_OBJ_TRIM_AN", false)),

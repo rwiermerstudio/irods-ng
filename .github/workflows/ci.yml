@@ -257,9 +257,8 @@ jobs:
   integration-yoda:
     name: Integration (stock Yoda portal + ruleset on irods-ng)
     runs-on: ubuntu-24.04
-    # Reports which Yoda workflows work on irods-ng. Known gaps are listed in the
-    # job summary; flip continue-on-error off once the workflows are green.
-    continue-on-error: true
+    # Stock Yoda (portal + ruleset, unmodified) on irods-ng: the workflow test and
+    # Yoda's own API suite must pass. Results are in the job summary.
     timeout-minutes: 60
     services:
       postgres:

@@ -6,6 +6,7 @@
 //! `ctx::Profile`.
 
 pub(crate) mod collection;
+pub(crate) mod rename;
 pub(crate) mod unlink;
 
 use rods_core::{PermissionLevel, TargetKind};

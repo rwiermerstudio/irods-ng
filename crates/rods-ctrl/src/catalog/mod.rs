@@ -16,7 +16,7 @@ pub(crate) mod objects;
 pub(crate) mod replicas;
 pub(crate) mod resolve;
 
-pub(crate) use resolve::resolve;
+pub(crate) use resolve::{resolve, Target};
 
 #[cfg(all(test, feature = "db-tests"))]
 mod tests;

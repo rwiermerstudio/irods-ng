@@ -44,3 +44,23 @@ pub(crate) async fn files_of_object(c: &mut PgConnection, object_id: Uuid) -> Re
     .fetch_all(c)
     .await?)
 }
+
+/// Whether a write is in flight: some replica is `intermediate` or `write_locked`.
+pub(crate) async fn is_locked(c: &mut PgConnection, object_id: Uuid) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM replicas WHERE object_id = $1 AND status IN ('intermediate', 'write_locked'))",
+    )
+    .bind(object_id)
+    .fetch_one(c)
+    .await?)
+}
+
+/// The size of the object's largest good replica (0 without one): what quotas count.
+pub(crate) async fn good_size(c: &mut PgConnection, object_id: Uuid) -> Result<i64, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(MAX(size_bytes), 0)::BIGINT FROM replicas WHERE object_id = $1 AND status = 'good'",
+    )
+    .bind(object_id)
+    .fetch_one(c)
+    .await?)
+}

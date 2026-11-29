@@ -789,7 +789,6 @@ pub(super) async fn handle_data_obj_unlink(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     let (path, kvp) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -797,47 +796,13 @@ pub(super) async fn handle_data_obj_unlink(
     } else {
         (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
     };
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::AcDataDeletePolicy, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.obj_path = path.trim_end_matches('/').to_string();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-    let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-    };
-    let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
-    let Some(oid) = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll_path, obj_name)
-    .await?
-    else {
-        // iRODS answers an unlink of a missing data object with CAT_NO_ROWS_FOUND
-        // (the catalog lookup fails); clients such as yoda-portal rely on it.
-        return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
-    };
-    if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            < PermissionLevel::DeleteObject
-    {
-        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
-    }
-    // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
-    let purge = kvp.contains_key("forceFlag")
-        || kvp.contains_key("irodsRmTrash")
-        || kvp.contains_key("irodsAdminRmTrash")
-        || crate::ops::unlink::is_in_trash(&state.zone_name, &crate::path::LogicalPath::parse(&path)?);
+    use crate::ops::unlink::{unlink, UnlinkMode, UnlinkReq};
     let ctx = conn.op_ctx(state)?;
-    if purge {
-        crate::ops::unlink::purge_object(&ctx, oid).await?;
-    } else {
-        crate::ops::unlink::trash_object(&ctx, oid, &crate::path::LogicalPath::parse(&path)?).await?;
-    }
+    let path = crate::path::LogicalPath::parse(&path)?;
+    // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
+    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"].iter().any(|k| kvp.contains_key(*k));
+    let mode = if purge { UnlinkMode::Purge } else { UnlinkMode::Trash };
+    unlink(&ctx, UnlinkReq { path, mode }).await?;
     write_api_ok(stream, conn).await?;
     Ok(())
 }
@@ -849,7 +814,6 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     let (src_owned, dst_owned) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let s = parse_data_obj_inp_native(&mut r).obj_path;
@@ -862,136 +826,11 @@ pub(super) async fn handle_data_obj_rename(
         }
         (paths[0].clone(), paths[1].clone())
     };
-    let src = src_owned.trim_end_matches('/');
-    let dst = dst_owned.trim_end_matches('/');
-
-    let src_coll_id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, src)
-    .await?;
-
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::AcPreProcForObjRename, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.obj_path = src.to_string();
-            ctx.dst_path = dst.to_string();
-            ctx.opr_type = if src_coll_id.is_some() { 12 } else { 11 };
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-
-    // Permissions as on iRODS: modify on the source, create in the destination collection,
-    // and the destination name must be free.
-    let (dst_parent, _) = dst.rsplit_once('/').unwrap_or(("", dst));
-    let dst_parent = if dst_parent.is_empty() { "/" } else { dst_parent };
-    let Some(dst_parent_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dst_parent)
-        .await?
-    else {
-        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "destination collection does not exist").into());
-    };
-    let dst_taken = sqlx::query(
-        "SELECT 1 FROM collections WHERE path = $1 UNION ALL \
-         SELECT 1 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $2 AND d.name = $3 LIMIT 1",
-    )
-    .bind(dst)
-    .bind(dst_parent)
-    .bind(dst.rsplit_once('/').map(|x| x.1).unwrap_or(dst))
-    .fetch_optional(&state.pool)
-    .await?
-    .is_some();
-    if dst_taken {
-        return Err(IrodsError::new(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "destination exists").into());
-    }
-    if src_coll_id.is_some() && (dst == src || dst.starts_with(&format!("{src}/"))) {
-        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "cannot move a collection into itself").into());
-    }
-    if !claims.is_admin {
-        let src_ok = match src_coll_id {
-            Some(cid) => {
-                acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
-                    .await
-                    .unwrap_or(PermissionLevel::Null)
-                    >= PermissionLevel::ModifyObject
-            }
-            None => {
-                let oid: Option<Uuid> = match src.rsplit_once('/') {
-                    Some((sc, sn)) => crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, sc, sn)
-                    .await?,
-                    None => None,
-                };
-                match oid {
-                    Some(oid) => {
-                        acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-                            .await
-                            .unwrap_or(PermissionLevel::Null)
-                            >= PermissionLevel::ModifyObject
-                    }
-                    None => {
-                        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "source does not exist").into());
-                    }
-                }
-            }
-        };
-        let dst_ok = acl::effective_permission(&state.pool, claims, TargetKind::Collection, dst_parent_cid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            >= PermissionLevel::CreateObject;
-        if !src_ok || !dst_ok {
-            return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission to move").into());
-        }
-    }
-
-    if let Some(cid) = src_coll_id {
-        let dst_parent_id: Option<Uuid> = if dst_parent.is_empty() {
-            None
-        } else {
-            crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dst_parent)
-                .await?
-        };
-        // One transaction, so a failure cannot leave the root moved and its children not.
-        let mut tx = state.pool.begin().await?;
-        sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
-            .bind(dst)
-            .bind(dst_parent_id)
-            .bind(cid)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query(
-            "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
-             WHERE path LIKE $3",
-        )
-        .bind(dst)
-        .bind(src)
-        .bind(format!("{}/%", crate::like_escape(src)))
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-        return Ok(());
-    }
-
-    if let (Some((sc, sn)), Some((dc, dn))) = (src.rsplit_once('/'), dst.rsplit_once('/')) {
-        if let Some(dst_cid) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, dc)
-        .await?
-        {
-            sqlx::query(
-                "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() \
-                 WHERE name = $3 AND collection_id = (SELECT collection_id FROM collections WHERE path = $4)",
-            )
-            .bind(dst_cid)
-            .bind(dn)
-            .bind(sn)
-            .bind(sc)
-            .execute(&state.pool)
-            .await?;
-            write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-            return Ok(());
-        }
-    }
-    write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
+    let ctx = conn.op_ctx(state)?;
+    let src = crate::path::LogicalPath::parse(&src_owned)?;
+    let dst = crate::path::LogicalPath::parse(&dst_owned)?;
+    crate::ops::rename::rename(&ctx, crate::ops::rename::RenameReq { src, dst }).await?;
+    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())
 }
 

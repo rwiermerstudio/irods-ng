@@ -2,10 +2,11 @@
 //!
 //! `irm` without `-f` moves data objects and collections to `/<zone>/trash/home/<user>/...`;
 //! `irm -f`, `irmtrash` and anything already in the trash delete for real (catalog rows,
-//! then the replicas' files). `unlink::unlink` itself arrives with the next PR; this module
-//! holds the helpers that collection removal and the object deletes already share.
+//! then the replicas' files). `unlink` is the data-object delete of every front end;
+//! collection removal (`collection::remove`) shares the trash helpers.
 
 use chrono::Utc;
+use rods_core::{PermissionLevel, TargetKind};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
@@ -16,6 +17,62 @@ use crate::ctx::{OpCtx, TrashLayout};
 use crate::error::OpError;
 use crate::mover_io::{self, ReplicaLoc};
 use crate::path::LogicalPath;
+use crate::pep::PepId;
+
+/// How `unlink` removes a data object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnlinkMode {
+    /// Into the caller's trash, unless it already is in the trash (then purge).
+    Trash,
+    /// Catalog rows and replica files (`irm -f`, `irmtrash`).
+    Purge,
+    /// Catalog rows only; the files stay (`iunreg`).
+    Unregister,
+}
+
+pub(crate) struct UnlinkReq {
+    pub path: LogicalPath,
+    pub mode: UnlinkMode,
+}
+
+/// Delete the data object at `req.path`. Needs `DeleteObject`. A missing object is
+/// `CAT_NO_ROWS_FOUND`, as in iRODS (the catalog lookup fails); clients such as the Yoda
+/// portal check for it.
+pub(crate) async fn unlink(ctx: &OpCtx<'_>, req: UnlinkReq) -> Result<(), OpError> {
+    let path = req.path;
+    ctx.pre(PepId::AcDataDeletePolicy, |p| p.obj_path = path.to_string()).await?;
+
+    let mut c = ctx.state.pool.acquire().await?;
+    let Some(obj) = objects::find_by_path(&mut c, &path).await? else {
+        return Err(OpError::irods(crate::error::code::CAT_NO_ROWS_FOUND, format!("no data object {path}")));
+    };
+    super::require_permission(ctx, &mut c, TargetKind::Object, obj.id, PermissionLevel::DeleteObject).await?;
+    if ctx.profile.locks && replicas::is_locked(&mut c, obj.id).await? {
+        return Err(OpError::Locked);
+    }
+    let size = if ctx.profile.quota { replicas::good_size(&mut c, obj.id).await? } else { 0 };
+    drop(c);
+
+    let in_trash = is_in_trash(&ctx.state.zone_name, &path);
+    match req.mode {
+        UnlinkMode::Trash if !in_trash => trash_object(ctx, obj.id, &path).await?,
+        UnlinkMode::Trash | UnlinkMode::Purge => purge_object(ctx, obj.id).await?,
+        UnlinkMode::Unregister => {
+            let mut tx = ctx.state.pool.begin().await?;
+            objects::delete(&mut tx, obj.id).await?;
+            tx.commit().await?;
+        }
+    }
+    if ctx.profile.quota {
+        if let Some(coll) = path.parent() {
+            crate::best_effort::log_and_continue(
+                crate::quota::record_logical_quota_delta(&ctx.state.pool, coll.as_str(), -1, -size).await,
+                "logical quota counter update",
+            );
+        }
+    }
+    Ok(())
+}
 
 /// `/<zone>/trash`.
 pub(crate) fn trash_root(zone: &str) -> LogicalPath {

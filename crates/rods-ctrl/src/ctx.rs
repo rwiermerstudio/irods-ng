@@ -96,6 +96,10 @@ pub(crate) struct Profile {
     /// `CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME`); otherwise it succeeds.
     pub mkdir_existing_is_error: bool,
     pub trash_layout: TrashLayout,
+    /// Moving a data object onto an existing collection moves it into that collection
+    /// (what `imv obj coll` does on the client side); otherwise the collection's path is
+    /// the destination name.
+    pub rename_into_existing_coll: bool,
 }
 
 impl Profile {
@@ -117,6 +121,7 @@ impl Profile {
         rename_checks_dst: false,
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
+        rename_into_existing_coll: true,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -137,6 +142,7 @@ impl Profile {
         rename_checks_dst: true,
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
+        rename_into_existing_coll: false,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -157,6 +163,7 @@ impl Profile {
         rename_checks_dst: false,
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
+        rename_into_existing_coll: false,
     };
 }
 
@@ -323,6 +330,7 @@ mod tests {
         assert!(!h.rename_checks_dst && w.rename_checks_dst && !i.rename_checks_dst);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
+        assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);
         assert_ne!(h, w);
         assert_ne!(w, i);
     }

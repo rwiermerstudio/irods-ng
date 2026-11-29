@@ -172,7 +172,8 @@ pub(crate) async fn move_subtree(
 }
 
 /// Delete the data objects and collections below `path` (the collection `id`), and with
-/// `keep_root == false` the collection itself. Replica files are the caller's business.
+/// `keep_root == false` the collection itself, with their AVU rows. Replica files are the
+/// caller's business.
 pub(crate) async fn delete_subtree(
     c: &mut PgConnection,
     id: Uuid,
@@ -180,6 +181,19 @@ pub(crate) async fn delete_subtree(
     keep_root: bool,
 ) -> Result<(), OpError> {
     let below = path.like_prefix();
+    // AVU rows have no foreign key to their target.
+    sqlx::query(
+        "DELETE FROM avus WHERE (target_kind = 'object' AND target_id IN \
+             (SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+              WHERE c.collection_id = $1 OR c.path LIKE $2)) \
+            OR (target_kind = 'collection' AND target_id IN \
+             (SELECT collection_id FROM collections WHERE path LIKE $2 OR (collection_id = $1 AND NOT $3)))",
+    )
+    .bind(id)
+    .bind(&below)
+    .bind(keep_root)
+    .execute(&mut *c)
+    .await?;
     sqlx::query(
         "DELETE FROM data_objects WHERE collection_id IN \
          (SELECT collection_id FROM collections WHERE collection_id = $1 OR path LIKE $2)",

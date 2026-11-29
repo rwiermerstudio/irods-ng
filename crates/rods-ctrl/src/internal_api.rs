@@ -749,17 +749,13 @@ async fn msi_op(
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": sum }) }))
         }
         "unlink_object" => {
-            let path = s("path");
-            require_on_path(&state, &claims, "-d", &path, PermissionLevel::DeleteObject).await?;
-            if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
-                sqlx::query(
-                    "DELETE FROM data_objects WHERE name = $1 AND collection_id = (SELECT collection_id FROM collections WHERE path = $2)",
-                )
-                .bind(name)
-                .bind(cp)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            use crate::ops::unlink::{unlink, UnlinkMode, UnlinkReq};
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let path = crate::path::LogicalPath::parse(&s("path"))?;
+            match unlink(&ctx, UnlinkReq { path, mode: UnlinkMode::Purge }).await {
+                // Removing nothing has always been a success here.
+                Ok(()) | Err(crate::error::OpError::Irods { code: err::CAT_NO_ROWS_FOUND, .. }) => {}
+                Err(e) => return Err(e.into()),
             }
             Ok(Json(InternalMsiResp {
                 status: 0,
@@ -767,52 +763,21 @@ async fn msi_op(
             }))
         }
         "rename" => {
-            // As over the wire: modify on the source, create in the destination collection.
-            let src = s("src");
-            let dst = s("dst");
-            let src = src.trim_end_matches('/');
-            let dst = dst.trim_end_matches('/');
-            let (dp, dn) = dst.rsplit_once('/').unwrap_or(("", dst));
-            let dp_id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, if dp.is_empty() { "/" } else { dp })
-                .await?;
-            let Some(dp_id) = dp_id else {
-                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "destination collection not found" }) }));
-            };
-            let Some((kind, id)) = require_on_path(&state, &claims, "", src, PermissionLevel::ModifyObject).await? else {
-                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": "source not found" }) }));
-            };
-            acl::require_permission(&state.pool, &claims, TargetKind::Collection, dp_id, PermissionLevel::CreateObject).await?;
-            if kind == "collection" {
-                if dst.starts_with(&format!("{src}/")) {
-                    return Ok(Json(InternalMsiResp { status: err::CAT_INVALID_ARGUMENT, data: serde_json::json!({ "error": "cannot move a collection into itself" }) }));
+            use crate::error::OpError;
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let src = crate::path::LogicalPath::parse(&s("src"))?;
+            let dst = crate::path::LogicalPath::parse(&s("dst"))?;
+            // Missing paths and moves into itself are answered with a status, as before;
+            // permission and catalog failures are errors.
+            let status = match crate::ops::rename::rename(&ctx, crate::ops::rename::RenameReq { src, dst }).await {
+                Ok(()) => 0,
+                Err(e @ (OpError::NotFound(_) | OpError::Invalid(_))) => {
+                    return Ok(Json(InternalMsiResp { status: e.irods_code(), data: serde_json::json!({ "error": e.to_string() }) }));
                 }
-                let mut tx = state.pool.begin().await?;
-                sqlx::query("UPDATE collections SET path = $1, parent_id = $2, modified_at = NOW() WHERE collection_id = $3")
-                    .bind(dst)
-                    .bind(dp_id)
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
-                sqlx::query(
-                    "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
-                     WHERE path LIKE $3",
-                )
-                .bind(dst)
-                .bind(src)
-                .bind(format!("{}/%", crate::like_escape(src)))
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-            } else {
-                sqlx::query("UPDATE data_objects SET collection_id = $1, name = $2, modified_at = NOW() WHERE object_id = $3")
-                    .bind(dp_id)
-                    .bind(dn)
-                    .bind(id)
-                    .execute(&state.pool)
-                    .await?;
-            }
+                Err(e) => return Err(e.into()),
+            };
             Ok(Json(InternalMsiResp {
-                status: 0,
+                status,
                 data: serde_json::json!({}),
             }))
         }

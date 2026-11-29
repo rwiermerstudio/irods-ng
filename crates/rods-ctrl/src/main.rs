@@ -764,91 +764,16 @@ async fn delete_object(
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let (coll_path, name) = split_logical_path(&q.path)?;
-
-    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &name)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("data object not found: {}", q.path),
-        )
-    })?;
-
-    acl::require_permission(
-        &state.pool,
-        &claims,
-        TargetKind::Object,
-        object_id,
-        PermissionLevel::DeleteObject,
-    )
-    .await?;
-
-    require_object_unlocked(&state.pool, object_id).await?;
-
-    let obj_size: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(size_bytes), 0)::BIGINT FROM replicas WHERE object_id = $1 AND status = 'good'",
-    )
-    .bind(object_id)
-    .fetch_one(&state.pool)
-    .await?;
-
-    // Soft-delete to /<zone>/trash/home/<user> unless force=true, unregister=true, or already in trash
-    let trash_prefix = format!("/{}/trash", claims.zone_name);
-    if !q.force
-        && !q.unregister
-        && coll_path != trash_prefix
-        && !coll_path.starts_with(&format!("{trash_prefix}/"))
-    {
-        let ctx = ctx::OpCtx::from_http(&state, &claims);
-        let obj_path = path::LogicalPath::parse(&coll_path)?.join(&name);
-        ops::unlink::trash_object(&ctx, object_id, &obj_path).await?;
-        best_effort::log_and_continue(
-            quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
-            "logical quota counter update",
-        );
-        return Ok(StatusCode::NO_CONTENT);
-    }
-
-    // Collect physical replicas for best-effort mover cleanup after DB deletion
-    let rep_rows = sqlx::query(
-        "SELECT r.replica_id, r.physical_path, res.mover_url \
-         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
-         WHERE r.object_id = $1",
-    )
-    .bind(object_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("DELETE FROM avus WHERE target_kind = 'object' AND target_id = $1")
-        .bind(object_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM acls WHERE target_kind = 'object' AND target_id = $1")
-        .bind(object_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
-        .bind(object_id)
-        .execute(&mut *tx)
-        .await?;
-    tx.commit().await?;
-
-    best_effort::log_and_continue(
-        quota::record_logical_quota_delta(&state.pool, &coll_path, -1, -obj_size).await,
-        "logical quota counter update",
-    );
-
-    if !q.unregister {
-        for r in rep_rows {
-            let replica_id: Uuid = r.get("replica_id");
-            let physical_path: String = r.get("physical_path");
-            let mover_url: String = r.get("mover_url");
-            repl::delete_mover_replica_best_effort(&state, replica_id, &physical_path, &mover_url)
-                .await;
-        }
-    }
-
+    let path = path::LogicalPath::parse(&coll_path)?.join(&name);
+    use ops::unlink::{unlink, UnlinkMode, UnlinkReq};
+    let mode = if q.unregister {
+        UnlinkMode::Unregister
+    } else if q.force {
+        UnlinkMode::Purge
+    } else {
+        UnlinkMode::Trash
+    };
+    unlink(&ctx::OpCtx::from_http(&state, &claims), UnlinkReq { path, mode }).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1093,121 +1018,9 @@ async fn move_path(
     Json(req): Json<MovePathRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let src = normalize_path(&req.src)?;
-    let dst = normalize_path(&req.dst)?;
-    if src == dst {
-        return Ok(StatusCode::OK);
-    }
-
-    // 1. Check if src is a data object
-    if let Ok((src_coll, src_name)) = split_logical_path(&src) {
-        let obj_id: Option<Uuid> = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &src_coll, &src_name)
-        .await?;
-
-        if let Some(oid) = obj_id {
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Object,
-                oid,
-                PermissionLevel::ModifyObject,
-            )
-            .await?;
-            require_object_unlocked(&state.pool, oid).await?;
-
-            // If dst is an existing collection, move inside it keeping src_name
-            let dst_is_coll: Option<Uuid> =
-                crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &dst)
-                    .await?;
-            let (dst_coll_id, dst_name) = if let Some(cid) = dst_is_coll {
-                (cid, src_name)
-            } else {
-                let (d_coll, d_name) = split_logical_path(&dst)?;
-                let cid: Uuid =
-                    crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &d_coll)
-                        .await?
-                        .ok_or_else(|| {
-                            ApiError(
-                                StatusCode::NOT_FOUND,
-                                format!("destination collection not found: {d_coll}"),
-                            )
-                        })?;
-                (cid, d_name)
-            };
-
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Collection,
-                dst_coll_id,
-                PermissionLevel::CreateObject,
-            )
-            .await?;
-
-            sqlx::query(
-                "UPDATE data_objects SET collection_id = $1, name = $2, modified_at = now() \
-                 WHERE object_id = $3",
-            )
-            .bind(dst_coll_id)
-            .bind(&dst_name)
-            .bind(oid)
-            .execute(&state.pool)
-            .await?;
-            return Ok(StatusCode::OK);
-        }
-    }
-
-    // 2. Otherwise check if src is a collection
-    let src_cid: Uuid =
-        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &src)
-            .await?
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("path not found: {src}")))?;
-
-    acl::require_permission(
-        &state.pool,
-        &claims,
-        TargetKind::Collection,
-        src_cid,
-        PermissionLevel::ModifyObject,
-    )
-    .await?;
-
-    let (dst_parent_path, _) = split_logical_path(&dst)?;
-    let dst_parent_id: Uuid =
-        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &dst_parent_path)
-            .await?
-            .ok_or_else(|| {
-                ApiError(
-                    StatusCode::NOT_FOUND,
-                    format!("destination parent collection not found: {dst_parent_path}"),
-                )
-            })?;
-
-    if dst == src || dst.starts_with(&format!("{src}/")) {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "cannot move a collection into itself".into(),
-        ));
-    }
-
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("UPDATE collections SET parent_id = $1, path = $2 WHERE collection_id = $3")
-        .bind(dst_parent_id)
-        .bind(&dst)
-        .bind(src_cid)
-        .execute(&mut *tx)
-        .await?;
-    // Character offsets (not bytes) and an escaped prefix: see `like_escape`.
-    sqlx::query(
-        "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1) WHERE path LIKE $3",
-    )
-    .bind(&dst)
-    .bind(&src)
-    .bind(format!("{}/%", like_escape(&src)))
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-
+    let src = path::LogicalPath::parse(&normalize_path(&req.src)?)?;
+    let dst = path::LogicalPath::parse(&normalize_path(&req.dst)?)?;
+    ops::rename::rename(&ctx::OpCtx::from_http(&state, &claims), ops::rename::RenameReq { src, dst }).await?;
     Ok(StatusCode::OK)
 }
 

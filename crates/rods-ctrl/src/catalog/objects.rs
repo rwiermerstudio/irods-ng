@@ -95,12 +95,16 @@ pub(crate) async fn move_to(c: &mut PgConnection, id: Uuid, coll_id: Uuid, name:
     Ok(())
 }
 
-/// Delete the data object `id`. Replicas cascade and ACL rows go by trigger; AVU rows
-/// stay behind, as with every delete path except the HTTP one today.
+/// Delete the data object `id` with its AVU rows. Replicas cascade and ACL rows go by
+/// trigger.
 pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM avus WHERE target_kind = 'object' AND target_id = $1")
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
     sqlx::query("DELETE FROM data_objects WHERE object_id = $1")
         .bind(id)
-        .execute(c)
+        .execute(&mut *c)
         .await?;
     Ok(())
 }

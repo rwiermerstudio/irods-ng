@@ -256,3 +256,163 @@ fn trash_layouts() {
     assert_eq!(Profile::HTTP.trash_layout, TrashLayout::Flat);
     assert_eq!(Profile::IRODS_WIRE.trash_layout, TrashLayout::Mirror);
 }
+
+async fn new_obj(e: &Env, owner: &SessionClaims, coll: &str, name: &str) -> Uuid {
+    let cid = collections::find_id(&mut e.state.pool.acquire().await.unwrap(), &p(coll)).await.unwrap().unwrap();
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO data_objects (object_id, collection_id, name, owner_id) VALUES ($1, $2, $3, $4)")
+        .bind(id)
+        .bind(cid)
+        .bind(name)
+        .bind(owner.principal_id)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+    id
+}
+
+async fn obj_at(e: &Env, path: &str) -> Option<Uuid> {
+    crate::catalog::objects::find_by_path(&mut e.state.pool.acquire().await.unwrap(), &p(path))
+        .await
+        .unwrap()
+        .map(|o| o.id)
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn rename_objects_and_collections(pool: PgPool) {
+    use super::rename::{rename, RenameReq};
+    let e = env(pool).await;
+    let alice = claims(&e, ALICE).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    for prof in PROFILES {
+        let base = format!("{home}/{}", prof.name);
+        mkdir(&e, &alice, &format!("{base}/src_1/sub"), true).await.unwrap();
+        mkdir(&e, &alice, &format!("{base}/srcX1/sub"), true).await.unwrap();
+        mkdir(&e, &alice, &format!("{base}/dst"), true).await.unwrap();
+        let o = new_obj(&e, &alice, &format!("{base}/src_1/sub"), "ü.txt").await;
+        let ctx = ctx(&e, &alice, prof);
+        let mv = |s: &str, d: &str| RenameReq { src: p(s), dst: p(d) };
+
+        // A collection moves with its subtree; the LIKE twin `srcX1` stays.
+        rename(&ctx, mv(&format!("{base}/src_1"), &format!("{base}/dst/moved_1"))).await.unwrap();
+        assert_eq!(obj_at(&e, &format!("{base}/dst/moved_1/sub/ü.txt")).await, Some(o), "{}", prof.name);
+        assert!(exists(&e, &format!("{base}/srcX1/sub")).await);
+        assert!(!exists(&e, &format!("{base}/src_1")).await);
+
+        // An object.
+        rename(&ctx, mv(&format!("{base}/dst/moved_1/sub/ü.txt"), &format!("{base}/dst/b.txt"))).await.unwrap();
+        assert_eq!(obj_at(&e, &format!("{base}/dst/b.txt")).await, Some(o));
+
+        // An object onto an existing collection: into it only where the profile says so.
+        let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/srcX1"))).await;
+        if prof.rename_into_existing_coll {
+            r.unwrap();
+            assert_eq!(obj_at(&e, &format!("{base}/srcX1/b.txt")).await, Some(o));
+            rename(&ctx, mv(&format!("{base}/srcX1/b.txt"), &format!("{base}/dst/b.txt"))).await.unwrap();
+        } else if prof.rename_checks_dst {
+            assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: {r:?}", prof.name);
+        } else {
+            // No destination check: the object takes the collection's name (as before).
+            r.unwrap();
+            assert_eq!(obj_at(&e, &format!("{base}/srcX1")).await, Some(o));
+            sqlx::query("UPDATE data_objects SET collection_id = (SELECT collection_id FROM collections WHERE path = $1), name = 'b.txt' WHERE object_id = $2")
+                .bind(format!("{base}/dst"))
+                .bind(o)
+                .execute(&e.state.pool)
+                .await
+                .unwrap();
+        }
+
+        // Errors.
+        let r = rename(&ctx, mv(&format!("{base}/dst"), &format!("{base}/dst/inner"))).await;
+        assert!(matches!(r, Err(OpError::Invalid(_))), "{}: {r:?}", prof.name);
+        let r = rename(&ctx, mv(&format!("{base}/nope"), &format!("{base}/x"))).await;
+        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", prof.name);
+        let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/no/where"))).await;
+        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", prof.name);
+        let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("/{ZONE}/home/{ADMIN}/b.txt"))).await;
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn unlink_modes(pool: PgPool) {
+    use super::unlink::{unlink, UnlinkMode, UnlinkReq};
+    let e = env(pool).await;
+    let alice = claims(&e, ALICE).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let trash_home = format!("/{ZONE}/trash/home/{ALICE}");
+    mkdir(&e, &alice, &format!("{home}/u"), false).await.unwrap();
+    let rm = |path: &str, mode| UnlinkReq { path: p(path), mode };
+
+    for prof in PROFILES {
+        let ctx = ctx(&e, &alice, prof);
+        let name = format!("{}.dat", prof.name);
+        let o = new_obj(&e, &alice, &format!("{home}/u"), &name).await;
+        sqlx::query("INSERT INTO avus (avu_id, target_kind, target_id, attribute, value) VALUES ($1, 'object', $2, 'k', 'v')")
+            .bind(Uuid::new_v4())
+            .bind(o)
+            .execute(&e.state.pool)
+            .await
+            .unwrap();
+
+        // Missing: CAT_NO_ROWS_FOUND everywhere.
+        let r = unlink(&ctx, rm(&format!("{home}/u/missing"), UnlinkMode::Trash)).await;
+        assert!(matches!(r, Err(OpError::Irods { code: -808_000, .. })), "{}: {r:?}", prof.name);
+
+        // Trash, then the trashed copy is purged.
+        unlink(&ctx, rm(&format!("{home}/u/{name}"), UnlinkMode::Trash)).await.unwrap();
+        let trashed = match prof.trash_layout {
+            crate::ctx::TrashLayout::Flat => format!("{trash_home}/{name}"),
+            crate::ctx::TrashLayout::Mirror => format!("{trash_home}/u/{name}"),
+        };
+        assert_eq!(obj_at(&e, &trashed).await, Some(o), "{}", prof.name);
+        unlink(&ctx, rm(&trashed, UnlinkMode::Trash)).await.unwrap();
+        assert_eq!(obj_at(&e, &trashed).await, None);
+        let avus: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avus WHERE target_id = $1")
+            .bind(o)
+            .fetch_one(&e.state.pool)
+            .await
+            .unwrap();
+        assert_eq!(avus, 0, "{}: AVUs go with the object", prof.name);
+
+        // Unregister and purge delete outright.
+        for mode in [UnlinkMode::Unregister, UnlinkMode::Purge] {
+            new_obj(&e, &alice, &format!("{home}/u"), &name).await;
+            unlink(&ctx, rm(&format!("{home}/u/{name}"), mode)).await.unwrap();
+            assert_eq!(obj_at(&e, &format!("{home}/u/{name}")).await, None);
+        }
+    }
+
+    // Someone else's object needs DeleteObject; a locked one is refused where locks apply.
+    let admin = claims(&e, ADMIN).await;
+    new_obj(&e, &admin, &format!("/{ZONE}/home/{ADMIN}"), "theirs").await;
+    let r = unlink(&ctx(&e, &alice, &Profile::IRODS_WIRE), rm(&format!("/{ZONE}/home/{ADMIN}/theirs"), UnlinkMode::Purge)).await;
+    assert!(matches!(r, Err(OpError::Denied(_))), "{r:?}");
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn purging_a_collection_drops_its_avus(pool: PgPool) {
+    let e = env(pool).await;
+    let alice = claims(&e, ALICE).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let cid = mkdir(&e, &alice, &format!("{home}/m/n"), true).await.unwrap();
+    let o = new_obj(&e, &alice, &format!("{home}/m/n"), "f").await;
+    for (kind, id) in [("collection", cid), ("object", o)] {
+        sqlx::query("INSERT INTO avus (avu_id, target_kind, target_id, attribute, value) VALUES ($1, $2, $3, 'k', 'v')")
+            .bind(Uuid::new_v4())
+            .bind(kind)
+            .bind(id)
+            .execute(&e.state.pool)
+            .await
+            .unwrap();
+    }
+    let ctx = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    remove(&ctx, RemoveReq { path: p(&format!("{home}/m")), recursive: true, mode: RemoveMode::Purge }).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avus WHERE target_id = ANY($1)")
+        .bind(vec![cid, o])
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

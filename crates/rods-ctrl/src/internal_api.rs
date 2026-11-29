@@ -339,23 +339,23 @@ pub async fn internal_msi(
             let principal = s("principal");
             let perm_str = s("permission");
             let recursive = p.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
-            // inherit/noinherit carry no principal (e.g. Yoda's
-            // msiSudoObjAclSet("recursive", "inherit", "", <group home>)), so handle them before
-            // the principal lookup.
+            // inherit/noinherit name no principal (msiSudoObjAclSet passes "").
             if perm_str == "inherit" || perm_str == "noinherit" {
-                let inh = if perm_str == "inherit" { "1" } else { "0" };
-                let coll = path.trim_end_matches('/');
-                let _ = sqlx::query(
+                let inh = if perm_str == "inherit" { "1" } else { "" };
+                let base = path.trim_end_matches('/').to_string();
+                let res = sqlx::query(
                     "UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)",
                 )
                 .bind(inh)
-                .bind(coll)
+                .bind(&base)
                 .bind(recursive)
-                .bind(format!("{coll}/%"))
+                .bind(format!("{}/%", base.replace('%', "\\%").replace('_', "\\_")))
                 .execute(&state.pool)
-                .await;
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+                let status = if res.rows_affected() == 0 { -310000 } else { 0 };
                 return Ok(Json(InternalMsiResp {
-                    status: 0,
+                    status,
                     data: serde_json::json!({}),
                 }));
             }
@@ -662,7 +662,7 @@ pub async fn internal_msi(
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                crate::acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
+                acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
                 sqlx::query(
                     "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
                      VALUES ($1, $2, $3, 0, $4, 0, 'good')",
@@ -877,6 +877,17 @@ pub async fn internal_msi(
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) }))
         }
+        "sudo_user_remove" => {
+            let user_name = s("user_name");
+            let uname = user_name.split('#').next().unwrap_or(&user_name);
+            let res = sqlx::query("DELETE FROM principals WHERE name = $1 AND kind <> 'group'")
+                .bind(uname)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let status = if res.rows_affected() == 0 { -827000 } else { 0 };
+            Ok(Json(InternalMsiResp { status, data: serde_json::json!({}) }))
+        }
         "vault_stat" | "vault_checksum" | "vault_dir_list" => {
             let path = s("path");
             let rrow = sqlx::query(
@@ -1039,7 +1050,7 @@ async fn create_coll_internal(
             .await
             .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             if let Some(pid) = parent_id {
-                crate::acl::inherit_parent_acls(&state.pool, pid, "collection", new_id).await;
+                acl::inherit_parent_acls(&state.pool, pid, "collection", new_id).await;
             }
             parent_id = Some(new_id);
         }

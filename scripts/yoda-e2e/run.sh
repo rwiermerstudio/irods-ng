@@ -150,7 +150,13 @@ c = psycopg2.connect(host=host, port=port, user=user, password=pw, dbname="postg
 c.autocommit = True
 cur = c.cursor()
 cur.execute(f'DROP DATABASE IF EXISTS "{db}" WITH (FORCE)')
-cur.execute(f'CREATE DATABASE "{db}"')
+# Yoda's tests expect the name ordering of a typical iRODS catalog (en_US collation,
+# case-insensitive); a C-collated server would sort "SIPI_..." before "creatures...".
+try:
+    cur.execute(f'CREATE DATABASE "{db}" TEMPLATE template0 LOCALE_PROVIDER icu ICU_LOCALE \'en-US\' LOCALE \'C.UTF-8\'')
+except psycopg2.Error as e:
+    print(f"ICU collation unavailable ({e.pgerror or e}); using the server default", flush=True)
+    cur.execute(f'CREATE DATABASE "{db}"')
 PY
 fi
 

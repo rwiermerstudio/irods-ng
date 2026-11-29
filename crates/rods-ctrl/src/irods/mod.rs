@@ -5,6 +5,7 @@
 mod auth;
 mod coll;
 mod data_obj;
+mod obf;
 mod query;
 
 use std::collections::HashMap;
@@ -71,6 +72,7 @@ const CAT_NO_ROWS_FOUND: i32 = -808000;
 const CAT_INVALID_AUTHENTICATION: i32 = -826000;
 const CAT_INVALID_USER: i32 = -827000;
 const CAT_NO_ACCESS_PERMISSION: i32 = -818000;
+const CAT_INSUFFICIENT_PRIVILEGE_LEVEL: i32 = -830000;
 const OBJ_PATH_DOES_NOT_EXIST: i32 = -310000;
 const SYS_INTERNAL_ERR: i32 = -154000;
 const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
@@ -132,6 +134,12 @@ pub(super) struct ConnState {
     pub peer_ip: Option<String>,
     pub claims: Option<SessionClaims>,
     pub challenge: Option<[u8; 64]>,
+    /// Passwords this connection authenticated with (the PAM password and/or the native
+    /// temporary password). Clients obfuscate new passwords with one of them
+    /// (`iadmin moduser .. password`); kept only for the life of the connection.
+    pub auth_passwords: Vec<String>,
+    /// Hex of the first 16 bytes of the native auth challenge.
+    pub client_signature: String,
     pub pam_authenticated: bool,
     pub next_fd: i32,
     pub open_files: HashMap<i32, OpenFile>,
@@ -197,6 +205,8 @@ impl ConnState {
             peer_ip,
             claims: None,
             challenge: None,
+            auth_passwords: Vec::new(),
+            client_signature: String::new(),
             pam_authenticated: false,
             next_fd: 3,
             open_files: HashMap::new(),
@@ -218,6 +228,9 @@ struct RuleEngineExecReq {
     principal_id: String,
     is_admin: bool,
     session_token: String,
+    /// INPUT parameters of the rule (`*name` -> value), from ExecMyRuleInp's MsParamArray.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    params: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]

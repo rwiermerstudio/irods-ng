@@ -131,9 +131,9 @@ pub async fn verify(
     principal: &PrincipalRecord,
     challenge: &[u8],
     response: &[u8],
-) -> Result<bool> {
+) -> Result<Option<String>> {
     if response.len() != RESPONSE_LEN || principal.password_hash.is_none() {
-        return Ok(false);
+        return Ok(None);
     }
     let rows = sqlx::query(
         "SELECT nonce FROM auth_temp_passwords \
@@ -145,13 +145,18 @@ pub async fn verify(
     .fetch_all(pool)
     .await
     .context("load PAM temporary passwords")?;
-    let mut ok = false;
+    // Returns the matching temporary password: it is the key the client uses to
+    // obfuscate passwords it sends later in the session (iadmin moduser password).
+    let mut matched = None;
     for row in rows {
         let nonce: Vec<u8> = row.get("nonce");
-        let expected = native_response(challenge, &derive(key, principal, &nonce));
-        ok |= rods_core::ct_eq(&expected, response);
+        let candidate = derive(key, principal, &nonce);
+        let expected = native_response(challenge, &candidate);
+        if rods_core::ct_eq(&expected, response) {
+            matched = Some(candidate);
+        }
     }
-    Ok(ok)
+    Ok(matched)
 }
 
 /// HMAC key for temporary passwords, derived from the ctrl Ed25519 signing key so that it

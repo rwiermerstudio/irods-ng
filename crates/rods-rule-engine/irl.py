@@ -157,13 +157,29 @@ class Parser:
             if self.peek().kind == "IDENT":
                 saved = self.i
                 try:
-                    rules.append(self.parse_rule_def())
+                    rules.extend(self._split_on_alternatives(self.parse_rule_def()))
                     continue
                 except SyntaxError:
                     self.i = saved
             # Skip unexpected token
             self.next()
         return rules
+
+    @staticmethod
+    def _split_on_alternatives(rdef: RuleDef) -> List[RuleDef]:
+        """`r(*a) { on (c1) { .. } on (c2) { .. } }`: each `on` is an alternative definition
+        of the rule. Only the first one whose condition holds runs; if none holds (or the
+        one that ran fails) the next definition of the rule is tried, as on iRODS."""
+        body = rdef.body
+        if (
+            rdef.cond_expr is None
+            and isinstance(body, tuple)
+            and body[0] == "block"
+            and body[1]
+            and all(st[0] == "on" for st in body[1])
+        ):
+            return [RuleDef(name=rdef.name, params=rdef.params, cond_expr=st[1], body=st[2]) for st in body[1]]
+        return [rdef]
 
     def parse_rule_def(self) -> RuleDef:
         name = self.expect("IDENT").val
@@ -312,7 +328,7 @@ class Parser:
             return ("succeed",)
         if t.kind == "IDENT" and t.val == "cut":
             self.next()
-            return ("noop",)
+            return ("cut",)
         if t.kind == "IDENT" and t.val == "fail":
             self.next()
             if self.match("OP", "("):
@@ -406,6 +422,8 @@ class Parser:
             op = op_tok.val
             if op.lower() == "not" and self.peek().val.lower() in ("like", "in"):
                 op = "not " + self.next().val.lower()
+            if op == "==":
+                op = "="
             val_expr = self.parse_primary()
             conds.append((col, op, val_expr))
         return (cols, conds)
@@ -583,10 +601,12 @@ class IRLEngine:
     def has_rule(self, name: str) -> bool:
         return name in self.rules
 
-    def exec_text(self, rule_text: str, callback: Any, rei: Any) -> int:
+    def exec_text(
+        self, rule_text: str, callback: Any, rei: Any, params: Optional[Dict[str, Any]] = None
+    ) -> int:
         toks = tokenize(rule_text)
         ast = Parser(toks).parse_exec_rule()
-        env: Dict[str, Any] = {}
+        env: Dict[str, Any] = dict(params or {})
         helpers: Dict[str, List[RuleDef]] = {}
         if isinstance(ast, tuple) and ast and ast[0] == "rule_file":
             main, rest = ast[1][0], ast[1][1:]
@@ -644,6 +664,8 @@ class IRLEngine:
                 out = [env.get(p, a) for p, a in zip(rdef.params, args)]
                 return (True, out, None)
             except IRLFail:
+                if env.get("__cut__"):
+                    raise
                 continue
         raise IRLFail(-1, f"All rule branches failed for {name}")
 
@@ -669,7 +691,8 @@ class IRLEngine:
             "$rodsZoneClient": getattr(cu, "rodsZone", "tempZone"),
             "$userNameProxy": getattr(pu, "userName", "rods"),
             "$rodsZoneProxy": getattr(pu, "rodsZone", "tempZone"),
-            "$otherUserName": getattr(cu, "userName", "rods"),
+            # Set while a policy such as acCreateUserZoneCollections runs for another user.
+            "$otherUserName": getattr(rei, "other_user_name", None) or getattr(cu, "userName", "rods"),
             "$otherUserZone": getattr(cu, "rodsZone", "tempZone"),
             "$clientAddr": getattr(rs, "clientAddr", "127.0.0.1"),
         }
@@ -683,6 +706,11 @@ class IRLEngine:
                 res = self._eval_stmt(st, env, callback, rei)
             return res
         if kind == "noop":
+            return None
+        if kind == "cut":
+            # Once a rule has cut, a later failure does not fall through to
+            # the next definition of the same rule.
+            env["__cut__"] = True
             return None
         if kind == "succeed":
             raise IRLSucceed()
@@ -784,6 +812,11 @@ class IRLEngine:
                 try:
                     self._eval_stmt(body, env, callback, rei)
                 except IRLBreak:
+                    break
+                except IRLSucceed:
+                    # `succeed` in the body of a query foreach ends the loop, and the
+                    # rule continues after it. Stock Yoda relies on this, e.g.
+                    # uuGroupSchemaIdIsValid sets its result after `foreach {..; succeed;}`.
                     break
             return None
         if kind == "expr":

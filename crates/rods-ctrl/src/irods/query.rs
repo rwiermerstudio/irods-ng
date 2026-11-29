@@ -2,7 +2,7 @@
 use anyhow::Result;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use rods_core::{sign_payload, PermissionLevel};
+use rods_core::sign_payload;
 use tracing::warn;
 use uuid::Uuid;
 
@@ -184,6 +184,27 @@ pub(super) async fn handle_gen_query(
     Ok(())
 }
 
+/// INPUT parameters sent by `irule` / python-irodsclient in the request's MsParamArray
+/// (`<MsParam_PI><label>*x</label><type>STR_PI</type><STR_PI><myStr>..</myStr>..`).
+fn exec_rule_input_params(xml: &str) -> Vec<(String, String)> {
+    let Some(start) = xml.find("<MsParamArray_PI>") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for chunk in xml[start..].split("<MsParam_PI>").skip(1) {
+        let Some(label) = xml_tag(chunk, "label") else { continue };
+        if !label.starts_with('*') {
+            continue;
+        }
+        let value = ["myStr", "myInt", "myDouble", "myStrEx"]
+            .iter()
+            .find_map(|t| xml_tag(chunk, t))
+            .unwrap_or_default();
+        out.push((label, value));
+    }
+    out
+}
+
 pub(super) async fn handle_exec_rule(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -200,6 +221,7 @@ pub(super) async fn handle_exec_rule(
     };
 
     let rule_text = xml_tag(xml, "myRule").unwrap_or_default();
+    let params = exec_rule_input_params(xml);
     let session_token = sign_payload(&claims, &state.ctrl_sk).unwrap_or_default();
 
     let (engine_client, engine_base) = state.pep.engine_http();
@@ -218,6 +240,7 @@ pub(super) async fn handle_exec_rule(
         principal_id: claims.principal_id.to_string(),
         is_admin: claims.is_admin,
         session_token,
+        params,
     };
 
     let resp = engine_client
@@ -453,7 +476,7 @@ pub(super) async fn handle_mod_acl(
     conn: &ConnState,
     xml: &str,
 ) -> Result<()> {
-    let _claims = match require_auth(conn) {
+    let claims = match require_auth(conn) {
         Ok(c) => c,
         Err((code, msg)) => {
             let err = build_rerror_xml(code, msg);
@@ -487,79 +510,40 @@ pub(super) async fn handle_mod_acl(
         return Ok(());
     }
 
-    // Strip optional "admin:" prefix
-    let perm_str = access_level.strip_prefix("admin:").unwrap_or(&access_level);
-    let perm_level = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null);
-
-    let Some(pid) = sqlx::query_scalar::<_, Uuid>(
-        "SELECT principal_id FROM principals WHERE name = $1 LIMIT 1",
-    )
-    .bind(&user_name)
-    .fetch_optional(&state.pool)
-    .await?
-    else {
-        write_msg(stream, "RODS_API_REPLY", CAT_INVALID_USER, "", "", &[]).await?;
-        return Ok(());
+    // `admin:` (ichmod -M) acts with rodsadmin rights and is only open to admins.
+    let (perm_str, admin_mode) = match access_level.strip_prefix("admin:") {
+        Some(rest) => (rest.to_string(), true),
+        None => (access_level.clone(), false),
     };
-
-    if let Some(cid) = sqlx::query_scalar::<_, Uuid>("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(path)
-        .fetch_optional(&state.pool)
-        .await?
-    {
-        if perm_level == PermissionLevel::Null {
-            sqlx::query("DELETE FROM acls WHERE target_kind = 'collection' AND target_id = $1 AND principal_id = $2")
-                .bind(cid)
-                .bind(pid)
-                .execute(&state.pool)
-                .await?;
-        } else {
-            sqlx::query(
-                "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('collection', $1, $2, $3) \
-                 ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
-            )
-            .bind(cid)
-            .bind(pid)
-            .bind(perm_level.as_i16())
-            .execute(&state.pool)
-            .await?;
-        }
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    if admin_mode && !claims.is_admin {
+        write_msg(stream, "RODS_API_REPLY", CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "", "", &[]).await?;
         return Ok(());
     }
-
-    if let Some((cp, n)) = path.rsplit_once('/') {
-        if let Some(oid) = sqlx::query_scalar::<_, Uuid>(
-            "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id WHERE c.path = $1 AND d.name = $2",
-        )
-        .bind(cp)
-        .bind(n)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            if perm_level == PermissionLevel::Null {
-                sqlx::query("DELETE FROM acls WHERE target_kind = 'object' AND target_id = $1 AND principal_id = $2")
-                    .bind(oid)
-                    .bind(pid)
-                    .execute(&state.pool)
-                    .await?;
-            } else {
-                sqlx::query(
-                    "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('object', $1, $2, $3) \
-                     ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
-                )
-                .bind(oid)
-                .bind(pid)
-                .bind(perm_level.as_i16())
-                .execute(&state.pool)
-                .await?;
+    let principal = if zone.is_empty() || user_name.is_empty() {
+        user_name.clone()
+    } else {
+        format!("{user_name}#{zone}")
+    };
+    let req = rods_core::SetAclRequest {
+        path: path.to_string(),
+        principal,
+        permission: perm_str,
+        recursive,
+    };
+    let status = match crate::acl::apply_set_acl(state, claims, &req).await {
+        Ok(()) => 0,
+        Err(e) => {
+            use axum::http::StatusCode;
+            match e.0 {
+                StatusCode::NOT_FOUND if e.1.starts_with("principal") => CAT_INVALID_USER,
+                StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
+                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
+                StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+                _ => SYS_INTERNAL_ERR,
             }
-            write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-            return Ok(());
         }
-    }
-
-    write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+    };
+    write_msg(stream, "RODS_API_REPLY", status, "", "", &[]).await?;
     Ok(())
 }
 
@@ -681,7 +665,29 @@ pub(super) async fn handle_general_admin(
             }
         }
         ("modify", "user") => {
-            if let Err(e) = crate::acl::modify_user_inner(state, &a2, &a3, &a4).await {
+            // iadmin / python-irodsclient obfuscate the new password with the session's
+            // native password and signature; store the decoded password, never the wire value.
+            let value = if a3 == "password" {
+                let decoded = conn.auth_passwords.iter().find_map(|key| {
+                    super::obf::decode_new_password_v2(&a4, key, &conn.client_signature)
+                });
+                match decoded {
+                    Some(pw) if !pw.is_empty() => pw,
+                    _ => {
+                        write_api_err(
+                            stream,
+                            conn,
+                            -816000, // CAT_INVALID_ARGUMENT
+                            "cannot decode the obfuscated password (session not natively authenticated)",
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            } else {
+                a4.clone()
+            };
+            if let Err(e) = crate::acl::modify_user_inner(state, &a2, &a3, &value).await {
                 write_api_err(stream, conn, map_resc_api_err(&e), &e.1).await?;
                 return Ok(());
             }

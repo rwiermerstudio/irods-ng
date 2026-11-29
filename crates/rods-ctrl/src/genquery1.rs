@@ -437,6 +437,8 @@ fn parse_cond_expr(
         (">=", ">=", false),
         ("!=", "<>", false),
         ("<>", "<>", false),
+        // The iRODS rule language writes equality as `==` in SELECT ... WHERE.
+        ("==", "=", false),
         ("=", "=", false),
         ("<", "<", false),
         (">", ">", false),
@@ -521,6 +523,7 @@ pub async fn execute_genquery1(
     let mut col_ids = Vec::with_capacity(req.selects.len());
     let mut has_agg = false;
     let mut order_clauses = Vec::new();
+    let mut hidden_sort_cols: Vec<String> = Vec::new();
     let mut non_agg_exprs = Vec::new();
 
     for &(cid, flags) in &req.selects {
@@ -559,10 +562,29 @@ pub async fn execute_genquery1(
         let col_idx = select_cols.len() + 1;
         select_cols.push(format!("{expr} AS c{col_idx}"));
 
+        // Results are returned as text, but numeric columns (DATA_SIZE, ...) must sort as
+        // numbers, like on iRODS: order those by a hidden numeric column appended after
+        // the returned ones.
+        let sort_key = if meta.is_numeric && (flags & (ORDER_BY | ORDER_BY_DESC)) != 0 {
+            let num = match agg_mask {
+                SELECT_COUNT => format!("COUNT({})", meta.sql_expr),
+                SELECT_SUM => format!("SUM(({})::bigint)", meta.sql_expr),
+                SELECT_MIN => format!("MIN(({})::numeric)", meta.sql_expr),
+                SELECT_MAX => format!("MAX(({})::numeric)", meta.sql_expr),
+                SELECT_AVG => format!("AVG(({})::numeric)", meta.sql_expr),
+                _ => format!("({})::numeric", meta.sql_expr),
+            };
+            let k = format!("o{col_idx}");
+            hidden_sort_cols.push(format!("{num} AS {k}"));
+            k
+        } else {
+            format!("c{col_idx}")
+        };
+
         if (flags & ORDER_BY_DESC) != 0 {
-            order_clauses.push(format!("c{col_idx} DESC"));
+            order_clauses.push(format!("{sort_key} DESC"));
         } else if (flags & ORDER_BY) != 0 {
-            order_clauses.push(format!("c{col_idx} ASC"));
+            order_clauses.push(format!("{sort_key} ASC"));
         }
     }
 
@@ -781,9 +803,10 @@ pub async fn execute_genquery1(
     let offset = req.row_offset.max(0);
     let fetch_limit = max_rows + 1;
 
+    let all_cols: Vec<&String> = select_cols.iter().chain(hidden_sort_cols.iter()).collect();
     let sql = format!(
         "SELECT {distinct_kw}{} {from_sql}{where_sql}{group_sql}{order_sql} LIMIT {fetch_limit} OFFSET {offset}",
-        select_cols.join(", ")
+        all_cols.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
     );
 
     let mut q = sqlx::query(&sql);

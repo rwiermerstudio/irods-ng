@@ -253,6 +253,18 @@ pub(crate) async fn set_acl(
     Json(req): Json<SetAclRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
+    apply_set_acl(&state, &claims, &req).await?;
+    Ok(StatusCode::OK)
+}
+
+/// Shared by `POST /v1/acls` and the native MOD_ACCESS_CONTROL_AN (`ichmod`): the caller
+/// needs `own` on the target (and on every child when recursive) unless it is an admin.
+pub(crate) async fn apply_set_acl(
+    state: &AppState,
+    claims: &SessionClaims,
+    req: &SetAclRequest,
+) -> Result<(), ApiError> {
+    let claims = claims.clone();
     let norm = normalize_path(&req.path)?;
     let (target_kind, target_id, _owner) = resolve_target_path(&state.pool, &norm).await?;
     require_permission(
@@ -289,7 +301,7 @@ pub(crate) async fn set_acl(
                 .execute(&state.pool)
                 .await?;
         }
-        return Ok(StatusCode::OK);
+        return Ok(());
     }
 
     let level = PermissionLevel::parse(&req.permission)
@@ -341,7 +353,7 @@ pub(crate) async fn set_acl(
     }
 
     tx.commit().await?;
-    Ok(StatusCode::OK)
+    Ok(())
 }
 
 /// `GET /v1/acls?path=...` — list owner and explicit ACL entries on a collection or object.

@@ -709,7 +709,9 @@ pub(super) async fn handle_data_obj_unlink(
     .fetch_optional(&state.pool)
     .await?
     else {
-        write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
+        // iRODS answers an unlink of a missing data object with CAT_NO_ROWS_FOUND
+        // (the catalog lookup fails); clients such as yoda-portal rely on it.
+        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
         return Ok(());
     };
     if !claims.is_admin

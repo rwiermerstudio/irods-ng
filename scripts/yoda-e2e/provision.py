@@ -385,8 +385,10 @@ def main() -> int:
             FAILURES.append(f"uuGroupAdd {g['groupName']}: {out.strip()}")
             print(f"    ! uuGroupAdd {g['groupName']}: {out.strip()}", flush=True)
     step(f"{len(groups)} groups")
+    # uuPostSudoGroupAdd enables inheritance on every new group home except deposit-*.
     no_inh = [g["groupName"] for g in groups
-              if s.collections.exists(f"/{zone}/home/{g['groupName']}")
+              if not g["groupName"].startswith("deposit-")
+              and s.collections.exists(f"/{zone}/home/{g['groupName']}")
               and coll_inheritance(s, f"/{zone}/home/{g['groupName']}") != "1"]
     if no_inh:
         report_once("group-inherit", "group home collections created by uuGroupAdd have no ACL inheritance "

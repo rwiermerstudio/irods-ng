@@ -254,6 +254,9 @@ class Callback:
             self.stdout_parts.append(s)
         elif target == "stderr":
             self.stderr_parts.append(s)
+        elif target == "serverLog":
+            sys.stderr.write(f"[yoda-rule] {s}\n")
+            sys.stderr.flush()
         return self._ok(target, text)
 
     def writeLine(self, target: str, text: str) -> Dict[str, Any]:
@@ -322,23 +325,6 @@ class Callback:
         else:
             par, base = "/", p
         return self._ok(path, par, base)
-
-    def uuGetBaseGroup(self, group_name: str, base_group: str = "") -> Dict[str, Any]:
-        g = str(group_name)
-        resolved = g
-        if g.startswith("vault-"):
-            suffix = g[len("vault-"):]
-            for prefix in ("research-", "deposit-", "intake-"):
-                cand = f"{prefix}{suffix}"
-                rows, _ = self._exec_genquery1(
-                    [(901, 0)],
-                    [(901, f"= '{cand}'")],
-                    max_rows=1,
-                )
-                if rows:
-                    resolved = cand
-                    break
-        return self._ok(group_name, resolved)
 
     def iiFolderLockChange(self, root_coll: str, lock_it: str, status: str = "") -> Dict[str, Any]:
         """Fast native implementation of Yoda's iiFolderLockChange (sets/removes org_lock
@@ -638,70 +624,117 @@ class Callback:
             return self._err(r["status"], json_inp, json.dumps(r["data"]))
         return self._ok(json_inp, "")
 
-    # --- Sudo Microservices (with Yoda pre/post policy hooks) ---
+    # --- Sudo Microservices (Yoda's acPreSudo* / acPostSudo* policies) ---
+    #
+    # Like the iRODS sudo microservice plugin: run the acPreSudo<Op> policy as the
+    # calling user (a failure denies the action), perform the action as rodsadmin,
+    # then run acPostSudo<Op>. Nested sudo calls from post policies go through the
+    # same checks, exactly as on iRODS.
+    _SUDO_DENIED = -1089000  # FAIL_ACTION_ENCOUNTERED_ERR, what `fail` yields on iRODS
+
+    @staticmethod
+    def _sudo_kvp(kvp: Any) -> Any:
+        if isinstance(kvp, irods_types.KeyValPair):
+            return kvp.as_dict()
+        if isinstance(kvp, dict):
+            return kvp
+        return {}
+
+    def _sudo_policy(self, phase: str, op: str, args: List[Any]) -> Optional[int]:
+        name = f"ac{phase}Sudo{op}"
+        if not self._irl.has_rule(name):
+            return None
+        try:
+            self._irl.call_rule(name, list(args), self, self._rei)
+            return None
+        except IRLFail as f:
+            sys.stderr.write(f"[rods-rule-engine] {name}{tuple(str(a) for a in args[:-1])} failed: {f}\n")
+            if phase == "Post":
+                return None
+            return f.code if f.code not in (0, -1) else self._SUDO_DENIED
+        except Exception as e:
+            sys.stderr.write(f"[rods-rule-engine] {name} error: {e}\n")
+            traceback.print_exc()
+            return None if phase == "Post" else self._SUDO_DENIED
+
+    def _sudo(self, op: str, policy_args: List[Any], action: Any, ret_args: Tuple[Any, ...]) -> Dict[str, Any]:
+        code = self._sudo_policy("Pre", op, policy_args)
+        if code is not None:
+            return self._err(code, *ret_args)
+        status = action()
+        if status:
+            return self._err(status, *ret_args)
+        self._sudo_policy("Post", op, policy_args)
+        return self._ok(*ret_args)
+
+    def _rpc_status(self, op: str, params: Dict[str, Any]) -> int:
+        return int(self._msi_rpc(op, params, as_admin=True).get("status", 0) or 0)
+
     def msiSudoObjAclSet(
         self, recursive: str, access: str, user: str, path: str, policy_kvp: Any = ""
     ) -> Dict[str, Any]:
-        r = self._msi_rpc(
-            "set_acl",
-            {
-                "path": str(path),
-                "principal": str(user),
-                "permission": str(access),
-                "recursive": str(recursive) == "recursive",
-            },
-            as_admin=True,
+        kv = self._sudo_kvp(policy_kvp)
+
+        def act() -> int:
+            return self._rpc_status(
+                "set_acl",
+                {
+                    "path": str(path),
+                    "principal": str(user).split("#", 1)[0],
+                    "permission": str(access),
+                    "recursive": str(recursive) == "recursive",
+                },
+            )
+
+        return self._sudo(
+            "ObjAclSet", [str(recursive), str(access), str(user), str(path), kv], act,
+            (recursive, access, user, path, policy_kvp),
         )
-        if r["status"] != 0:
-            return self._err(r["status"], recursive, access, user, path, policy_kvp)
-        return self._ok(recursive, access, user, path, policy_kvp)
+
+    def _sudo_meta(
+        self, op: str, action: str, target: str, obj_type: str, wildcards: Optional[str],
+        attr: str, val: str, unit: str, policy_kvp: Any, ret_args: Tuple[Any, ...],
+    ) -> Dict[str, Any]:
+        kv = self._sudo_kvp(policy_kvp)
+        pargs: List[Any] = [str(target), str(obj_type)]
+        if wildcards is not None:
+            pargs.append(str(wildcards))
+        pargs += [str(attr), str(val), str(unit), kv]
+
+        def act() -> int:
+            st = self._rpc_status(
+                "mod_avu",
+                {"action": action, "obj_type": str(obj_type), "target": str(target),
+                 "attr": str(attr), "val": str(val), "unit": str(unit)},
+            )
+            if st == 0:
+                self._fire_post_avu_pep(action, obj_type, target, attr, val, unit)
+            return st
+
+        return self._sudo(op, pargs, act, ret_args)
 
     def msiSudoObjMetaAdd(
         self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
     ) -> Dict[str, Any]:
-        r = self._msi_rpc(
-            "mod_avu",
-            {"action": "add", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
-            as_admin=True,
-        )
-        if r["status"] != 0:
-            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
-        self._fire_post_avu_pep("add", obj_type, target, attr, val, unit)
-        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+        return self._sudo_meta("ObjMetaAdd", "add", target, obj_type, None, attr, val, unit, policy_kvp,
+                               (target, obj_type, attr, val, unit, policy_kvp))
 
     def msiSudoObjMetaSet(
         self, target: str, obj_type: str, attr: str, val: str, unit: str = "", policy_kvp: Any = ""
     ) -> Dict[str, Any]:
-        r = self._msi_rpc(
-            "mod_avu",
-            {"action": "set", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
-            as_admin=True,
-        )
-        if r["status"] != 0:
-            return self._err(r["status"], target, obj_type, attr, val, unit, policy_kvp)
-        self._fire_post_avu_pep("set", obj_type, target, attr, val, unit)
-        return self._ok(target, obj_type, attr, val, unit, policy_kvp)
+        return self._sudo_meta("ObjMetaSet", "set", target, obj_type, None, attr, val, unit, policy_kvp,
+                               (target, obj_type, attr, val, unit, policy_kvp))
 
     def msiSudoObjMetaRemove(self, *args: Any) -> Dict[str, Any]:
-        # Supports both 6-arg (target, obj_type, attr, val, unit, policy_kvp)
-        # and 7-arg (target, obj_type, extra, attr, val, unit, policy_kvp) used in uuGroup.r
+        # (target, obj_type, wildcards, attr, val, unit, policy_kvp), as defined by
+        # the sudo plugin; the 6-argument form without wildcards is accepted too.
+        a = list(args) + [""] * (7 - len(args))
         if len(args) >= 7:
-            target, obj_type, _extra, attr, val, unit = args[0], args[1], args[2], args[3], args[4], args[5]
+            target, obj_type, wildcards, attr, val, unit, kvp = a[:7]
         else:
-            target = args[0] if len(args) > 0 else ""
-            obj_type = args[1] if len(args) > 1 else ""
-            attr = args[2] if len(args) > 2 else ""
-            val = args[3] if len(args) > 3 else ""
-            unit = args[4] if len(args) > 4 else ""
-        r = self._msi_rpc(
-            "mod_avu",
-            {"action": "rm", "obj_type": str(obj_type), "target": str(target), "attr": str(attr), "val": str(val), "unit": str(unit)},
-            as_admin=True,
-        )
-        if r["status"] != 0:
-            return self._err(r["status"], *args)
-        self._fire_post_avu_pep("rm", obj_type, target, attr, val, unit)
-        return self._ok(*args)
+            target, obj_type, attr, val, unit, kvp = a[:6]
+            wildcards = ""
+        return self._sudo_meta("ObjMetaRemove", "rm", target, obj_type, str(wildcards), attr, val, unit, kvp, tuple(args))
 
     def delayExec(self, delay_spec: str, rule_body: str, recovery: str = "") -> Dict[str, Any]:
         r = self._msi_rpc(
@@ -856,6 +889,10 @@ class Callback:
         val = str(exec_out.get("stderr", "")) if isinstance(exec_out, dict) else ""
         return self._ok(exec_out, val)
 
+    def _zone(self) -> str:
+        cu = getattr(getattr(self._rei, "rsComm", None), "clientUser", None)
+        return getattr(cu, "rodsZone", "tempZone") or "tempZone"
+
     def msiSudoGroupAdd(
         self,
         group_name: str,
@@ -865,71 +902,30 @@ class Callback:
         policy_kvp: Any = "",
     ) -> Dict[str, Any]:
         gname = str(group_name)
-        r = self._msi_rpc("sudo_group_add", {"group_name": gname}, as_admin=True)
-        if r["status"] != 0:
-            return self._err(r["status"], group_name, initial_attr, initial_val, initial_unit, policy_kvp)
+        kv = self._sudo_kvp(policy_kvp)
 
-        # Attach initial AVU (e.g. manager = user#zone) and add manager as group member
-        if initial_attr and initial_val:
-            self._msi_rpc(
-                "mod_avu",
-                {"action": "add", "obj_type": "-u", "target": gname, "attr": str(initial_attr), "val": str(initial_val), "unit": str(initial_unit)},
-                as_admin=True,
+        def act() -> int:
+            st = self._rpc_status("sudo_group_add", {"group_name": gname})
+            if st:
+                return st
+            # iRODS creates /<zone>/home/<group> with the group as owner.
+            self._rpc_status(
+                "set_acl",
+                {"path": f"/{self._zone()}/home/{gname}", "principal": gname, "permission": "own", "recursive": False},
             )
-            if str(initial_attr) == "manager":
-                mgr_user = str(initial_val).split("#", 1)[0]
-                self._msi_rpc("sudo_group_member_add", {"group_name": gname, "user_name": mgr_user}, as_admin=True)
-
-        # Attach group metadata from policy_kvp (category, subcategory, schema_id, description, etc.)
-        kv_dict: Dict[str, str] = {}
-        if isinstance(policy_kvp, irods_types.KeyValPair):
-            kv_dict = policy_kvp.as_dict()
-        elif isinstance(policy_kvp, dict):
-            kv_dict = {str(k): str(v) for k, v in policy_kvp.items()}
-        for k, v in kv_dict.items():
-            if v:
-                self._msi_rpc(
+            self._create_user_zone_collections(gname)
+            if initial_attr and initial_val:
+                return self._rpc_status(
                     "mod_avu",
-                    {"action": "set", "obj_type": "-u", "target": gname, "attr": str(k), "val": str(v), "unit": ""},
-                    as_admin=True,
+                    {"action": "add", "obj_type": "-u", "target": gname, "attr": str(initial_attr),
+                     "val": str(initial_val), "unit": str(initial_unit)},
                 )
+            return 0
 
-        # Provision Yoda research / deposit workspace + matching read-* and vault-* groups & collections
-        zone = getattr(getattr(getattr(self._rei, "rsComm", None), "clientUser", None), "rodsZone", "tempZone") or "tempZone"
-        if gname.startswith(("research-", "deposit-")):
-            suffix = gname.split("-", 1)[1]
-            home_coll = f"/{zone}/home/{gname}"
-            self._msi_rpc("coll_create", {"path": home_coll, "recurse": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": home_coll, "permission": "own", "principal": gname, "recursive": True}, as_admin=True)
-            # acCreateUserZoneCollections (uuPolicies.r): group homes inherit ACLs, and research
-            # groups get a revision store under the Yoda system collection.
-            self._msi_rpc("set_acl", {"path": home_coll, "permission": "inherit", "principal": gname, "recursive": False}, as_admin=True)
-            revisions_coll = f"/{zone}/yoda/revisions"
-            if gname.startswith("research-") and self._msi_rpc(
-                    "obj_stat", {"path": revisions_coll}, as_admin=True)["status"] == 0:
-                store = f"{revisions_coll}/{gname}"
-                self._msi_rpc("coll_create", {"path": store, "recursive": True}, as_admin=True)
-                self._msi_rpc("set_acl", {"path": store, "permission": "own", "principal": gname, "recursive": True}, as_admin=True)
-                self._msi_rpc("set_acl", {"path": store, "permission": "inherit", "principal": gname, "recursive": False}, as_admin=True)
-
-            ro_group = f"read-{suffix}"
-            self._msi_rpc("sudo_group_add", {"group_name": ro_group}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": home_coll, "permission": "read", "principal": ro_group, "recursive": True}, as_admin=True)
-
-            vault_group = f"vault-{suffix}"
-            vault_coll = f"/{zone}/home/{vault_group}"
-            self._msi_rpc("sudo_group_add", {"group_name": vault_group}, as_admin=True)
-            if kv_dict.get("category"):
-                self._msi_rpc(
-                    "mod_avu",
-                    {"action": "set", "obj_type": "-u", "target": vault_group, "attr": "category", "val": kv_dict["category"], "unit": ""},
-                    as_admin=True,
-                )
-            self._msi_rpc("coll_create", {"path": vault_coll, "recurse": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": vault_coll, "permission": "read", "principal": gname, "recursive": True}, as_admin=True)
-            self._msi_rpc("set_acl", {"path": vault_coll, "permission": "read", "principal": ro_group, "recursive": True}, as_admin=True)
-
-        return self._ok(group_name, initial_attr, initial_val, initial_unit, policy_kvp)
+        return self._sudo(
+            "GroupAdd", [gname, str(initial_attr), str(initial_val), str(initial_unit), kv], act,
+            (group_name, initial_attr, initial_val, initial_unit, policy_kvp),
+        )
 
     def _coll_is_empty(self, path: str) -> bool:
         p = str(path).rstrip("/").replace("'", "''")
@@ -941,34 +937,51 @@ class Callback:
 
     def msiSudoGroupRemove(self, group_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
         gname = str(group_name)
-        r = self._msi_rpc("sudo_group_remove", {"group_name": gname}, as_admin=True)
-        if r["status"] != 0:
-            return self._err(r["status"], group_name, policy_kvp)
-        # Like `iadmin rmgroup`: drop the group's (empty) home and trash collections.
-        zone = getattr(getattr(getattr(self._rei, "rsComm", None), "clientUser", None), "rodsZone", "tempZone") or "tempZone"
-        for coll in (f"/{zone}/home/{gname}", f"/{zone}/trash/home/{gname}"):
-            try:
-                if self._msi_rpc("obj_stat", {"path": coll}, as_admin=True)["status"] == 0 and self._coll_is_empty(coll):
-                    self._msi_rpc("rm_coll", {"path": coll}, as_admin=True)
-            except RuntimeError as e:
-                sys.stderr.write(f"[rods-rule-engine] cleanup of {coll} failed: {e}\n")
-        # Post-operation policy of the sudo microservices (Yoda: remove read-/vault- groups).
-        if self._irl.has_rule("acPostSudoGroupRemove"):
-            try:
-                self._irl.call_rule("acPostSudoGroupRemove", [gname, policy_kvp], self, self._rei)
-            except Exception as e:  # noqa: BLE001 - a failing post policy must not undo the removal
-                sys.stderr.write(f"[rods-rule-engine] acPostSudoGroupRemove({gname}) failed: {e}\n")
-        return self._ok(group_name, policy_kvp)
+
+        def act() -> int:
+            st = self._rpc_status("sudo_group_remove", {"group_name": gname})
+            if st:
+                return st
+            # Like `iadmin rmgroup`: drop the group's (empty) home and trash collections.
+            for coll in (f"/{self._zone()}/home/{gname}", f"/{self._zone()}/trash/home/{gname}"):
+                try:
+                    if self._msi_rpc("obj_stat", {"path": coll}, as_admin=True)["status"] == 0 and self._coll_is_empty(coll):
+                        self._msi_rpc("rm_coll", {"path": coll}, as_admin=True)
+                except RuntimeError as e:
+                    sys.stderr.write(f"[rods-rule-engine] cleanup of {coll} failed: {e}\n")
+            return 0
+
+        return self._sudo("GroupRemove", [gname, self._sudo_kvp(policy_kvp)], act, (group_name, policy_kvp))
+
+    def _create_user_zone_collections(self, name: str) -> None:
+        """Run the acCreateUserZoneCollections policy for a new user/group, as iRODS does
+        on mkuser/mkgroup (Yoda: home + trash, inherit, revision store for research-*)."""
+        if not self._irl.has_rule("acCreateUserZoneCollections"):
+            return
+        prev = getattr(self._rei, "other_user_name", None)
+        try:
+            self._rei.other_user_name = name
+            self._irl.call_rule("acCreateUserZoneCollections", [], self, self._rei)
+        except Exception as e:  # noqa: BLE001 - like iRODS, a failing policy does not undo mkgroup
+            sys.stderr.write(f"[rods-rule-engine] acCreateUserZoneCollections({name}) failed: {e}\n")
+        finally:
+            self._rei.other_user_name = prev
 
     def msiSudoGroupMemberAdd(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
         uname = str(user_name).split("#", 1)[0]
-        self._msi_rpc("sudo_group_member_add", {"group_name": str(group_name), "user_name": uname}, as_admin=True)
-        return self._ok(group_name, user_name, policy_kvp)
+        return self._sudo(
+            "GroupMemberAdd", [str(group_name), str(user_name), self._sudo_kvp(policy_kvp)],
+            lambda: self._rpc_status("sudo_group_member_add", {"group_name": str(group_name), "user_name": uname}),
+            (group_name, user_name, policy_kvp),
+        )
 
     def msiSudoGroupMemberRemove(self, group_name: str, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
         uname = str(user_name).split("#", 1)[0]
-        self._msi_rpc("sudo_group_member_remove", {"group_name": str(group_name), "user_name": uname}, as_admin=True)
-        return self._ok(group_name, user_name, policy_kvp)
+        return self._sudo(
+            "GroupMemberRemove", [str(group_name), str(user_name), self._sudo_kvp(policy_kvp)],
+            lambda: self._rpc_status("sudo_group_member_remove", {"group_name": str(group_name), "user_name": uname}),
+            (group_name, user_name, policy_kvp),
+        )
 
     def msiSudoUserAdd(
         self,
@@ -979,8 +992,31 @@ class Callback:
         policy_kvp: Any = "",
     ) -> Dict[str, Any]:
         uname = str(user_name).split("#", 1)[0]
-        self._msi_rpc("sudo_user_add", {"user_name": uname}, as_admin=True)
-        return self._ok(user_name, initial_attr, initial_val, initial_unit, policy_kvp)
+
+        def act() -> int:
+            st = self._rpc_status("sudo_user_add", {"user_name": uname})
+            if st == 0:
+                self._create_user_zone_collections(uname)
+            if st == 0 and initial_attr and initial_val:
+                st = self._rpc_status(
+                    "mod_avu",
+                    {"action": "add", "obj_type": "-u", "target": uname, "attr": str(initial_attr),
+                     "val": str(initial_val), "unit": str(initial_unit)},
+                )
+            return st
+
+        return self._sudo(
+            "UserAdd", [str(user_name), str(initial_attr), str(initial_val), str(initial_unit), self._sudo_kvp(policy_kvp)],
+            act, (user_name, initial_attr, initial_val, initial_unit, policy_kvp),
+        )
+
+    def msiSudoUserRemove(self, user_name: str, policy_kvp: Any = "") -> Dict[str, Any]:
+        uname = str(user_name).split("#", 1)[0]
+        return self._sudo(
+            "UserRemove", [str(user_name), self._sudo_kvp(policy_kvp)],
+            lambda: self._rpc_status("sudo_user_remove", {"user_name": uname}),
+            (user_name, policy_kvp),
+        )
 
     # --- UU Vault Microservices (delegated to rods-mover via rods-ctrl) ---
     def msi_stat_vault(self, resc_id: str, path: str, out_type: str = "", out_size: str = "") -> Dict[str, Any]:
@@ -1036,6 +1072,19 @@ class Callback:
             return _call_irl
 
         raise AttributeError(f"Unknown rule or microservice: {name}")
+
+
+def _rule_input_params(pairs: List[Any]) -> Dict[str, Any]:
+    """INPUT parameters of an executed rule. irule sends `*x="abc"` with the quotes."""
+    out: Dict[str, Any] = {}
+    for pair in pairs:
+        if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+            continue
+        name, val = str(pair[0]), str(pair[1])
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        out[name] = val
+    return out
 
 
 def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine]:
@@ -1278,7 +1327,9 @@ def main() -> int:
                     py_rules=py_rules,
                     irl_engine=irl_engine,
                 )
-                status = irl_engine.exec_text(req.get("rule_text", ""), cb, rei)
+                status = irl_engine.exec_text(
+                    req.get("rule_text", ""), cb, rei, params=_rule_input_params(req.get("params") or [])
+                )
                 self._send_json(
                     200,
                     {

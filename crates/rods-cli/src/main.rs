@@ -999,7 +999,7 @@ async fn cmd_iget(args: &[String]) -> Result<()> {
             Ok(hex::encode(hasher.finalize()))
         })
         .await??;
-        if actual_sha != sha256_hex(&expected_sha) {
+        if actual_sha != normalize_sha256(&expected_sha) {
             bail!("checksum mismatch: expected {expected_sha}, got {actual_sha}");
         }
     }
@@ -2054,16 +2054,20 @@ async fn cmd_iquota(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Normalise a catalog checksum to lowercase hex SHA-256. Objects written over the iRODS
-/// protocol carry the iRODS form `sha2:<base64>`; rods-cli itself records plain hex.
-fn sha256_hex(checksum: &str) -> String {
+/// Catalog checksums are hex SHA-256 or iRODS-style `sha2:<base64>` (what Yoda's
+/// msiDataObjChksum stores); compare them as lowercase hex.
+fn normalize_sha256(sum: &str) -> String {
     use base64::Engine as _;
-    if let Some(b64) = checksum.strip_prefix("sha2:") {
-        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64) {
+    if let Some(b64) = sum.strip_prefix("sha2:") {
+        if let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
             return hex::encode(raw);
         }
     }
-    checksum.to_ascii_lowercase()
+    sum.trim().to_ascii_lowercase()
+}
+
+fn replica_sums(obj: &rods_core::DataObjectInfo) -> Vec<String> {
+    obj.replicas.iter().filter_map(|r| r.checksum.as_deref()).map(normalize_sha256).collect()
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
@@ -2080,21 +2084,284 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Options shared by every step of an `irsync` run.
+struct RsyncOpts {
+    recursive: bool,
+    resource: Option<String>,
+    threads: Option<String>,
+}
+
+async fn list_collection_opt(
+    client: &Client,
+    sess: &SessionFile,
+    path: &str,
+) -> Option<ListCollectionResponse> {
+    let resp = client
+        .get(format!("{}/v1/collections/list", sess.endpoint))
+        .bearer_auth(&sess.token)
+        .query(&[("path", path)])
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let listing: ListCollectionResponse = resp.json().await.ok()?;
+    // Some servers answer a data object path with an empty listing of the parent;
+    // only accept a listing of exactly this collection.
+    (listing.path.trim_end_matches('/') == path.trim_end_matches('/')).then_some(listing)
+}
+
+/// Checksum of the remote data object at `logical`, if it exists.
+async fn remote_object_checksums(
+    client: &Client,
+    sess: &SessionFile,
+    logical: &str,
+) -> Option<Vec<String>> {
+    let (coll, name) = logical.rsplit_once('/')?;
+    let coll_path = if coll.is_empty() { "/" } else { coll };
+    let listing = list_collection_opt(client, sess, coll_path).await?;
+    let obj = listing.objects.into_iter().find(|o| o.name == name)?;
+    Some(replica_sums(&obj))
+}
+
+fn rsync_transfer_args(opts: &RsyncOpts, force: bool) -> Vec<String> {
+    let mut a = Vec::new();
+    if force {
+        a.push("-f".to_string());
+    }
+    if let Some(r) = &opts.resource {
+        a.push("-R".into());
+        a.push(r.clone());
+    }
+    if let Some(n) = &opts.threads {
+        a.push("-N".into());
+        a.push(n.clone());
+    }
+    a
+}
+
+/// Copy one data object iRODS -> iRODS unless the target already has the same checksum.
+async fn rsync_remote_object(
+    src: &str,
+    src_checksums: &[String],
+    dst: &str,
+    dst_checksums: Option<&[String]>,
+    opts: &RsyncOpts,
+) -> Result<()> {
+    if let Some(dst_sums) = dst_checksums {
+        if src_checksums.iter().any(|s| dst_sums.contains(s)) {
+            return Ok(());
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!(
+        "rods_irsync_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let tmp_str = tmp.to_string_lossy().into_owned();
+    // iget verifies the catalog checksum of the source, which is what -K asks for.
+    let got = cmd_iget(&["-f".into(), src.to_string(), tmp_str.clone()]).await;
+    if let Err(e) = got {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    let mut put_args = rsync_transfer_args(opts, dst_checksums.is_some());
+    put_args.push(tmp_str);
+    put_args.push(dst.to_string());
+    let put = cmd_iput(&put_args).await;
+    let _ = fs::remove_file(&tmp);
+    put
+}
+
+async fn ensure_collection(client: &Client, sess: &SessionFile, path: &str) -> Result<()> {
+    if list_collection_opt(client, sess, path).await.is_some() {
+        return Ok(());
+    }
+    check_resp(
+        client
+            .post(format!("{}/v1/collections", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .json(&CreateCollectionRequest {
+                path: path.to_string(),
+                parents: true,
+            })
+            .send()
+            .await?,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn rsync_remote_coll(
+    client: &Client,
+    sess: &SessionFile,
+    src: &str,
+    src_listing: ListCollectionResponse,
+    dst: &str,
+    opts: &RsyncOpts,
+) -> Result<()> {
+    ensure_collection(client, sess, dst).await?;
+    let dst_listing = list_collection_opt(client, sess, dst).await;
+    for obj in src_listing.objects {
+        let dst_sums: Option<Vec<String>> = dst_listing.as_ref().and_then(|l| {
+            l.objects
+                .iter()
+                .find(|o| o.name == obj.name)
+                .map(replica_sums)
+        });
+        let src_sums = replica_sums(&obj);
+        rsync_remote_object(
+            &format!("{src}/{}", obj.name),
+            &src_sums,
+            &format!("{dst}/{}", obj.name),
+            dst_sums.as_deref(),
+            opts,
+        )
+        .await?;
+    }
+    for sub in src_listing.subcollections {
+        let name = sub.rsplit('/').next().unwrap_or(&sub).to_string();
+        let sub_src = format!("{src}/{name}");
+        let Some(listing) = list_collection_opt(client, sess, &sub_src).await else {
+            bail!("cannot list collection {sub_src}");
+        };
+        Box::pin(rsync_remote_coll(
+            client,
+            sess,
+            &sub_src,
+            listing,
+            &format!("{dst}/{name}"),
+            opts,
+        ))
+        .await?;
+    }
+    Ok(())
+}
+
+async fn rsync_local_to_remote(
+    client: &Client,
+    sess: &SessionFile,
+    local: &Path,
+    remote: &str,
+    opts: &RsyncOpts,
+) -> Result<()> {
+    if local.is_dir() {
+        if !opts.recursive {
+            bail!("irsync: {} is a directory; use -r", local.display());
+        }
+        ensure_collection(client, sess, remote).await?;
+        let mut entries: Vec<_> = fs::read_dir(local)?.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            Box::pin(rsync_local_to_remote(
+                client,
+                sess,
+                &e.path(),
+                &format!("{remote}/{name}"),
+                opts,
+            ))
+            .await?;
+        }
+        return Ok(());
+    }
+    if !local.is_file() {
+        bail!("irsync local source must be an existing file or directory: {}", local.display());
+    }
+    let local_hash = sha256_file(local)?;
+    let existing = remote_object_checksums(client, sess, remote).await;
+    if let Some(sums) = &existing {
+        if sums.iter().any(|s| s == &local_hash) {
+            return Ok(());
+        }
+    }
+    let mut put_args = rsync_transfer_args(opts, true);
+    put_args.push(local.to_string_lossy().into_owned());
+    put_args.push(remote.to_string());
+    cmd_iput(&put_args).await
+}
+
+async fn rsync_remote_to_local(
+    client: &Client,
+    sess: &SessionFile,
+    remote: &str,
+    local: &Path,
+    opts: &RsyncOpts,
+) -> Result<()> {
+    if let Some(listing) = list_collection_opt(client, sess, remote).await {
+        if !opts.recursive {
+            bail!("irsync: {remote} is a collection; use -r");
+        }
+        fs::create_dir_all(local)?;
+        for obj in listing.objects {
+            let sums = replica_sums(&obj);
+            let lp = local.join(&obj.name);
+            if lp.is_file() && sums.contains(&sha256_file(&lp)?) {
+                continue;
+            }
+            cmd_iget(&[
+                "-f".into(),
+                format!("{remote}/{}", obj.name),
+                lp.to_string_lossy().into_owned(),
+            ])
+            .await?;
+        }
+        for sub in listing.subcollections {
+            let name = sub.rsplit('/').next().unwrap_or(&sub).to_string();
+            Box::pin(rsync_remote_to_local(
+                client,
+                sess,
+                &format!("{remote}/{name}"),
+                &local.join(&name),
+                opts,
+            ))
+            .await?;
+        }
+        return Ok(());
+    }
+    if local.is_file() {
+        if let Some(sums) = remote_object_checksums(client, sess, remote).await {
+            if sums.contains(&sha256_file(local)?) {
+                return Ok(());
+            }
+        }
+    }
+    cmd_iget(&["-f".into(), remote.to_string(), local.to_string_lossy().into_owned()]).await
+}
+
 async fn cmd_irsync(args: &[String]) -> Result<()> {
-    let mut resource: Option<String> = None;
+    let mut opts = RsyncOpts {
+        recursive: false,
+        resource: None,
+        threads: None,
+    };
     let mut pos: Vec<String> = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let a = args[i].as_str();
+        match a {
             "-R" | "--resource" if i + 1 < args.len() => {
-                resource = Some(args[i + 1].clone());
+                opts.resource = Some(args[i + 1].clone());
                 i += 2;
             }
-            // Options that take a value (threads, age, ...); the value is not a path.
-            "-N" | "--age" if i + 1 < args.len() => {
+            "-N" if i + 1 < args.len() => {
+                opts.threads = Some(args[i + 1].clone());
                 i += 2;
             }
-            other if other.starts_with('-') => {
+            // Options with a value that irsync accepts but rods-cli does not use.
+            "-X" | "--age" if i + 1 < args.len() => {
+                i += 2;
+            }
+            other if other.starts_with('-') && other.len() > 1 => {
+                // Combined short flags such as -rK, -rKv; only -r changes behavior.
+                // -K is always honored: iget verifies the catalog checksum.
+                if !other.starts_with("--") && other[1..].contains('r') {
+                    opts.recursive = true;
+                }
                 i += 1;
             }
             other => {
@@ -2104,198 +2371,49 @@ async fn cmd_irsync(args: &[String]) -> Result<()> {
         }
     }
     if pos.len() < 2 {
-        bail!("usage: irsync [-r] [-R resource] <src | i:src> <dst | i:dst>");
+        bail!("usage: irsync [-rK] [-R resource] [-N threads] <src | i:src> <dst | i:dst>");
     }
     let sess = load_session()?;
     let client = http_client();
+    let trim = |p: &str| -> String {
+        let t = p.trim_end_matches('/');
+        if t.is_empty() { "/".to_string() } else { t.to_string() }
+    };
     let src = &pos[0];
     let dst = &pos[1];
 
     match (src.strip_prefix("i:"), dst.strip_prefix("i:")) {
         (None, Some(remote_dst)) => {
-            // Local file -> iRODS (skip upload if SHA-256 matches existing remote replica)
-            let local_path = Path::new(src);
-            if !local_path.is_file() {
-                bail!("irsync local source must be an existing file: {src}");
-            }
-            let local_hash = sha256_file(local_path)?;
-            let remote_logical = resolve_logical_path(remote_dst, &sess);
-            if let Some((coll, name)) = remote_logical.rsplit_once('/') {
-                let coll_path = if coll.is_empty() { "/" } else { coll };
-                if let Ok(resp) = client
-                    .get(format!("{}/v1/collections/list", sess.endpoint))
-                    .bearer_auth(&sess.token)
-                    .query(&[("path", coll_path)])
-                    .send()
-                    .await
-                {
-                    if let Ok(listing) = resp.json::<ListCollectionResponse>().await {
-                        if let Some(obj) = listing.objects.into_iter().find(|o| o.name == name) {
-                            if obj
-                                .replicas
-                                .iter()
-                                .any(|r| r.checksum.as_deref().map(sha256_hex).as_deref() == Some(local_hash.as_str()))
-                            {
-                                println!("Up-to-date (checksum match): {remote_logical}");
-                                return Ok(());
-                            }
-                        }
-                    }
-                }
-            }
-            let mut put_args = vec!["-f".to_string()];
-            if let Some(r) = resource {
-                put_args.push("-R".into());
-                put_args.push(r);
-            }
-            put_args.push(src.clone());
-            put_args.push(remote_logical);
-            cmd_iput(&put_args).await
+            let remote = trim(&resolve_logical_path(remote_dst, &sess));
+            rsync_local_to_remote(&client, &sess, Path::new(&trim(src)), &remote, &opts).await
         }
         (Some(remote_src), None) => {
-            // iRODS -> Local file (skip download if local SHA-256 matches remote replica)
-            let remote_logical = resolve_logical_path(remote_src, &sess);
-            let local_path = Path::new(dst);
-            if local_path.is_file() {
-                let local_hash = sha256_file(local_path)?;
-                if let Some((coll, name)) = remote_logical.rsplit_once('/') {
-                    let coll_path = if coll.is_empty() { "/" } else { coll };
-                    if let Ok(resp) = client
-                        .get(format!("{}/v1/collections/list", sess.endpoint))
-                        .bearer_auth(&sess.token)
-                        .query(&[("path", coll_path)])
-                        .send()
-                        .await
-                    {
-                        if let Ok(listing) = resp.json::<ListCollectionResponse>().await {
-                            if let Some(obj) = listing.objects.into_iter().find(|o| o.name == name)
-                            {
-                                if obj
-                                    .replicas
-                                    .iter()
-                                    .any(|r| r.checksum.as_deref().map(sha256_hex).as_deref() == Some(local_hash.as_str()))
-                                {
-                                    println!("Up-to-date (checksum match): {dst}");
-                                    return Ok(());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            cmd_iget(&[remote_logical, dst.clone()]).await
+            let remote = trim(&resolve_logical_path(remote_src, &sess));
+            rsync_remote_to_local(&client, &sess, &remote, Path::new(&trim(dst)), &opts).await
         }
         (Some(r_src), Some(r_dst)) => {
-            // iRODS -> iRODS. A collection source is synchronised recursively: its
-            // contents end up directly under the target collection (like iRODS irsync -r).
-            let src_logical = resolve_logical_path(r_src.trim_end_matches('/'), &sess);
-            let dst_logical = resolve_logical_path(r_dst.trim_end_matches('/'), &sess);
-            if list_collection_opt(&client, &sess, &src_logical).await?.is_some() {
-                return Box::pin(irsync_collection(
-                    &client,
-                    &sess,
-                    &src_logical,
-                    &dst_logical,
-                    resource.as_deref(),
-                ))
-                .await;
+            let s = trim(&resolve_logical_path(r_src, &sess));
+            let d = trim(&resolve_logical_path(r_dst, &sess));
+            if let Some(listing) = list_collection_opt(&client, &sess, &s).await {
+                if !opts.recursive {
+                    bail!("irsync: {s} is a collection; use -r");
+                }
+                return rsync_remote_coll(&client, &sess, &s, listing, &d, &opts).await;
             }
-            let mut cp_args = Vec::new();
-            if let Some(r) = resource {
-                cp_args.push("-R".into());
-                cp_args.push(r);
-            }
-            cp_args.push(r_src.to_string());
-            cp_args.push(r_dst.to_string());
-            cmd_icp(&cp_args).await
+            let src_sums = remote_object_checksums(&client, &sess, &s)
+                .await
+                .ok_or_else(|| anyhow!("data object not found: {s}"))?;
+            // Target may be an existing collection: copy into it under the same name.
+            let d = if list_collection_opt(&client, &sess, &d).await.is_some() {
+                format!("{d}/{}", s.rsplit('/').next().unwrap_or(&s))
+            } else {
+                d
+            };
+            let dst_sums = remote_object_checksums(&client, &sess, &d).await;
+            rsync_remote_object(&s, &src_sums, &d, dst_sums.as_deref(), &opts).await
         }
         (None, None) => bail!("irsync requires at least one iRODS path prefixed with 'i:'"),
     }
-}
-
-/// List a collection, or None if it does not exist (or is not a collection).
-async fn list_collection_opt(
-    client: &Client,
-    sess: &SessionFile,
-    path: &str,
-) -> Result<Option<ListCollectionResponse>> {
-    let resp = client
-        .get(format!("{}/v1/collections/list", sess.endpoint))
-        .bearer_auth(&sess.token)
-        .query(&[("path", path)])
-        .send()
-        .await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
-    let resp = check_resp(resp).await?;
-    Ok(Some(resp.json().await?))
-}
-
-/// Recursively copy the contents of collection `src` into collection `dst`, skipping
-/// data objects whose checksum already matches.
-async fn irsync_collection(
-    client: &Client,
-    sess: &SessionFile,
-    src: &str,
-    dst: &str,
-    resource: Option<&str>,
-) -> Result<()> {
-    let listing = list_collection_opt(client, sess, src)
-        .await?
-        .with_context(|| format!("irsync: source collection not found: {src}"))?;
-    let existing = match list_collection_opt(client, sess, dst).await? {
-        Some(l) => l,
-        None => {
-            cmd_imkdir(&["-p".to_string(), dst.to_string()]).await?;
-            list_collection_opt(client, sess, dst)
-                .await?
-                .with_context(|| format!("irsync: cannot create {dst}"))?
-        }
-    };
-    for obj in &listing.objects {
-        let src_sums: Vec<String> =
-            obj.replicas.iter().filter_map(|r| r.checksum.as_deref().map(sha256_hex)).collect();
-        if let Some(d) = existing.objects.iter().find(|o| o.name == obj.name) {
-            if !src_sums.is_empty()
-                && d.replicas
-                    .iter()
-                    .any(|r| r.checksum.as_deref().is_some_and(|c| src_sums.contains(&sha256_hex(c))))
-            {
-                continue;
-            }
-            // Different content: replace the target object.
-            check_resp(
-                client
-                    .delete(format!("{}/v1/objects", sess.endpoint))
-                    .bearer_auth(&sess.token)
-                    .query(&[("path", format!("{dst}/{}", obj.name).as_str())])
-                    .send()
-                    .await?,
-            )
-            .await?;
-        }
-        let mut cp_args = Vec::new();
-        if let Some(r) = resource {
-            cp_args.push("-R".to_string());
-            cp_args.push(r.to_string());
-        }
-        cp_args.push(format!("{src}/{}", obj.name));
-        cp_args.push(format!("{dst}/{}", obj.name));
-        cmd_icp(&cp_args).await?;
-    }
-    for sub in &listing.subcollections {
-        let name = sub.rsplit('/').next().unwrap_or(sub);
-        Box::pin(irsync_collection(
-            client,
-            sess,
-            sub,
-            &format!("{dst}/{name}"),
-            resource,
-        ))
-        .await?;
-    }
-    Ok(())
 }
 
 async fn print_tree_recursive(

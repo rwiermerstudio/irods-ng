@@ -411,6 +411,27 @@ async fn run_migrations_and_bootstrap(
         });
     }
 
+    // The built-in `public` group, with every existing user of the zone as member
+    // (migration 0008 adds users created later).
+    sqlx::query(
+        "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
+         VALUES ($1, $2, 'public', 'group', nextval('rods_legacy_id_seq')) \
+         ON CONFLICT (zone_id, name) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(zone_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO principal_memberships (group_id, member_id) \
+         SELECT g.principal_id, u.principal_id FROM principals g JOIN principals u ON u.zone_id = g.zone_id \
+         WHERE g.zone_id = $1 AND g.name = 'public' AND g.kind = 'group' AND u.kind <> 'group' \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(zone_id)
+    .execute(pool)
+    .await?;
+
     Ok(())
 }
 

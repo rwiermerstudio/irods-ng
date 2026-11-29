@@ -446,3 +446,14 @@ mod xml_ref_tests {
         assert_eq!(xml_all_tags("<a><b>x &gt; y</b><b>&#10;</b></a>", "b"), vec!["x > y".to_string(), "\n".to_string()]);
     }
 }
+
+#[cfg(test)]
+mod xml_genquery_cond_tests {
+    use super::*;
+
+    #[test]
+    fn escaped_genquery_operators_survive() {
+        let xml = "<InxValPair_PI><iiLen>1</iiLen><inx>203</inx><svalue>&lt;&gt; 'rodsgroup'</svalue></InxValPair_PI>";
+        assert_eq!(xml_inx_val_pair(xml), vec![(203, "<> 'rodsgroup'".to_string())]);
+    }
+}

@@ -31,7 +31,13 @@ async fn verify_native_response(
     let (Some(challenge), Some(response)) = (conn.challenge.take(), response) else {
         return Ok(false);
     };
-    crate::pam_temp::verify(&state.pool, &state.pam_temp_key, principal, &challenge, &response).await
+    let matched =
+        crate::pam_temp::verify(&state.pool, &state.pam_temp_key, principal, &challenge, &response).await?;
+    let ok = matched.is_some();
+    conn.auth_passwords.extend(matched);
+    // The client signature is the hex of the first 16 challenge bytes (clientLogin.cpp).
+    conn.client_signature = hex::encode(&challenge[..16]);
+    Ok(ok)
 }
 
 pub(super) async fn handle_pam_auth(
@@ -96,6 +102,7 @@ pub(super) async fn handle_pam_auth(
     }
 
     conn.pam_authenticated = true;
+    conn.auth_passwords.push(password.clone());
     let temp_pw = issue_temp_password(state, &principal).await?;
 
     if conn.native_prot {
@@ -200,6 +207,7 @@ pub(super) async fn handle_auth_plugin_json(
                 return Ok(());
             }
             conn.pam_authenticated = true;
+            conn.auth_passwords.push(password.to_string());
             conn.client_user = user.clone();
             conn.client_zone = zone.clone();
             conn.claims = Some(SessionClaims {
@@ -248,6 +256,7 @@ pub(super) async fn handle_auth_plugin_json(
             return Ok(());
         }
         conn.pam_authenticated = true;
+        conn.auth_passwords.push(password.clone());
         let temp_pw = issue_temp_password(state, &principal).await?;
         serde_json::json!({
             "user_name": user,

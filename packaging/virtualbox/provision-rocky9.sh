@@ -813,6 +813,10 @@ for c in schemas terms licenses file_formats templates; do
   HOME="$ADMIN_HOME" /usr/local/bin/ichmod -r read public "/$RODS_ZONE/yoda/$c" >/dev/null
 done
 HOME="$ADMIN_HOME" /usr/local/bin/ichmod -r own priv-admin "/$RODS_ZONE/yoda/file_formats" >/dev/null
+# As on a stock iRODS zone, everyone may list the zone and home collections. The Yoda portal's
+# Research and Vault pages start at /<zone>/home and report "path not accessible" otherwise.
+HOME="$ADMIN_HOME" /usr/local/bin/ichmod read public "/$RODS_ZONE" >/dev/null
+HOME="$ADMIN_HOME" /usr/local/bin/ichmod read public "/$RODS_ZONE/home" >/dev/null
 # Yoda group homes inherit ACLs (uuPostSudoGroupAdd); converge installs made before irods-ng
 # applied msiSudoObjAclSet("recursive", "inherit", ...).
 for g in $(HOME="$ADMIN_HOME" /usr/local/bin/iadmin lg | awk '{print $1}' | grep -E '^(research|datamanager)-'); do

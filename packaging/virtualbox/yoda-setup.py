@@ -343,9 +343,9 @@ def bootstrap(sess: iRODSSession, zone: str, ruleset_dir: str, resource: str, ad
     for name in names:
         sync_dir(sess, os.path.join(schemas_root, name), f"{yoda}/schemas/{name}", resource)
         set_coll_avu(sess, f"{yoda}/schemas/{name}", "org_schema_user_selectable",
-                     "true" if name in SCHEMAS_ACTIVE else "false")
+                     "True" if name in SCHEMAS_ACTIVE else "False")
     sync_dir(sess, os.path.join(schemas_root, default_schema), f"{yoda}/schemas/default", resource)
-    set_coll_avu(sess, f"{yoda}/schemas/default", "org_schema_user_selectable", "true")
+    set_coll_avu(sess, f"{yoda}/schemas/default", "org_schema_user_selectable", "True")
 
     # 4. Terms, licenses, preservable file format lists, landing page templates
     for sub in ("terms", "licenses", "file_formats", "templates"):

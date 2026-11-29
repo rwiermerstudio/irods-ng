@@ -164,6 +164,10 @@ def main() -> int:
     # --- Group manager -----------------------------------------------------------------------
     check("group manager: group_data lists research group",
           lambda: _assert(any(g.get("name") == group for g in _groups(researcher)), f"{group} not in group_data"))
+    def _schemas() -> None:
+        res = (ga or researcher).api("schema_get_schemas", {})["data"]
+        _assert("default-3" in res.get("schemas", []), f"default-3 not selectable at group create: {res}")
+    check("group manager: metadata schemas selectable", _schemas)
     if ga:
         tmp_group = f"research-smoke-tmp-{run_id}".lower()
 
@@ -177,6 +181,15 @@ def main() -> int:
         check("group manager: create and delete a research group", _create_delete_group)
 
     # --- Research space ----------------------------------------------------------------------
+    def _research_root() -> None:
+        # What the portal's Research page loads first.
+        researcher.api("research_collection_details", {"path": f"/{ZONE}/home"})
+        res = researcher.api("browse_folder", {"coll": f"/{ZONE}/home", "offset": 0, "limit": 200,
+                                               "sort_order": "asc", "sort_on": "name", "space": "Space.RESEARCH"})
+        names = [i.get("name") for i in res["data"]["items"]]
+        _assert("research-initial" in names and group.split("/")[-1] in names,
+                f"research workspaces not listed for {args.user}: {names}")
+    check("research: workspace list on the Research page", _research_root)
     check("research: browse group folder", lambda: researcher.api("browse_folder", {"coll": research}))
     check("research: create folder", lambda: researcher.api(
         "research_folder_add", {"coll": research, "new_folder_name": folder_name}))

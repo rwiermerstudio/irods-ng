@@ -742,12 +742,12 @@ pub async fn internal_msi(
                 data_size: data.len() as i64,
                 ..Default::default()
             };
-            let st = state.clone();
-            tokio::spawn(async move {
-                st.pep
-                    .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
-                    .await;
-            });
+            // As on iRODS, the post-PEP (Yoda's metadata ingest, license AVUs, ...)
+            // completes before the write returns to the calling rule.
+            state
+                .pep
+                .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
+                .await;
             Ok(Json(InternalMsiResp {
                 status: 0,
                 data: serde_json::json!({ "bytes_written": data.len() }),

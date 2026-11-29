@@ -144,7 +144,7 @@ pub(super) async fn handle_data_obj_put(
     }
 
     if inp.kvp.contains_key("dataIncluded") {
-        let n = write_fd(state, conn, fd, bs).await?;
+        let n = write_fd(state, conn, fd, bytes::Bytes::copy_from_slice(bs)).await?;
         if n < 0 {
             let _ = close_data_obj(state, conn, fd).await;
             write_api_err(stream, conn, n, "write failed").await?;

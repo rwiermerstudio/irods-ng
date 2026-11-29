@@ -91,7 +91,7 @@ def main() -> int:
             lambda: login("native", args.password, legacy),
             expect_ok=False,
         )
-        check(f"native ({tag}) random password rejected", lambda: login("native", "0" * 48, legacy), expect_ok=False)
+        check(f"native ({tag}) random password rejected", lambda: login("native", "0" * 40, legacy), expect_ok=False)
         check(
             f"native ({tag}) temp password of {args.user} rejected for {args.other_user}",
             lambda: login("native", temp, legacy, user=args.other_user),

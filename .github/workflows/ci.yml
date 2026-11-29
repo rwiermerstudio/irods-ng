@@ -333,6 +333,65 @@ jobs:
             target/yoda-e2e/run/logs/
           if-no-files-found: ignore
 
+  integration-icommands:
+    name: Integration (stock iCommands 4.3.4 and 5.1.0 on irods-ng)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rods
+          POSTGRES_PASSWORD: rods_ci_password
+          POSTGRES_DB: rods_ng_icmd
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rods -d rods_ng_icmd"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Install stock iCommands 5.1.0
+        run: |
+          wget -qO- https://packages.irods.org/irods-signing-key.asc | sudo gpg --dearmor -o /usr/share/keyrings/irods.gpg
+          echo "deb [arch=amd64 signed-by=/usr/share/keyrings/irods.gpg] https://packages.irods.org/apt/ noble main" \
+            | sudo tee /etc/apt/sources.list.d/irods.list >/dev/null
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq irods-runtime=5.1.0-0~noble irods-icommands=5.1.0-0~noble
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Start irods-ng
+        run: ./scripts/icommands/start-stack.sh "$RUNNER_TEMP/icmd" postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_icmd
+
+      - name: iCommands 5.1.0
+        run: |
+          mkdir -p ~/.irods && cp "$RUNNER_TEMP/icmd/irods_environment.json" ~/.irods/
+          ./scripts/icommands/test_icommands.sh
+
+      - name: iCommands 4.3.4 (container)
+        run: ./scripts/icommands/run-in-docker.sh "$RUNNER_TEMP/icmd"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: icommands-logs
+          path: ${{ runner.temp }}/icmd/logs/
+          if-no-files-found: ignore
+
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-24.04

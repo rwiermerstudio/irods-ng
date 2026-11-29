@@ -39,6 +39,9 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 | `0005_genquery_indexes.sql` | GenQuery1 lookup and prefix indexes |
 | `0006_irods51_gaps.sql` | iRODS 5.1 parity (coordinating resources, groupadmin, delay server, ...) |
 | `0007_pam_temp_passwords.sql` | Nonces and expiry for PAM temporary passwords |
+| `0008_public_group.sql` | The `public` group and its memberships |
+| `0009_irods_checksum.sql` | `irods_checksum()`: iRODS `sha2:` spelling for hex checksums |
+| `0010_legacy_id_defaults.sql` | Numeric `legacy_id` default and backfill on every catalog table |
 
 ## Security model
 

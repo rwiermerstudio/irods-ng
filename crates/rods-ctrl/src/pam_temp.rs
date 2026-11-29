@@ -28,6 +28,11 @@ pub const DEFAULT_TTL_SECS: i64 = 1_209_600;
 pub const CHALLENGE_LEN: usize = 64;
 /// `MAX_PASSWORD_LEN` in iRODS `authenticate.h`.
 const MAX_PASSWORD_LEN: usize = 50;
+/// MAC bytes in a temporary password (hex-encoded, so twice as many characters).
+const TEMP_PASSWORD_BYTES: usize = 20;
+/// Longest password `obfSavePw` (iinit, .irodsA) accepts.
+const OBF_SAVE_MAX_LEN: usize = MAX_PASSWORD_LEN - 8;
+const _: () = assert!(TEMP_PASSWORD_BYTES * 2 <= OBF_SAVE_MAX_LEN);
 /// `RESPONSE_LEN` in iRODS `authenticate.h` (one MD5 digest).
 pub const RESPONSE_LEN: usize = 16;
 /// Upper bound on live temporary passwords checked per native login.
@@ -35,8 +40,9 @@ const MAX_CANDIDATES: i64 = 64;
 
 const DOMAIN: &[u8] = b"irods-ng/pam-temp-password/v1\0";
 
-/// Derive the temporary password for one issued nonce. 48 hex chars, below
-/// `MAX_PASSWORD_LEN` so clients never truncate it.
+/// Derive the temporary password for one issued nonce: 40 hex chars (a 160-bit MAC).
+/// The iCommands store the password with `obfSavePw`, which rejects anything longer than
+/// `MAX_PASSWORD_LEN - 8` (42) characters (`lib/core/src/obf.cpp`).
 pub fn derive(key: &[u8; 32], principal: &PrincipalRecord, nonce: &[u8]) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(DOMAIN);
@@ -44,7 +50,7 @@ pub fn derive(key: &[u8; 32], principal: &PrincipalRecord, nonce: &[u8]) -> Stri
     mac.update(&(nonce.len() as u32).to_be_bytes());
     mac.update(nonce);
     mac.update(principal.password_hash.as_deref().unwrap_or("").as_bytes());
-    hex::encode(&mac.finalize().into_bytes()[..24])
+    hex::encode(&mac.finalize().into_bytes()[..TEMP_PASSWORD_BYTES])
 }
 
 /// Generate a native-auth challenge the way iRODS `get64RandomBytes` does: 64 lowercase
@@ -214,8 +220,8 @@ mod tests {
         let k2 = [2u8; 32];
         let p = principal("$argon2id$a");
         let pw = derive(&k1, &p, b"n1");
-        assert_eq!(pw.len(), 48);
-        assert!(pw.len() < MAX_PASSWORD_LEN);
+        assert_eq!(pw.len(), 40);
+        assert!(pw.len() <= OBF_SAVE_MAX_LEN);
         assert_eq!(pw, derive(&k1, &p, b"n1"));
         assert_ne!(pw, derive(&k2, &p, b"n1"));
         assert_ne!(pw, derive(&k1, &p, b"n2"));

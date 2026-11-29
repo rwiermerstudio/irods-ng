@@ -35,8 +35,10 @@ const MAX_CANDIDATES: i64 = 64;
 
 const DOMAIN: &[u8] = b"irods-ng/pam-temp-password/v1\0";
 
-/// Derive the temporary password for one issued nonce. 48 hex chars, below
-/// `MAX_PASSWORD_LEN` so clients never truncate it.
+/// Derive the temporary password for one issued nonce. 40 hex chars: below
+/// `MAX_PASSWORD_LEN` so clients never truncate it, and within the
+/// `MAX_PASSWORD_LEN - 8` (42) that iCommands' `obfSavePw` accepts, so `iinit` can cache
+/// it in `.irodsA` (48 chars failed with `PASSWORD_EXCEEDS_MAX_SIZE`).
 pub fn derive(key: &[u8; 32], principal: &PrincipalRecord, nonce: &[u8]) -> String {
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(DOMAIN);
@@ -44,7 +46,7 @@ pub fn derive(key: &[u8; 32], principal: &PrincipalRecord, nonce: &[u8]) -> Stri
     mac.update(&(nonce.len() as u32).to_be_bytes());
     mac.update(nonce);
     mac.update(principal.password_hash.as_deref().unwrap_or("").as_bytes());
-    hex::encode(&mac.finalize().into_bytes()[..24])
+    hex::encode(&mac.finalize().into_bytes()[..20])
 }
 
 /// Generate a native-auth challenge the way iRODS `get64RandomBytes` does: 64 lowercase
@@ -214,8 +216,8 @@ mod tests {
         let k2 = [2u8; 32];
         let p = principal("$argon2id$a");
         let pw = derive(&k1, &p, b"n1");
-        assert_eq!(pw.len(), 48);
-        assert!(pw.len() < MAX_PASSWORD_LEN);
+        assert_eq!(pw.len(), 40);
+        assert!(pw.len() <= MAX_PASSWORD_LEN - 8);
         assert_eq!(pw, derive(&k1, &p, b"n1"));
         assert_ne!(pw, derive(&k2, &p, b"n1"));
         assert_ne!(pw, derive(&k1, &p, b"n2"));

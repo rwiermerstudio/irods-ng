@@ -51,8 +51,6 @@ impl ReplicaLoc {
 pub(crate) struct Written {
     pub bytes: u64,
     pub sha256_hex: String,
-    /// The mover's signed commit receipt.
-    pub signed_receipt: String,
 }
 
 impl Written {

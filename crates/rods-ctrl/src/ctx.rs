@@ -72,6 +72,24 @@ pub(crate) enum PepRescName {
     Actual,
 }
 
+/// Which resource a new replica goes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeafPick {
+    /// Resolve the requested resource through the composable hierarchy (`resc`).
+    Hierarchy,
+    /// The requested resource if it has a mover, else the first `up` one by name.
+    FirstUp,
+}
+
+/// How a replica checksum is written to the catalog.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChecksumForm {
+    /// Lowercase hex sha256.
+    Hex,
+    /// iRODS `sha2:<base64>`.
+    Irods,
+}
+
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -112,6 +130,8 @@ pub(crate) struct Profile {
     /// A finished write fires `acPostProcForPut` before `pep_resource_modified_post`.
     pub put_post_pep: bool,
     pub pep_resc_name: PepRescName,
+    pub leaf: LeafPick,
+    pub checksum_form: ChecksumForm,
 }
 
 impl Profile {
@@ -136,6 +156,8 @@ impl Profile {
         rename_into_existing_coll: true,
         put_post_pep: false,
         pep_resc_name: PepRescName::Actual,
+        leaf: LeafPick::Hierarchy,
+        checksum_form: ChecksumForm::Hex,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -159,6 +181,8 @@ impl Profile {
         rename_into_existing_coll: false,
         put_post_pep: true,
         pep_resc_name: PepRescName::Requested,
+        leaf: LeafPick::FirstUp,
+        checksum_form: ChecksumForm::Irods,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -182,6 +206,8 @@ impl Profile {
         rename_into_existing_coll: false,
         put_post_pep: false,
         pep_resc_name: PepRescName::Actual,
+        leaf: LeafPick::FirstUp,
+        checksum_form: ChecksumForm::Irods,
     };
 }
 
@@ -350,6 +376,11 @@ mod tests {
         assert_eq!(
             (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),
             (PepRescName::Actual, PepRescName::Requested, PepRescName::Actual)
+        );
+        assert_eq!((h.leaf, w.leaf, i.leaf), (LeafPick::Hierarchy, LeafPick::FirstUp, LeafPick::FirstUp));
+        assert_eq!(
+            (h.checksum_form, w.checksum_form, i.checksum_form),
+            (ChecksumForm::Hex, ChecksumForm::Irods, ChecksumForm::Irods)
         );
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));

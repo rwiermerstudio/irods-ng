@@ -53,6 +53,8 @@ pub(crate) struct Env {
     pub(crate) state: AppState,
     /// The same mover as `state.mover`, for seeding and inspecting replica files.
     pub(crate) mover: Arc<FakeMover>,
+    /// Signs commit receipts as a mover would (`state.mover_vk` verifies them).
+    mover_sk: ed25519_dalek::SigningKey,
     admin: HeaderMap,
     alice: HeaderMap,
     audit_file: PathBuf,
@@ -81,10 +83,11 @@ pub(crate) async fn env(pool: PgPool) -> Env {
     })
     .expect("audit");
     let mover = Arc::new(FakeMover::default());
+    let mover_sk = rods_core::generate_signing_key();
     let state = AppState {
         pool,
         ctrl_vk: ctrl_sk.verifying_key(),
-        mover_vk: rods_core::generate_signing_key().verifying_key(),
+        mover_vk: mover_sk.verifying_key(),
         mover: mover.clone(),
         zone_name: ZONE.to_string(),
         internal_secret: None,
@@ -113,7 +116,7 @@ pub(crate) async fn env(pool: PgPool) -> Env {
     .await
     .expect("create alice");
     let alice = bearer(&state, ALICE).await;
-    Env { state, mover, admin, alice, audit_file }
+    Env { state, mover, mover_sk, admin, alice, audit_file }
 }
 
 async fn bearer(state: &AppState, user: &str) -> HeaderMap {
@@ -870,7 +873,6 @@ async fn internal_write_read_copy_and_checksum(pool: PgPool) {
     assert_eq!(d["checksum"], crate::mover::Written {
         bytes: 5,
         sha256_hex: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"data!")),
-        signed_receipt: String::new(),
     }
     .irods_checksum());
 
@@ -928,4 +930,129 @@ async fn wire_create_write_close_read(pool: PgPool) {
     let r = w.call(DATA_OBJ_CLOSE_AN, &opened(fd, 0)).await;
     assert_eq!(r.int_info, SYS_INTERNAL_ERR);
     assert!(good_replicas(&e.state.pool, &path).await.is_empty());
+}
+
+// ---------------------------------------------------------------------------------------
+// HTTP upload and copy on the write lifecycle
+// ---------------------------------------------------------------------------------------
+
+/// `initiate_upload`, the client's bytes to the (fake) mover, a signed receipt and
+/// `complete_upload`. Returns the new replica's id.
+async fn http_put(e: &Env, path: &str, data: &[u8], force: bool) -> Result<Uuid, ApiErrorT> {
+    let Json(up) = crate::initiate_upload(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(rods_core::InitiateUploadRequest {
+            logical_path: path.into(),
+            resource_name: None,
+            size_bytes: data.len() as u64,
+            force,
+        }),
+    )
+    .await?;
+    e.mover.put(&fake_loc(up.replica_id), data);
+    let receipt = rods_core::CommitReceipt {
+        replica_id: up.replica_id,
+        physical_path: String::new(),
+        bytes_written: data.len() as u64,
+        sha256: hex::encode(<sha2::Sha256 as sha2::Digest>::digest(data)),
+        exp: chrono::Utc::now().timestamp() + 60,
+    };
+    let signed_receipt = rods_core::sign_payload(&receipt, &e.mover_sk).unwrap();
+    crate::complete_upload(State(e.state.clone()), e.admin.clone(), Json(rods_core::CompleteUploadRequest { signed_receipt }))
+        .await?;
+    Ok(up.replica_id)
+}
+
+type ApiErrorT = crate::ApiError;
+
+async fn replica_statuses(pool: &PgPool, path: &str) -> Vec<(i32, rods_core::ReplicaStatus)> {
+    sqlx::query_as(
+        "SELECT r.replica_num, r.status FROM replicas r JOIN data_objects d ON d.object_id = r.object_id \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path || '/' || d.name = $1 ORDER BY r.replica_num",
+    )
+    .bind(path)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_upload_new_and_overwrite(pool: PgPool) {
+    use rods_core::ReplicaStatus::*;
+    let e = env(pool).await;
+    register(&e, &format!("{HOME}/seed.txt")).await; // a resource for new replicas
+    let path = format!("{HOME}/up.txt");
+
+    let first = http_put(&e, &path, b"hello", false).await.expect("upload");
+    let (checksum, physical): (Option<String>, String) =
+        sqlx::query_as("SELECT checksum, physical_path FROM replicas WHERE replica_id = $1")
+            .bind(first)
+            .fetch_one(&e.state.pool)
+            .await
+            .unwrap();
+    // The HTTP API stores hex checksums and zone-prefixed physical paths (Profile::HTTP).
+    assert_eq!(checksum.unwrap(), hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"hello")));
+    assert_eq!(physical, format!("{}/up.txt", HOME.trim_start_matches('/')));
+    assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Good)]);
+    let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events WHERE topic = 'object.put'")
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(outbox, 1);
+
+    // Without force an existing object is a conflict; with it a new replica replaces the old.
+    let err = http_put(&e, &path, b"again", false).await.unwrap_err();
+    assert_eq!(err.0, StatusCode::CONFLICT, "{}", err.1);
+    http_put(&e, &path, b"again", true).await.expect("overwrite");
+    assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Stale), (1, Good)]);
+
+    // While an upload is in flight the object is locked against another one.
+    let Json(_) = crate::initiate_upload(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(rods_core::InitiateUploadRequest { logical_path: path.clone(), resource_name: None, size_bytes: 1, force: true }),
+    )
+    .await
+    .expect("initiate");
+    let err = http_put(&e, &path, b"x", true).await.unwrap_err();
+    assert_eq!(err.0, StatusCode::LOCKED, "{}", err.1);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_copy_commits_or_cleans_up(pool: PgPool) {
+    use rods_core::ReplicaStatus::*;
+    let e = env(pool).await;
+    register(&e, &format!("{HOME}/seed.txt")).await;
+    let src = format!("{HOME}/src.txt");
+    http_put(&e, &src, b"hello", false).await.expect("upload");
+    let copy = |dst: String, force: bool| {
+        let e = &e;
+        let src = src.clone();
+        async move {
+            crate::copy_object_endpoint(
+                State(e.state.clone()),
+                e.admin.clone(),
+                Json(crate::CopyObjectRequest { src_path: src, dst_path: dst, resource_name: None, force }),
+            )
+            .await
+        }
+    };
+
+    let dst = format!("{HOME}/dst.txt");
+    let Json(out) = copy(dst.clone(), false).await.expect("copy");
+    assert_eq!(out["bytes"], 5);
+    let (rid, _) = good_replicas(&e.state.pool, &dst).await[0];
+    assert_eq!(e.mover.get_id(rid).unwrap(), b"hello");
+
+    // A failed copy onto a new name leaves no object; onto an existing one (force), the old
+    // replica is good again.
+    e.mover.fail_next("copy");
+    let fresh = format!("{HOME}/fresh.txt");
+    assert_eq!(copy(fresh.clone(), false).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert!(!obj_exists(&e.state.pool, &fresh).await);
+    e.mover.fail_next("copy");
+    assert_eq!(copy(dst.clone(), true).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert_eq!(replica_statuses(&e.state.pool, &dst).await, vec![(0, Good)]);
 }

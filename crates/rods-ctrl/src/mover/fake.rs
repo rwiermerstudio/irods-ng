@@ -69,7 +69,6 @@ impl FakeMover {
         Ok(Written {
             bytes: data.len() as u64,
             sha256_hex: hex::encode(Sha256::digest(&data)),
-            signed_receipt: format!("fake-receipt:{}", loc.replica_id),
         })
     }
 }

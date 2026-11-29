@@ -21,3 +21,13 @@ pub(crate) use resolve::{resolve, Target};
 
 #[cfg(all(test, feature = "db-tests"))]
 mod tests;
+
+/// Insert an `outbox_events` row (asynchronous PEPs, auditing, tiering).
+pub(crate) async fn outbox(c: &mut sqlx::PgConnection, topic: &str, payload: serde_json::Value) -> Result<(), crate::error::OpError> {
+    sqlx::query("INSERT INTO outbox_events (topic, payload) VALUES ($1, $2)")
+        .bind(topic)
+        .bind(payload)
+        .execute(c)
+        .await?;
+    Ok(())
+}

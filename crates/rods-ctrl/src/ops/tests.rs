@@ -437,7 +437,7 @@ async fn add_resource(e: &Env, name: &str) {
 }
 
 fn wreq(path: &str, truncate: bool, parents: bool) -> WriteReq {
-    WriteReq { path: p(path), resource: None, create: true, truncate, parents, open_flags: 0 }
+    WriteReq { path: p(path), resource: None, create: true, truncate, parents, open_flags: 0, force: true, size_hint: 0 }
 }
 
 async fn replica_row(e: &Env, rid: Uuid) -> (ReplicaStatus, i64, Option<String>, String) {

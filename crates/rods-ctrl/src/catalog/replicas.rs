@@ -81,6 +81,7 @@ pub(crate) async fn set_status(c: &mut PgConnection, replica_id: Uuid, status: r
 pub(crate) struct WriteTarget {
     pub object_id: Uuid,
     pub replica_id: Uuid,
+    pub resource_id: Uuid,
     pub physical_path: String,
     pub mover_url: String,
     pub size_bytes: i64,
@@ -89,7 +90,7 @@ pub(crate) struct WriteTarget {
 
 pub(crate) async fn write_target(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<WriteTarget>, OpError> {
     Ok(sqlx::query_as(
-        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name \
+        "SELECT d.object_id, r.replica_id, r.resource_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name \
          FROM data_objects d \
          JOIN replicas r ON r.object_id = d.object_id \
          JOIN resources res ON res.resource_id = r.resource_id \
@@ -139,4 +140,92 @@ pub(crate) async fn commit(c: &mut PgConnection, replica_id: Uuid, size_bytes: i
     .execute(c)
     .await?;
     Ok(())
+}
+
+/// The next free replica number of an object (0 for its first replica).
+pub(crate) async fn next_num(c: &mut PgConnection, object_id: Uuid) -> Result<i32, OpError> {
+    Ok(sqlx::query_scalar("SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1")
+        .bind(object_id)
+        .fetch_one(c)
+        .await?)
+}
+
+/// Set the status of every replica of an object.
+pub(crate) async fn set_status_all(c: &mut PgConnection, object_id: Uuid, status: rods_core::ReplicaStatus) -> Result<(), OpError> {
+    sqlx::query("UPDATE replicas SET status = $2, modified_at = NOW() WHERE object_id = $1")
+        .bind(object_id)
+        .bind(status)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// Like [`commit`], but only for a replica that is still `intermediate`. `false` if there
+/// was none.
+pub(crate) async fn commit_intermediate(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64, checksum: &str) -> Result<bool, OpError> {
+    use rods_core::ReplicaStatus;
+    let r = sqlx::query(
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
+         WHERE replica_id = $3 AND status = $5",
+    )
+    .bind(size_bytes)
+    .bind(checksum)
+    .bind(replica_id)
+    .bind(ReplicaStatus::Good)
+    .bind(ReplicaStatus::Intermediate)
+    .execute(c)
+    .await?;
+    Ok(r.rows_affected() > 0)
+}
+
+/// Move the object's other replicas from `from` to `to`; returns how many there were.
+pub(crate) async fn set_siblings_status(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    except: Uuid,
+    from: rods_core::ReplicaStatus,
+    to: rods_core::ReplicaStatus,
+) -> Result<u64, OpError> {
+    Ok(sqlx::query(
+        "UPDATE replicas SET status = $3, modified_at = NOW() WHERE object_id = $1 AND replica_id <> $2 AND status = $4",
+    )
+    .bind(object_id)
+    .bind(except)
+    .bind(to)
+    .bind(from)
+    .execute(c)
+    .await?
+    .rows_affected())
+}
+
+/// Delete one replica row.
+pub(crate) async fn delete(c: &mut PgConnection, replica_id: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(replica_id).execute(c).await?;
+    Ok(())
+}
+
+/// An `intermediate` replica, as a write that is still in flight sees it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct InFlight {
+    pub object_id: Uuid,
+    pub resource_id: Uuid,
+    pub resc_name: String,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub coll_path: String,
+    pub name: String,
+}
+
+pub(crate) async fn in_flight(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<InFlight>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.object_id, r.resource_id, res.name AS resc_name, r.physical_path, res.mover_url, \
+                c.path AS coll_path, d.name \
+         FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         JOIN data_objects d ON d.object_id = r.object_id \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE r.replica_id = $1 AND r.status = 'intermediate'",
+    )
+    .bind(replica_id)
+    .fetch_optional(c)
+    .await?)
 }

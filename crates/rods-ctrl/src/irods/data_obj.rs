@@ -107,6 +107,7 @@ pub(super) async fn handle_obj_stat(
                 .await
                 .unwrap_or(PermissionLevel::Null)
                 < PermissionLevel::ReadMetadata
+            && !super::ticket::ticket_allows(state, conn, path, None, false, false).await?
         {
             write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
             return Ok(());
@@ -145,6 +146,7 @@ pub(super) async fn handle_obj_stat(
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < PermissionLevel::ReadMetadata
+                && !super::ticket::ticket_allows(state, conn, path, Some(oid), false, false).await?
             {
                 write_msg(stream, "RODS_API_REPLY", OBJ_PATH_DOES_NOT_EXIST, "", "", &[]).await?;
                 return Ok(());
@@ -312,6 +314,8 @@ pub(super) async fn open_data_obj(
                     .await
                     .unwrap_or(PermissionLevel::Null)
                     < req_perm
+                // A session ticket (iget -t) grants reads; write tickets are not supported here.
+                && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(oid), false, true).await?)
             {
                 return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
             }

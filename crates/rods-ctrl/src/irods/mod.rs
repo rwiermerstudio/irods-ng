@@ -8,6 +8,7 @@ mod data_obj;
 mod obf;
 mod query;
 mod replica;
+mod ticket;
 mod transfer;
 mod trash;
 
@@ -68,6 +69,7 @@ const AUTH_RESPONSE_AN: i32 = 704;
 const MOD_AVU_METADATA_AN: i32 = 706;
 const MOD_ACCESS_CONTROL_AN: i32 = 707;
 const PAM_AUTH_REQUEST_AN: i32 = 725;
+const TICKET_ADMIN_AN: i32 = 723;
 const OPEN_COLLECTION_AN: i32 = 780;
 const READ_COLLECTION_AN: i32 = 781;
 const CLOSE_COLLECTION_AN: i32 = 782;
@@ -164,6 +166,8 @@ pub(super) struct ConnState {
     pub cursors: HashMap<i32, QueryCursor>,
     pub next_coll_handle: i32,
     pub open_colls: HashMap<i32, OpenCollection>,
+    /// Ticket presented with `TICKET_ADMIN session` (`iget -t`).
+    pub ticket: Option<String>,
 }
 
 impl ConnState {
@@ -231,6 +235,7 @@ impl ConnState {
             cursors: HashMap::new(),
             next_coll_handle: 1,
             open_colls: HashMap::new(),
+            ticket: None,
         }
     }
 }
@@ -518,6 +523,9 @@ async fn handle_connection(
             DATA_OBJ_GET_AN => {
                 transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
+            TICKET_ADMIN_AN => {
+                ticket::handle_ticket_admin(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
+            }
             DATA_OBJ_REPL_AN => {
                 replica::handle_data_obj_repl(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
@@ -659,6 +667,7 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
         DATA_OBJ_PUT_AN => Some(("data", "data.put", "DATA_OBJ_PUT_AN", false)),
         DATA_OBJ_GET_AN => Some(("data", "data.get", "DATA_OBJ_GET_AN", true)),
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
+        TICKET_ADMIN_AN => Some(("ticket", "ticket.admin", "TICKET_ADMIN_AN", false)),
         DATA_OBJ_REPL_AN => Some(("data", "data.replicate", "DATA_OBJ_REPL_AN", false)),
         DATA_OBJ_TRIM_AN => Some(("data", "data.trim", "DATA_OBJ_TRIM_AN", false)),
         DATA_OBJ_PHYMV_AN => Some(("data", "data.phymv", "DATA_OBJ_PHYMV_AN", false)),

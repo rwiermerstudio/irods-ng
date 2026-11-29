@@ -40,6 +40,9 @@ pub enum Table {
     DataAcl,
     CollAcl,
     RuleExec,
+    Tickets,
+    /// Ticket host/user/group restrictions: not stored, so such queries have no rows.
+    TicketAllowed,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -190,6 +193,33 @@ pub fn lookup_col_by_id(id: i32) -> Option<ColMeta> {
         1009 => ColMeta { id, name: "RULE_EXEC_NOTIFICATION_ADDR", table: RuleExec, sql_expr: "re.notification_addr", is_numeric: false },
         1010 => ColMeta { id, name: "RULE_EXEC_LAST_EXE_TIME", table: RuleExec, sql_expr: "re.last_exe_time", is_numeric: false },
         1011 => ColMeta { id, name: "RULE_EXEC_STATUS", table: RuleExec, sql_expr: "re.exe_status", is_numeric: false },
+        // Tickets (iticket ls)
+        2200 => ColMeta { id, name: "TICKET_ID", table: Tickets, sql_expr: "t.legacy_id::text", is_numeric: false },
+        2201 => ColMeta { id, name: "TICKET_STRING", table: Tickets, sql_expr: "t.ticket_string", is_numeric: false },
+        2202 => ColMeta { id, name: "TICKET_TYPE", table: Tickets, sql_expr: "t.ticket_type", is_numeric: false },
+        2203 => ColMeta { id, name: "TICKET_USER_ID", table: Tickets, sql_expr: "COALESCE(tu.legacy_id::text, tu.principal_id::text)", is_numeric: false },
+        2204 => ColMeta { id, name: "TICKET_OBJECT_ID", table: Tickets, sql_expr: "COALESCE(td.legacy_id::text, tc.legacy_id::text, t.target_id::text)", is_numeric: false },
+        2205 => ColMeta { id, name: "TICKET_OBJECT_TYPE", table: Tickets, sql_expr: "CASE t.target_kind WHEN 'object' THEN 'data' ELSE 'collection' END", is_numeric: false },
+        2206 => ColMeta { id, name: "TICKET_USES_LIMIT", table: Tickets, sql_expr: "t.uses_limit::text", is_numeric: false },
+        2207 => ColMeta { id, name: "TICKET_USES_COUNT", table: Tickets, sql_expr: "t.uses_count::text", is_numeric: false },
+        2208 => ColMeta { id, name: "TICKET_EXPIRY_TS", table: Tickets, sql_expr: "COALESCE(LPAD(EXTRACT(EPOCH FROM t.expires_at)::bigint::text, 11, '0'), '')", is_numeric: false },
+        2209 => ColMeta { id, name: "TICKET_CREATE_TIME", table: Tickets, sql_expr: "LPAD(EXTRACT(EPOCH FROM t.created_at)::bigint::text, 11, '0')", is_numeric: false },
+        2210 => ColMeta { id, name: "TICKET_MODIFY_TIME", table: Tickets, sql_expr: "LPAD(EXTRACT(EPOCH FROM t.created_at)::bigint::text, 11, '0')", is_numeric: false },
+        2211 => ColMeta { id, name: "TICKET_WRITE_FILE_COUNT", table: Tickets, sql_expr: "t.write_file_count::text", is_numeric: false },
+        2212 => ColMeta { id, name: "TICKET_WRITE_FILE_LIMIT", table: Tickets, sql_expr: "t.write_file_limit::text", is_numeric: false },
+        2213 => ColMeta { id, name: "TICKET_WRITE_BYTE_COUNT", table: Tickets, sql_expr: "t.write_byte_count::text", is_numeric: false },
+        2214 => ColMeta { id, name: "TICKET_WRITE_BYTE_LIMIT", table: Tickets, sql_expr: "t.write_byte_limit::text", is_numeric: false },
+        2220 => ColMeta { id, name: "TICKET_ALLOWED_HOST_TICKET_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2221 => ColMeta { id, name: "TICKET_ALLOWED_HOST", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2222 => ColMeta { id, name: "TICKET_ALLOWED_USER_TICKET_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2223 => ColMeta { id, name: "TICKET_ALLOWED_USER_NAME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2224 => ColMeta { id, name: "TICKET_ALLOWED_GROUP_TICKET_ID", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2225 => ColMeta { id, name: "TICKET_ALLOWED_GROUP_NAME", table: TicketAllowed, sql_expr: "NULL::text", is_numeric: false },
+        2226 => ColMeta { id, name: "TICKET_DATA_NAME", table: Tickets, sql_expr: "td.name", is_numeric: false },
+        2227 => ColMeta { id, name: "TICKET_DATA_COLL_NAME", table: Tickets, sql_expr: "tdc.path", is_numeric: false },
+        2228 => ColMeta { id, name: "TICKET_COLL_NAME", table: Tickets, sql_expr: "tc.path", is_numeric: false },
+        2229 => ColMeta { id, name: "TICKET_OWNER_NAME", table: Tickets, sql_expr: "tu.name", is_numeric: false },
+        2230 => ColMeta { id, name: "TICKET_OWNER_ZONE", table: Tickets, sql_expr: "tz.name", is_numeric: false },
         _ => return None,
     };
     Some(m)
@@ -317,7 +347,7 @@ pub fn lookup_col_id_by_name(name: &str) -> Option<i32> {
         "RULE_EXEC_NOTIFICATION_ADDR" => 1009,
         "RULE_EXEC_LAST_EXE_TIME" => 1010,
         "RULE_EXEC_STATUS" => 1011,
-        _ => return None,
+        _ => return (2200..=2230).find(|&id| lookup_col_by_id(id).is_some_and(|m| m.name == n)),
     };
     Some(id)
 }
@@ -651,6 +681,11 @@ pub async fn execute_genquery1(
 
     // Build FROM + JOIN plan based on the required tables
     use Table::*;
+    // Ticket host/user/group restrictions are not stored: no rows, whatever else is selected
+    // (iticket ls also probes them together with USER_COMMENT).
+    if tables.contains(&TicketAllowed) {
+        return Ok(GenQuery1Resp { col_ids, rows: Vec::new(), total_row_count: 0, has_more: false });
+    }
     let has_data = tables.contains(&DataObjects)
         || tables.contains(&Replicas)
         || tables.contains(&MetaData)
@@ -664,11 +699,40 @@ pub async fn execute_genquery1(
     let has_group = tables.contains(&UserGroup);
     let has_rule = tables.contains(&RuleExec);
     let has_zone = tables.contains(&Zones);
+    let has_ticket = tables.contains(&Tickets) || tables.contains(&TicketAllowed);
 
     let mut from_sql = String::new();
     let mut acl_checks: Vec<String> = Vec::new();
 
-    if has_rule && !has_data && !has_coll && !has_user && !has_resc {
+    if has_ticket {
+        // iRODS keeps collection tickets (TICKET_COLL_NAME) and data tickets
+        // (TICKET_DATA_NAME, TICKET_DATA_COLL_NAME) apart; users see their own tickets.
+        from_sql.push_str(
+            "FROM tickets t \
+             JOIN principals tu ON tu.principal_id = t.owner_id \
+             JOIN zones tz ON tz.zone_id = tu.zone_id \
+             LEFT JOIN collections tc ON t.target_kind = 'collection' AND tc.collection_id = t.target_id \
+             LEFT JOIN data_objects td ON t.target_kind = 'object' AND td.object_id = t.target_id \
+             LEFT JOIN collections tdc ON tdc.collection_id = td.collection_id",
+        );
+        if has_user {
+            // iticket probes "does this ticket exist" with USER_COMMENT + a ticket condition.
+            from_sql.push_str(" JOIN principals u ON u.principal_id = t.owner_id JOIN zones uz ON uz.zone_id = u.zone_id");
+        }
+        let used = |ids: &[i32]| {
+            req.selects.iter().any(|(c, _)| ids.contains(c)) || req.conditions.iter().any(|(c, _)| ids.contains(c))
+        };
+        if used(&[2228]) {
+            where_parts.push("t.target_kind = 'collection'".into());
+        }
+        if used(&[2226, 2227]) {
+            where_parts.push("t.target_kind = 'object'".into());
+        }
+        if !is_admin {
+            params.push(principal_id.to_string());
+            acl_checks.push(format!("t.owner_id = ${}::uuid", params.len()));
+        }
+    } else if has_rule && !has_data && !has_coll && !has_user && !has_resc {
         from_sql.push_str("FROM rule_exec re");
     } else if has_zone && !has_data && !has_coll && !has_user && !has_resc && !has_group {
         from_sql.push_str("FROM zones z");

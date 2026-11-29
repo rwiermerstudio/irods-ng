@@ -286,7 +286,7 @@ pub async fn serve_irods_protocol(
     }
 }
 
-async fn handle_connection(
+pub(crate) async fn handle_connection(
     tcp: tokio::net::TcpStream,
     peer: SocketAddr,
     state: AppState,

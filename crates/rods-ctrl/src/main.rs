@@ -2,6 +2,8 @@ mod acl;
 mod best_effort;
 mod audit;
 mod auth;
+#[cfg(all(test, feature = "db-tests"))]
+mod db_tests;
 mod delay;
 mod genquery1;
 mod internal_api;

@@ -1,0 +1,725 @@
+//! Database-backed tests: one per catalog operation and front end (HTTP API, iRODS wire
+//! protocol, internal RPC for the rule engine), as a safety net for the service-layer
+//! refactor (code review item 8).
+//!
+//! They need a PostgreSQL role that may create databases; `#[sqlx::test]` gives every test a
+//! fresh database and drops it afterwards:
+//!
+//! ```sh
+//! DATABASE_URL=postgres://rods:pw@127.0.0.1/rods_test cargo test -p rods-ctrl --features db-tests
+//! ```
+//!
+//! Nothing here starts a mover, so byte transfers (put, get, copy, replicate) are left to
+//! the Python and shell suites in CI. Objects are created with `register`, which only
+//! writes the catalog.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::extract::{Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::Json;
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use rods_core::irods::{api::*, err::*};
+use rods_core::{
+    AvuItem, AvuMutationRequest, CreateCollectionRequest, CreateResourceRequest,
+    CreateUserRequest, MovePathRequest, RegisterObjectRequest, SessionClaims, SetAclRequest,
+};
+use sqlx::PgPool;
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+use crate::internal_api::{internal_msi, InternalMsiReq};
+use crate::irods_wire::{read_msg, write_msg, xml_tag, FrameSink, IrodsMsg};
+use crate::{
+    acl, add_avu, audit, auth, create_collection, create_resource, create_user, delete_avu,
+    delete_object, get_sysmeta, list_avus, list_collection, move_path, native_pw, pam_temp, pep,
+    register_object, resc, run_migrations_and_bootstrap, AppState, AvuListQuery,
+    DeleteObjectQuery, PathQuery,
+};
+
+const ZONE: &str = "tempZone";
+const ADMIN: &str = "rods";
+const ADMIN_PW: &str = "admin-pw-123";
+const ALICE: &str = "alice";
+const ALICE_PW: &str = "alice-pw-456";
+const HOME: &str = "/tempZone/home/rods";
+
+struct Env {
+    state: AppState,
+    admin: HeaderMap,
+    alice: HeaderMap,
+    audit_file: PathBuf,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.audit_file);
+    }
+}
+
+/// Bootstrap the zone (admin `rods`), add user `alice`, and build an `AppState` with
+/// native passwords on (so the wire tests can log in) and a JSONL audit file.
+async fn env(pool: PgPool) -> Env {
+    let ctrl_sk = rods_core::generate_signing_key();
+    let native_key = native_pw::key_from_signing_key(&ctrl_sk);
+    run_migrations_and_bootstrap(&pool, ZONE, ADMIN, Some(ADMIN_PW), Some(&native_key))
+        .await
+        .expect("bootstrap");
+    let audit_file =
+        std::env::temp_dir().join(format!("rods-ctrl-db-test-{}.jsonl", Uuid::new_v4()));
+    let audit = audit::AuditEmitter::start(audit::AuditConfig {
+        file_path: Some(audit_file.clone()),
+        audit_reads: true,
+        ..Default::default()
+    })
+    .expect("audit");
+    let state = AppState {
+        pool,
+        ctrl_vk: ctrl_sk.verifying_key(),
+        mover_vk: rods_core::generate_signing_key().verifying_key(),
+        http: reqwest::Client::new(),
+        zone_name: ZONE.to_string(),
+        internal_secret: None,
+        pam_temp_key: Arc::new(rods_core::Zeroizing::new(pam_temp::key_from_signing_key(&ctrl_sk))),
+        pam_password_ttl_secs: 3600,
+        native_pw_key: Some(Arc::new(rods_core::Zeroizing::new(native_key))),
+        query_timeout_ms: 10_000,
+        query_default_limit: 1000,
+        query_max_limit: 10_000,
+        auth: Arc::new(auth::DefaultAuthProvider),
+        resc_cache: resc::RescCache::new(),
+        pep: pep::PepDispatcher::new(None, false),
+        audit,
+        ctrl_sk,
+    };
+    let admin = bearer(&state, ADMIN).await;
+    create_user(
+        State(state.clone()),
+        admin.clone(),
+        Json(CreateUserRequest {
+            username: ALICE.into(),
+            password: ALICE_PW.into(),
+            kind: "user".into(),
+        }),
+    )
+    .await
+    .expect("create alice");
+    let alice = bearer(&state, ALICE).await;
+    Env { state, admin, alice, audit_file }
+}
+
+async fn bearer(state: &AppState, user: &str) -> HeaderMap {
+    let (pid, kind): (Uuid, String) =
+        sqlx::query_as("SELECT principal_id, kind FROM principals WHERE name = $1")
+            .bind(user)
+            .fetch_one(&state.pool)
+            .await
+            .unwrap();
+    let claims = SessionClaims {
+        principal_id: pid,
+        username: user.to_string(),
+        zone_name: ZONE.to_string(),
+        is_admin: kind == "admin" || kind == "rodsadmin",
+        exp: chrono::Utc::now().timestamp() + 3600,
+    };
+    let tok = rods_core::sign_payload(&claims, &state.ctrl_sk).unwrap();
+    let mut h = HeaderMap::new();
+    h.insert(header::AUTHORIZATION, format!("Bearer {tok}").parse().unwrap());
+    h
+}
+
+async fn exists(pool: &PgPool, sql: &str, arg: &str) -> bool {
+    sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS({sql})"))
+        .bind(arg)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn coll_exists(pool: &PgPool, path: &str) -> bool {
+    exists(pool, "SELECT 1 FROM collections WHERE path = $1", path).await
+}
+
+async fn obj_exists(pool: &PgPool, path: &str) -> bool {
+    exists(
+        pool,
+        "SELECT 1 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path || '/' || d.name = $1",
+        path,
+    )
+    .await
+}
+
+async fn mkdir(e: &Env, path: &str) {
+    create_collection(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(CreateCollectionRequest { path: path.into(), parents: true }),
+    )
+    .await
+    .expect("mkdir");
+}
+
+/// A data object with one `good` replica, written to the catalog only.
+async fn register(e: &Env, path: &str) {
+    let have_resc = exists(&e.state.pool, "SELECT 1 FROM resources WHERE name = $1", "demoResc").await;
+    if !have_resc {
+        let _resc = create_resource(
+            State(e.state.clone()),
+            e.admin.clone(),
+            Json(CreateResourceRequest {
+                name: "demoResc".into(),
+                kind: "unixfilesystem".into(),
+                mover_url: "http://127.0.0.1:9".into(),
+                vault_path: "/tmp/rods-ctrl-db-test-vault".into(),
+            }),
+        )
+        .await
+        .expect("create resource");
+    }
+    register_object(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(RegisterObjectRequest {
+            physical_path: format!("/tmp/rods-ctrl-db-test-vault{path}"),
+            logical_path: path.into(),
+            resource_name: Some("demoResc".into()),
+            size_bytes: 5,
+            checksum: None,
+        }),
+    )
+    .await
+    .expect("register");
+}
+
+// ---------------------------------------------------------------------------------------
+// HTTP API
+// ---------------------------------------------------------------------------------------
+
+#[sqlx::test(migrations = false)]
+async fn http_create_and_list_collection(pool: PgPool) {
+    let e = env(pool).await;
+    mkdir(&e, &format!("{HOME}/a/b")).await;
+    assert!(coll_exists(&e.state.pool, &format!("{HOME}/a/b")).await);
+    let list = list_collection(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Query(PathQuery { path: format!("{HOME}/a") }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list.0.subcollections, vec![format!("{HOME}/a/b")]);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_create_collection_needs_permission(pool: PgPool) {
+    let e = env(pool).await;
+    let err = create_collection(
+        State(e.state.clone()),
+        e.alice.clone(),
+        Json(CreateCollectionRequest { path: format!("{HOME}/x"), parents: false }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::FORBIDDEN, "{err}");
+    assert!(!coll_exists(&e.state.pool, &format!("{HOME}/x")).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_create_user_makes_home(pool: PgPool) {
+    let e = env(pool).await;
+    assert!(coll_exists(&e.state.pool, "/tempZone/home/alice").await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_register_and_sysmeta(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/reg.txt");
+    register(&e, &p).await;
+    let meta = get_sysmeta(State(e.state.clone()), e.admin.clone(), Query(PathQuery { path: p.clone() }))
+        .await
+        .unwrap();
+    assert_eq!(meta.0.logical_path, p);
+    let status: String = sqlx::query_scalar("SELECT status FROM replicas WHERE object_id = $1")
+        .bind(meta.0.object_id)
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "good");
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_rename_collection(pool: PgPool) {
+    let e = env(pool).await;
+    mkdir(&e, &format!("{HOME}/old/sub")).await;
+    move_path(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(MovePathRequest { src: format!("{HOME}/old"), dst: format!("{HOME}/new") }),
+    )
+    .await
+    .unwrap();
+    assert!(!coll_exists(&e.state.pool, &format!("{HOME}/old")).await);
+    assert!(coll_exists(&e.state.pool, &format!("{HOME}/new/sub")).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_unregister_object(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/gone.txt");
+    register(&e, &p).await;
+    delete_object(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Query(DeleteObjectQuery { path: p.clone(), force: true, unregister: true }),
+    )
+    .await
+    .unwrap();
+    assert!(!obj_exists(&e.state.pool, &p).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_avu_add_list_delete(pool: PgPool) {
+    let e = env(pool).await;
+    let req = || AvuMutationRequest {
+        target_kind: "collection".into(),
+        logical_path: HOME.into(),
+        avu: AvuItem { attribute: "color".into(), value: "blue".into(), unit: "".into() },
+    };
+    add_avu(State(e.state.clone()), e.admin.clone(), Json(req())).await.unwrap();
+    let list = |e: &Env| {
+        list_avus(
+            State(e.state.clone()),
+            e.admin.clone(),
+            Query(AvuListQuery { target_kind: "collection".into(), path: HOME.into() }),
+        )
+    };
+    assert_eq!(list(&e).await.unwrap().0.avus.len(), 1);
+    delete_avu(State(e.state.clone()), e.admin.clone(), Json(req())).await.unwrap();
+    assert!(list(&e).await.unwrap().0.avus.is_empty());
+}
+
+#[sqlx::test(migrations = false)]
+async fn http_set_and_list_acl(pool: PgPool) {
+    let e = env(pool).await;
+    acl::set_acl(
+        State(e.state.clone()),
+        e.admin.clone(),
+        Json(SetAclRequest {
+            path: HOME.into(),
+            principal: ALICE.into(),
+            permission: "read".into(),
+            recursive: false,
+        }),
+    )
+    .await
+    .unwrap();
+    let acls = acl::list_acls(State(e.state.clone()), e.admin.clone(), Query(PathQuery { path: HOME.into() }))
+        .await
+        .unwrap();
+    assert!(acls.0.acls.iter().any(|a| a.principal_name == ALICE), "{:?}", acls.0.acls);
+    assert_eq!(acls.0.target_kind, "collection");
+}
+
+// ---------------------------------------------------------------------------------------
+// iRODS wire protocol (XML), driven over a loopback TCP connection
+// ---------------------------------------------------------------------------------------
+
+impl FrameSink for TcpStream {}
+
+struct Wire {
+    s: TcpStream,
+}
+
+impl Wire {
+    async fn connect(state: &AppState, user: &str, password: &str) -> Wire {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = state.clone();
+        tokio::spawn(async move {
+            let (tcp, peer) = listener.accept().await.unwrap();
+            let _ = crate::irods::handle_connection(tcp, peer, st, Arc::new(None), Duration::from_secs(30)).await;
+        });
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let startup = format!(
+            "<StartupPack_PI>\n<irodsProt>1</irodsProt>\n<reconnFlag>0</reconnFlag>\n<connectCnt>0</connectCnt>\n\
+             <proxyUser>{user}</proxyUser>\n<proxyRcatZone>{ZONE}</proxyRcatZone>\n<clientUser>{user}</clientUser>\n\
+             <clientRcatZone>{ZONE}</clientRcatZone>\n<relVersion>rods4.3.0</relVersion>\n<apiVersion>d</apiVersion>\n\
+             <option>db-test</option>\n</StartupPack_PI>\n"
+        );
+        write_msg(&mut s, "RODS_CONNECT", 0, &startup, "", &[]).await.unwrap();
+        let v = read_msg(&mut s).await.unwrap().unwrap();
+        assert_eq!(v.msg_type, "RODS_VERSION");
+        let mut w = Wire { s };
+        let ch = w.call(AUTH_REQUEST_AN, "").await;
+        let challenge = B64.decode(xml_tag(&ch.main_msg, "challenge").unwrap().trim()).unwrap();
+        let resp = pam_temp::native_response(&challenge, password);
+        let r = w
+            .call(
+                AUTH_RESPONSE_AN,
+                &format!(
+                    "<authResponseInp_PI>\n<response>{}</response>\n<username>{user}</username>\n</authResponseInp_PI>\n",
+                    B64.encode(resp)
+                ),
+            )
+            .await;
+        assert_eq!(r.int_info, 0, "native login failed: {}", r.error_msg);
+        w
+    }
+
+    async fn call(&mut self, api: i32, xml: &str) -> IrodsMsg {
+        write_msg(&mut self.s, "RODS_API_REQ", api, xml, "", &[]).await.unwrap();
+        read_msg(&mut self.s).await.unwrap().expect("server closed the connection")
+    }
+}
+
+fn kvp(keys: &[&str]) -> String {
+    let mut s = format!("<KeyValPair_PI>\n<ssLen>{}</ssLen>\n", keys.len());
+    for k in keys {
+        s.push_str(&format!("<keyWord>{k}</keyWord>\n"));
+    }
+    for _ in keys {
+        s.push_str("<svalue></svalue>\n");
+    }
+    s.push_str("</KeyValPair_PI>\n");
+    s
+}
+
+fn data_obj_inp(path: &str, keys: &[&str]) -> String {
+    format!(
+        "<DataObjInp_PI>\n<objPath>{path}</objPath>\n<createMode>0</createMode>\n<openFlags>0</openFlags>\n\
+         <offset>0</offset>\n<dataSize>0</dataSize>\n<numThreads>0</numThreads>\n<oprType>0</oprType>\n{}</DataObjInp_PI>\n",
+        kvp(keys)
+    )
+}
+
+fn coll_inp(path: &str, keys: &[&str]) -> String {
+    format!(
+        "<CollInpNew_PI>\n<collName>{path}</collName>\n<flags>0</flags>\n<oprType>0</oprType>\n{}</CollInpNew_PI>\n",
+        kvp(keys)
+    )
+}
+
+fn mod_avu(args: [&str; 6]) -> String {
+    let mut s = String::from("<ModAVUMetadataInp_PI>\n");
+    for (i, a) in args.iter().enumerate() {
+        s.push_str(&format!("<arg{i}>{a}</arg{i}>\n"));
+    }
+    for i in 6..10 {
+        s.push_str(&format!("<arg{i}></arg{i}>\n"));
+    }
+    s.push_str(&kvp(&[]));
+    s.push_str("</ModAVUMetadataInp_PI>\n");
+    s
+}
+
+/// Audit events written so far (the emitter flushes every 100 ms).
+async fn audit_events(e: &Env, min: usize) -> Vec<serde_json::Value> {
+    for _ in 0..50 {
+        let text = std::fs::read_to_string(&e.audit_file).unwrap_or_default();
+        let evs: Vec<serde_json::Value> =
+            text.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+        if evs.len() >= min {
+            return evs;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("fewer than {min} audit events in {}", e.audit_file.display());
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_obj_stat(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/stat.txt");
+    register(&e, &p).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(&p, &[])).await;
+    assert_eq!(r.int_info, obj_type_data(), "{}", r.error_msg);
+    assert_eq!(xml_tag(&r.main_msg, "objSize").as_deref(), Some("5"));
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
+    assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T);
+}
+
+fn obj_type_data() -> i32 {
+    rods_core::irods::obj_type::DATA_OBJ_T
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_error_reply_keeps_connection(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(&format!("{HOME}/missing"), &[])).await;
+    assert_eq!(r.int_info, OBJ_PATH_DOES_NOT_EXIST);
+    // Same connection, next request still served.
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
+    assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T);
+}
+
+/// C5: a database error inside a handler is answered, not a dropped connection.
+#[sqlx::test(migrations = false)]
+async fn wire_database_error_is_answered(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    e.state.pool.close().await;
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
+    assert_eq!(r.int_info, CAT_SQL_ERR, "{}", r.error_msg);
+    let r = w.call(COLL_CREATE_AN, &coll_inp(&format!("{HOME}/x"), &[])).await;
+    assert_eq!(r.int_info, CAT_SQL_ERR, "{}", r.error_msg);
+}
+
+/// C6: the audit event carries the reply's real outcome.
+#[sqlx::test(migrations = false)]
+async fn wire_audit_records_outcome(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ALICE, ALICE_PW).await;
+    let r = w.call(COLL_CREATE_AN, &coll_inp(&format!("{HOME}/not-yours"), &[])).await;
+    assert_eq!(r.int_info, CAT_NO_ACCESS_PERMISSION);
+    let r = w.call(COLL_CREATE_AN, &coll_inp("/tempZone/home/alice/mine", &[])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    let evs = audit_events(&e, 3).await;
+    let creates: Vec<_> = evs
+        .iter()
+        .filter(|v| v["access"]["action"] == "collection.create")
+        .map(|v| (v["outcome"]["status"].as_str().unwrap().to_string(), v["outcome"]["code"].as_i64().unwrap()))
+        .collect();
+    assert_eq!(
+        creates,
+        vec![("denied".to_string(), CAT_NO_ACCESS_PERMISSION as i64), ("ok".to_string(), 0)]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_coll_create_and_rm(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let deep = format!("{HOME}/w/x/y");
+    let r = w.call(COLL_CREATE_AN, &coll_inp(&deep, &[])).await;
+    assert_eq!(r.int_info, OBJ_PATH_DOES_NOT_EXIST, "parents need recursiveOpr");
+    let r = w.call(COLL_CREATE_AN, &coll_inp(&deep, &["recursiveOpr"])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(coll_exists(&e.state.pool, &deep).await);
+    let top = format!("{HOME}/w");
+    let r = w.call(RM_COLL_AN, &coll_inp(&top, &[])).await;
+    assert_eq!(r.int_info, CAT_COLLECTION_NOT_EMPTY);
+    let r = w.call(RM_COLL_AN, &coll_inp(&top, &["recursiveOpr", "forceFlag"])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(!coll_exists(&e.state.pool, &deep).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_rename_object(pool: PgPool) {
+    let e = env(pool).await;
+    let src = format!("{HOME}/a.txt");
+    let dst = format!("{HOME}/b.txt");
+    register(&e, &src).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let body = format!("<DataObjCopyInp_PI>\n{}{}</DataObjCopyInp_PI>\n", data_obj_inp(&src, &[]), data_obj_inp(&dst, &[]));
+    let r = w.call(DATA_OBJ_RENAME_AN, &body).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(!obj_exists(&e.state.pool, &src).await);
+    assert!(obj_exists(&e.state.pool, &dst).await);
+    // Destination taken: CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, nothing moves.
+    register(&e, &src).await;
+    let r = w.call(DATA_OBJ_RENAME_AN, &body).await;
+    assert_eq!(r.int_info, CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME);
+    assert!(obj_exists(&e.state.pool, &src).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_unlink_to_trash(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/trash-me.txt");
+    register(&e, &p).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let r = w.call(DATA_OBJ_UNLINK_AN, &data_obj_inp(&p, &[])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(!obj_exists(&e.state.pool, &p).await);
+    assert!(
+        exists(&e.state.pool, "SELECT 1 FROM data_objects WHERE name = $1", "trash-me.txt").await,
+        "object should be in the trash"
+    );
+    let r = w.call(DATA_OBJ_UNLINK_AN, &data_obj_inp(&p, &[])).await;
+    assert_eq!(r.int_info, CAT_NO_ROWS_FOUND);
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_mod_avu(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let r = w.call(MOD_AVU_METADATA_AN, &mod_avu(["add", "-C", HOME, "k", "v", ""])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(exists(&e.state.pool, "SELECT 1 FROM avus WHERE attribute = $1", "k").await);
+    let r = w.call(MOD_AVU_METADATA_AN, &mod_avu(["rm", "-C", HOME, "k", "v", ""])).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    assert!(!exists(&e.state.pool, "SELECT 1 FROM avus WHERE attribute = $1", "k").await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_mod_acl(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let body = format!(
+        "<modAccessControlInp_PI>\n<recursiveFlag>0</recursiveFlag>\n<accessLevel>read</accessLevel>\n\
+         <userName>{ALICE}</userName>\n<zone>{ZONE}</zone>\n<path>{HOME}</path>\n</modAccessControlInp_PI>\n"
+    );
+    let r = w.call(MOD_ACCESS_CONTROL_AN, &body).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    // alice can now stat rods' home over the wire.
+    let mut wa = Wire::connect(&e.state, ALICE, ALICE_PW).await;
+    let r = wa.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
+    assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T, "{}", r.error_msg);
+}
+
+// ---------------------------------------------------------------------------------------
+// Internal RPC (rule engine microservices)
+// ---------------------------------------------------------------------------------------
+
+async fn msi(e: &Env, op: &str, params: serde_json::Value) -> (i32, serde_json::Value) {
+    let r = internal_msi(
+        State(e.state.clone()),
+        None,
+        e.admin.clone(),
+        Json(InternalMsiReq { op: op.into(), params, as_admin: false }),
+    )
+    .await
+    .unwrap_or_else(|err| panic!("{op}: {err}"));
+    (r.0.status, r.0.data)
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_get_obj_type(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/t.txt");
+    register(&e, &p).await;
+    assert_eq!(msi(&e, "get_obj_type", serde_json::json!({ "path": HOME })).await.1["obj_type"], "-c");
+    assert_eq!(msi(&e, "get_obj_type", serde_json::json!({ "path": p })).await.1["obj_type"], "-d");
+    let (st, _) = msi(&e, "get_obj_type", serde_json::json!({ "path": format!("{HOME}/nope") })).await;
+    assert_eq!(st, OBJ_PATH_DOES_NOT_EXIST);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_coll_create(pool: PgPool) {
+    let e = env(pool).await;
+    let p = format!("{HOME}/i/j");
+    let (st, _) = msi(&e, "coll_create", serde_json::json!({ "path": p, "recursive": true })).await;
+    assert_eq!(st, 0);
+    assert!(coll_exists(&e.state.pool, &p).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_mod_avu(pool: PgPool) {
+    let e = env(pool).await;
+    let avu = |action: &str| {
+        serde_json::json!({ "action": action, "obj_type": "-C", "target": HOME, "attr": "a", "val": "1", "unit": "" })
+    };
+    assert_eq!(msi(&e, "mod_avu", avu("add")).await.0, 0);
+    assert!(exists(&e.state.pool, "SELECT 1 FROM avus WHERE attribute = $1", "a").await);
+    assert_eq!(msi(&e, "mod_avu", avu("rm")).await.0, 0);
+    assert!(!exists(&e.state.pool, "SELECT 1 FROM avus WHERE attribute = $1", "a").await);
+    // C7: an unknown action is an error, not a silent success.
+    assert_eq!(msi(&e, "mod_avu", avu("frobnicate")).await.0, CAT_INVALID_ARGUMENT);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_atomic_metadata_rolls_back_unknown_operation(pool: PgPool) {
+    let e = env(pool).await;
+    let (st, _) = msi(
+        &e,
+        "atomic_apply_metadata",
+        serde_json::json!({
+            "entity_name": HOME,
+            "entity_type": "collection",
+            "operations": [
+                { "operation": "add", "attribute": "x", "value": "1", "units": "" },
+                { "operation": "bogus", "attribute": "y", "value": "2", "units": "" },
+            ],
+        }),
+    )
+    .await;
+    assert_eq!(st, CAT_INVALID_ARGUMENT);
+    assert!(!exists(&e.state.pool, "SELECT 1 FROM avus WHERE attribute = $1", "x").await);
+}
+
+/// C7: an unknown op must not answer status 0.
+#[sqlx::test(migrations = false)]
+async fn internal_unknown_op_is_an_error(pool: PgPool) {
+    let e = env(pool).await;
+    let (st, data) = msi(&e, "no_such_op", serde_json::json!({})).await;
+    assert_eq!(st, SYS_NOT_SUPPORTED);
+    assert!(data["error"].as_str().unwrap().contains("no_such_op"));
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_set_acl_and_check_access(pool: PgPool) {
+    let e = env(pool).await;
+    let (st, _) = msi(
+        &e,
+        "set_acl",
+        serde_json::json!({ "path": HOME, "principal": ALICE, "permission": "read", "recursive": false }),
+    )
+    .await;
+    assert_eq!(st, 0);
+    let alice = e.state.pool.clone();
+    let has: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM acls a JOIN principals p ON p.principal_id = a.principal_id \
+         JOIN collections c ON c.collection_id = a.target_id WHERE p.name = $1 AND c.path = $2)",
+    )
+    .bind(ALICE)
+    .bind(HOME)
+    .fetch_one(&alice)
+    .await
+    .unwrap();
+    assert!(has);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_rename(pool: PgPool) {
+    let e = env(pool).await;
+    let src = format!("{HOME}/r1.txt");
+    let dst = format!("{HOME}/r2.txt");
+    register(&e, &src).await;
+    let (st, _) = msi(&e, "rename", serde_json::json!({ "src": src, "dst": dst })).await;
+    assert_eq!(st, 0);
+    assert!(obj_exists(&e.state.pool, &dst).await);
+    assert!(!obj_exists(&e.state.pool, &src).await);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_group_membership(pool: PgPool) {
+    let e = env(pool).await;
+    let sudo = |op: &str, params: serde_json::Value| {
+        let e = &e;
+        let op = op.to_string();
+        async move {
+            internal_msi(
+                State(e.state.clone()),
+                None,
+                e.admin.clone(),
+                Json(InternalMsiReq { op, params, as_admin: true }),
+            )
+            .await
+            .unwrap()
+            .0
+            .status
+        }
+    };
+    assert_eq!(sudo("sudo_group_add", serde_json::json!({ "group_name": "research-x" })).await, 0);
+    assert!(coll_exists(&e.state.pool, "/tempZone/home/research-x").await);
+    assert_eq!(
+        sudo("sudo_group_member_add", serde_json::json!({ "group_name": "research-x", "user_name": ALICE })).await,
+        0
+    );
+    let member: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM principal_memberships m JOIN principals g ON g.principal_id = m.group_id \
+         JOIN principals u ON u.principal_id = m.member_id WHERE g.name = $1 AND u.name = $2)",
+    )
+    .bind("research-x")
+    .bind(ALICE)
+    .fetch_one(&e.state.pool)
+    .await
+    .unwrap();
+    assert!(member);
+}

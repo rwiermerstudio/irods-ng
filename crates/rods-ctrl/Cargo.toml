@@ -6,6 +6,8 @@ edition.workspace = true
 [features]
 default = []
 audit-amqp = ["dep:lapin"]
+# Database-backed tests (src/db_tests.rs); need DATABASE_URL pointing at PostgreSQL.
+db-tests = []
 
 [dependencies]
 anyhow.workspace = true

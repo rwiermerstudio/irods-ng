@@ -466,6 +466,74 @@ pub fn build_rerror_xml(status: i32, msg: &str) -> String {
     )
 }
 
+/// Consume what an iRODS client sends right after the TLS handshake of a negotiated
+/// connection: the encryption-algorithm header, then the SHARED_SECRET header and its key.
+/// Nothing in them is used, but this runs before authentication, so every length is
+/// capped like in `read_msg` instead of being allocated as sent.
+pub async fn read_tls_preamble<S: AsyncRead + Unpin>(stream: &mut S) -> Result<()> {
+    async fn read_capped<S: AsyncRead + Unpin>(stream: &mut S, what: &str) -> Result<Vec<u8>> {
+        let mut lbuf = [0u8; 4];
+        stream.read_exact(&mut lbuf).await?;
+        let len = u32::from_be_bytes(lbuf) as usize;
+        if len > MAX_HEADER_LEN {
+            bail!("iRODS TLS {what} length {len} exceeds max {MAX_HEADER_LEN}");
+        }
+        let mut buf = vec![0u8; len];
+        stream.read_exact(&mut buf).await?;
+        Ok(buf)
+    }
+    read_capped(stream, "encryption header").await?;
+    let h2 = read_capped(stream, "shared secret header").await?;
+    let key_len: usize = xml_tag(&String::from_utf8_lossy(&h2), "msgLen")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if key_len > MAX_HEADER_LEN {
+        bail!("iRODS TLS shared secret length {key_len} exceeds max {MAX_HEADER_LEN}");
+    }
+    if key_len > 0 {
+        let mut key_buf = vec![0u8; key_len];
+        stream.read_exact(&mut key_buf).await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tls_preamble_tests {
+    use super::*;
+
+    fn frame(body: &[u8]) -> Vec<u8> {
+        let mut v = (body.len() as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[tokio::test]
+    async fn accepts_a_client_preamble() {
+        let mut input = frame(b"<MsgHeader_PI><type>AES-256-CBC</type></MsgHeader_PI>");
+        input.extend(frame(b"<MsgHeader_PI><type>SHARED_SECRET</type><msgLen>32</msgLen></MsgHeader_PI>"));
+        input.extend([7u8; 32]);
+        let mut rd = &input[..];
+        read_tls_preamble(&mut rd).await.unwrap();
+        assert!(rd.is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_forged_lengths_before_reading_them() {
+        // A 4 GiB first header, a 4 GiB second header, and a 4 GiB key.
+        let huge = 0xFFFF_FFF0u32.to_be_bytes();
+        let cases: Vec<Vec<u8>> = vec![
+            huge.to_vec(),
+            [frame(b"<x/>"), huge.to_vec()].concat(),
+            [frame(b"<x/>"), frame(b"<MsgHeader_PI><msgLen>4294967280</msgLen></MsgHeader_PI>")].concat(),
+        ];
+        for input in cases {
+            let mut rd = &input[..];
+            let err = read_tls_preamble(&mut rd).await.unwrap_err().to_string();
+            assert!(err.contains("exceeds max"), "{err}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod xml_ref_tests {
     use super::*;

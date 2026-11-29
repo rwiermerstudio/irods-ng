@@ -7,7 +7,7 @@ use rods_core::{sign_payload, CapabilityTicket, SessionClaims, TicketOp};
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::{like_escape, AppState};
 
 /// `/<zone>/trash`.
 pub(super) fn trash_root(zone: &str) -> String {
@@ -121,10 +121,11 @@ pub(super) async fn trash_collection(state: &AppState, claims: &SessionClaims, c
     let dst = format!("{dst_parent}/{name}");
     let mut tx = state.pool.begin().await?;
     sqlx::query(
-        "UPDATE collections SET path = $1 || substring(path FROM $2), modified_at = NOW() WHERE path LIKE $3",
+        "UPDATE collections SET path = $1 || substring(path FROM char_length($2) + 1), modified_at = NOW() \
+         WHERE path LIKE $3",
     )
     .bind(&dst)
-    .bind((path.len() + 1) as i32)
+    .bind(path)
     .bind(format!("{}/%", like_escape(path)))
     .execute(&mut *tx)
     .await?;
@@ -136,10 +137,6 @@ pub(super) async fn trash_collection(state: &AppState, claims: &SessionClaims, c
         .await?;
     tx.commit().await?;
     Ok(())
-}
-
-fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
 }
 
 /// Delete the replica files of the given replicas (best effort; the catalog rows go with

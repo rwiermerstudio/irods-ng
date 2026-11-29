@@ -105,6 +105,8 @@ const CAT_COLLECTION_NOT_EMPTY: i32 = -821000;
 const USER_CHKSUM_MISMATCH: i32 = -314000;
 const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
 const SYS_INTERNAL_ERR: i32 = -154000;
+/// What iRODS answers when the storage resource fails a truncate.
+const UNIX_FILE_TRUNCATE_ERR: i32 = -528000;
 const SYS_REPLICA_ACCESS_TOKEN_INVALID: i32 = -1830000;
 const SYS_FILE_DESC_OUT_OF_RANGE: i32 = -1806000;
 const SYS_NOT_SUPPORTED: i32 = -169000;
@@ -435,24 +437,7 @@ async fn handle_connection(
     if use_ssl {
         if let Some(acc) = tls_acceptor.as_ref() {
             stream = stream.upgrade_tls(acc).await?;
-            use tokio::io::AsyncReadExt;
-            let mut lbuf = [0u8; 4];
-            stream.read_exact(&mut lbuf).await?;
-            let hlen = u32::from_be_bytes(lbuf) as usize;
-            let mut h1 = vec![0u8; hlen];
-            stream.read_exact(&mut h1).await?;
-            stream.read_exact(&mut lbuf).await?;
-            let h2len = u32::from_be_bytes(lbuf) as usize;
-            let mut h2 = vec![0u8; h2len];
-            stream.read_exact(&mut h2).await?;
-            let h2_xml = String::from_utf8_lossy(&h2);
-            let key_len: usize = xml_tag(&h2_xml, "msgLen")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            if key_len > 0 {
-                let mut key_buf = vec![0u8; key_len];
-                stream.read_exact(&mut key_buf).await?;
-            }
+            crate::irods_wire::read_tls_preamble(&mut stream).await?;
         }
     }
 

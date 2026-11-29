@@ -1010,7 +1010,7 @@ async fn begin_rule_write(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Opt
     let Ok(path) = crate::path::LogicalPath::parse(path) else {
         return Ok(None);
     };
-    let req = ops::write::WriteReq { path, resource: None, create: true, truncate: false, parents: true, open_flags: 0 };
+    let req = ops::write::WriteReq { path, resource: None, create: true, truncate: false, parents: true, open_flags: 0, force: true, size_hint: 0 };
     Ok(Some(ops::write::begin(ctx, req).await?))
 }
 

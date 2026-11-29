@@ -1151,155 +1151,27 @@ async fn initiate_upload(
     Json(req): Json<InitiateUploadRequest>,
 ) -> Result<Json<InitiateUploadResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
-
-    let coll_id: Uuid = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &coll_path)
-        .await?
-        .ok_or_else(|| {
-            ApiError(
-                StatusCode::NOT_FOUND,
-                format!("collection not found: {coll_path}"),
-            )
-        })?;
-
-    // Check existing object + enforce ACL before allocating replicas
-    let existing_obj_pre: Option<Uuid> = crate::catalog::objects::find_id(&mut *state.pool.acquire().await?, coll_id, &obj_name)
-    .await?;
-
-    match existing_obj_pre {
-        Some(id) if req.force => {
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Object,
-                id,
-                PermissionLevel::ModifyObject,
-            )
-            .await?;
-        }
-        Some(_) => {
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Collection,
-                coll_id,
-                PermissionLevel::CreateObject,
-            )
-            .await?;
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "data object already exists (use -f to overwrite)".into(),
-            ));
-        }
-        None => {
-            acl::require_permission(
-                &state.pool,
-                &claims,
-                TargetKind::Collection,
-                coll_id,
-                PermissionLevel::CreateObject,
-            )
-            .await?;
-        }
-    }
-
-    // Resolve target leaf storage resource via composable resource hierarchy
-    let leaf = resc::resolve_upload_leaf(&state, req.resource_name.as_deref()).await?;
-    let resource_id = leaf.resource_id;
-    let mover_url = leaf.mover_url;
-
-    let mut tx = state.pool.begin().await?;
-
-    let existing_obj: Option<Uuid> = crate::catalog::objects::find_id(&mut tx, coll_id, &obj_name)
-    .await?;
-
-    let is_new_object = existing_obj.is_none();
-    let delta_objects = if is_new_object { 1 } else { 0 };
-    quota::check_logical_quota_for_write(
-        &state.pool,
-        &coll_path,
-        delta_objects,
-        i64::try_from(req.size_bytes).unwrap_or(i64::MAX),
-    )
-    .await?;
-
-    let object_id = match existing_obj {
-        Some(id) if req.force => {
-            require_object_unlocked(&state.pool, id).await?;
-            sqlx::query(
-                "UPDATE replicas SET status = $2, modified_at = NOW() WHERE object_id = $1",
-            )
-            .bind(id)
-            .bind(ReplicaStatus::WriteLocked)
-            .execute(&mut *tx)
-            .await?;
-            id
-        }
-        Some(_) => {
-            return Err(ApiError(
-                StatusCode::CONFLICT,
-                "data object already exists (use -f to overwrite)".into(),
-            ));
-        }
-        None => {
-            let id = Uuid::new_v4();
-            sqlx::query(
-                "INSERT INTO data_objects (object_id, collection_id, name, owner_id) \
-                 VALUES ($1, $2, $3, $4)",
-            )
-            .bind(id)
-            .bind(coll_id)
-            .bind(&obj_name)
-            .bind(claims.principal_id)
-            .execute(&mut *tx)
-            .await?;
-            id
-        }
-    };
-
-    let replica_id = Uuid::new_v4();
-    let replica_num: i32 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1",
-    )
-    .bind(object_id)
-    .fetch_one(&mut *tx)
-    .await?;
-    let rel_physical = format!(
-        "{}/{}",
-        coll_path.trim_start_matches('/'),
-        obj_name
-    );
-
-    sqlx::query(
-        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, $4, $5, 0, $6)",
-    )
-    .bind(replica_id)
-    .bind(object_id)
-    .bind(resource_id)
-    .bind(replica_num)
-    .bind(&rel_physical)
-    .bind(ReplicaStatus::Intermediate)
-    .execute(&mut *tx)
-    .await?;
-
-    tx.commit().await?;
-
-    if is_new_object {
-        acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
-    }
-
-    let loc = mover::ReplicaLoc { replica_id, physical_path: rel_physical, mover_url: mover_url.clone() };
+    let ctx = ctx::OpCtx::from_http(&state, &claims);
+    let h = ops::write::begin(&ctx, http_write_req(&req.logical_path, req.resource_name.clone(), req.force, req.size_bytes)?).await?;
     let ticket = state
         .mover
-        .client_ticket(&loc, TicketOp::Upload, req.size_bytes.max(1), transfer_ticket_ttl_secs(req.size_bytes))
+        .client_ticket(&h.replica, TicketOp::Upload, req.size_bytes.max(1), transfer_ticket_ttl_secs(req.size_bytes))
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(InitiateUploadResponse { replica_id: h.replica.replica_id, mover_url: h.replica.mover_url, ticket }))
+}
 
-    Ok(Json(InitiateUploadResponse {
-        replica_id,
-        mover_url,
-        ticket,
-    }))
+/// A `write::begin` request for an HTTP upload or copy: the client writes a new replica.
+fn http_write_req(path: &str, resource: Option<String>, force: bool, size: u64) -> Result<ops::write::WriteReq, ApiError> {
+    Ok(ops::write::WriteReq {
+        path: path::LogicalPath::parse(path)?,
+        resource,
+        create: true,
+        truncate: false,
+        parents: false,
+        open_flags: 0,
+        force,
+        size_hint: size,
+    })
 }
 
 async fn complete_upload(
@@ -1310,99 +1182,10 @@ async fn complete_upload(
     let claims = authenticate(&headers, &state)?;
     let receipt = verify_receipt(&req.signed_receipt, &state.mover_vk)
         .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid commit receipt: {e}")))?;
-
-    let meta_row = sqlx::query(
-        "SELECT object_id, resource_id FROM replicas WHERE replica_id = $1 AND status = 'intermediate'",
-    )
-    .bind(receipt.replica_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "intermediate replica not found".into()))?;
-
-    let object_id: Uuid = meta_row.get("object_id");
-    let resource_id: Uuid = meta_row.get("resource_id");
-
-    acl::require_permission(
-        &state.pool,
-        &claims,
-        TargetKind::Object,
-        object_id,
-        PermissionLevel::ModifyObject,
-    )
-    .await?;
-
-    let mut tx = state.pool.begin().await?;
-    let updated = sqlx::query(
-        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
-         WHERE replica_id = $3 AND status = $5",
-    )
-    .bind(receipt.bytes_written as i64)
-    .bind(&receipt.sha256)
-    .bind(receipt.replica_id)
-    .bind(ReplicaStatus::Good)
-    .bind(ReplicaStatus::Intermediate)
-    .execute(&mut *tx)
-    .await?;
-
-    if updated.rows_affected() == 0 {
-        return Err(ApiError(
-            StatusCode::NOT_FOUND,
-            "intermediate replica not found".into(),
-        ));
-    }
-
-    // Release logical lock on overwritten siblings (mark stale)
-    let had_siblings = sqlx::query(
-        "UPDATE replicas SET status = $3, modified_at = NOW() \
-         WHERE object_id = $1 AND replica_id <> $2 AND status = $4",
-    )
-    .bind(object_id)
-    .bind(receipt.replica_id)
-    .bind(ReplicaStatus::Stale)
-    .bind(ReplicaStatus::WriteLocked)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected()
-        > 0;
-
-    // Transactional outbox event for async PEPs (auditing, tiering, replication)
-    let event_payload = serde_json::json!({
-        "replica_id": receipt.replica_id,
-        "physical_path": receipt.physical_path,
-        "bytes_written": receipt.bytes_written,
-        "sha256": receipt.sha256,
-        "actor": claims.username,
-    });
-    sqlx::query("INSERT INTO outbox_events (topic, payload) VALUES ('object.put', $1)")
-        .bind(event_payload)
-        .execute(&mut *tx)
-        .await?;
-
-    tx.commit().await?;
-
-    // Update built-in logical quota counters on monitored ancestor collections
-    if let Ok(Some(cpath)) = sqlx::query_scalar::<_, String>(
-        "SELECT c.path FROM collections c JOIN data_objects d ON d.collection_id = c.collection_id WHERE d.object_id = $1",
-    )
-    .bind(object_id)
-    .fetch_optional(&state.pool)
-    .await
-    {
-        let obj_delta = if had_siblings { 0 } else { 1 };
-        best_effort::log_and_continue(
-            quota::record_logical_quota_delta(&state.pool, &cpath, obj_delta, receipt.bytes_written as i64)
-                .await,
-            "logical quota counter update",
-        );
-    }
-
-    // Synchronous replication fan-out when committed leaf sits under a 'replication' ancestor
-    let repl_targets = resc::find_replication_targets(&state, resource_id).await?;
-    for target_leaf in repl_targets {
-        repl::replicate_object_to_leaf(&state, object_id, &target_leaf, &claims.username, false)
-            .await?;
-    }
-
+    let ctx = ctx::OpCtx::from_http(&state, &claims);
+    let h = ops::write::resume(&ctx, receipt.replica_id).await?;
+    let written = mover::Written { bytes: receipt.bytes_written, sha256_hex: receipt.sha256 };
+    ops::write::commit(&ctx, &h, &written, None).await?;
     Ok(StatusCode::OK)
 }
 
@@ -1419,13 +1202,14 @@ struct CopyObjectRequest {
 /// `POST /v1/objects/copy`: server-side copy of one data object. The data streams from the
 /// source replica's mover to the destination's in chunks; it does not pass through the
 /// client. The same ACL, quota, lock and replication rules apply as for a download followed
-/// by an upload (`initiate_download`, `initiate_upload`, `complete_upload` are reused), and
-/// the destination is committed only after the mover's receipt matches the bytes read.
+/// by an upload (`initiate_download`, then the HTTP write lifecycle), and the destination
+/// is committed only after the mover's receipt matches the bytes read.
 async fn copy_object_endpoint(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<CopyObjectRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
     let src_path = req.src_path.trim_end_matches('/').to_string();
     let dst_path = req.dst_path.trim_end_matches('/').to_string();
     if src_path == dst_path {
@@ -1441,63 +1225,23 @@ async fn copy_object_endpoint(
         .bind(src.replica_id)
         .fetch_one(&state.pool)
         .await?;
-    let Json(up) = initiate_upload(
-        State(state.clone()),
-        headers.clone(),
-        Json(InitiateUploadRequest {
-            logical_path: dst_path.clone(),
-            resource_name: req.resource_name.clone(),
-            size_bytes: src.size_bytes,
-            force: req.force,
-        }),
-    )
-    .await?;
-    let (dst_oid, dst_ppath): (Uuid, String) =
-        sqlx::query_as("SELECT object_id, physical_path FROM replicas WHERE replica_id = $1")
-            .bind(up.replica_id)
-            .fetch_one(&state.pool)
-            .await?;
+    let ctx = ctx::OpCtx::from_http(&state, &claims);
+    let h = ops::write::begin(&ctx, http_write_req(&dst_path, req.resource_name.clone(), req.force, src.size_bytes)?).await?;
     let src_loc = mover::ReplicaLoc { replica_id: src.replica_id, physical_path: src_ppath, mover_url: src.mover_url };
-    let dst_loc = mover::ReplicaLoc { replica_id: up.replica_id, physical_path: dst_ppath, mover_url: up.mover_url };
 
-    let written = match state.mover.copy(&src_loc, &dst_loc).await {
+    let written = match state.mover.copy(&src_loc, &h.replica).await {
         Ok(w) => w,
         Err(e) => {
             tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "server-side copy failed");
             // Drop the new replica; an overwritten object keeps its old replicas.
-            mover::delete_quietly(&*state.mover, &dst_loc).await;
-            best_effort::log_and_continue(
-                sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(up.replica_id).execute(&state.pool).await,
-                "copy cleanup: drop new replica",
-            );
-            best_effort::log_and_continue(
-                sqlx::query("UPDATE replicas SET status = $2 WHERE object_id = $1 AND status = $3")
-                    .bind(dst_oid)
-                    .bind(ReplicaStatus::Good)
-                    .bind(ReplicaStatus::WriteLocked)
-                    .execute(&state.pool)
-                    .await,
-                "copy cleanup: unlock old replicas",
-            );
-            best_effort::log_and_continue(
-                sqlx::query("DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)")
-                    .bind(dst_oid)
-                    .execute(&state.pool)
-                    .await,
-                "copy cleanup: drop empty object",
-            );
+            ops::write::abandon(&ctx, &h).await;
             return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}")));
         }
     };
-    complete_upload(
-        State(state.clone()),
-        headers,
-        Json(CompleteUploadRequest { signed_receipt: written.signed_receipt.clone() }),
-    )
-    .await?;
+    let out = ops::write::commit(&ctx, &h, &written, None).await?;
     Ok(Json(serde_json::json!({
-        "bytes": written.bytes,
-        "sha256": written.sha256_hex,
+        "bytes": out.bytes,
+        "sha256": out.sha256_hex,
     })))
 }
 

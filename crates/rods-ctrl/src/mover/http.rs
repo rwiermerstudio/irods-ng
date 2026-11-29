@@ -130,7 +130,7 @@ impl Mover for HttpMover {
         if receipt.replica_id != loc.replica_id {
             bail!("mover receipt is for replica {}, expected {}", receipt.replica_id, loc.replica_id);
         }
-        Ok(Written { bytes: receipt.bytes_written, sha256_hex: receipt.sha256, signed_receipt: fin.signed_receipt })
+        Ok(Written { bytes: receipt.bytes_written, sha256_hex: receipt.sha256 })
     }
 
     /// Streams the source in [`CHUNK_SIZE`] pieces with a few chunk uploads in flight, so

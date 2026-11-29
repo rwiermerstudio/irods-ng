@@ -236,6 +236,8 @@ pub(super) async fn open_data_obj(
             truncate: is_create || (open_flags & O_TRUNC) != 0,
             parents: false,
             open_flags,
+            force: true,
+            size_hint: 0,
         };
         let h = match ops::write::begin(&ctx, req).await {
             Ok(h) => h,

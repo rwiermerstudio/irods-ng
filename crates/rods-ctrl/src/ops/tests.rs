@@ -1,6 +1,6 @@
-//! `ops::collection` and the trash helpers under each front end's `Profile`
-//! (`--features db-tests`, `DATABASE_URL`). No rule engine and no mover: PEPs are not
-//! registered, so `ctx.pre` allows, and the replicas here have no files.
+//! The ops under each front end's `Profile` (`--features db-tests`, `DATABASE_URL`). No
+//! rule engine: PEPs are not registered, so `ctx.pre` allows. Replica files live in the
+//! `FakeMover` of the test `AppState`.
 
 use rods_core::{SessionClaims, TargetKind};
 use sqlx::PgPool;
@@ -415,4 +415,132 @@ async fn purging_a_collection_drops_its_avus(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(left, 0);
+}
+
+// ---------------------------------------------------------------------------------------
+// write::begin / commit / abandon (against the FakeMover)
+// ---------------------------------------------------------------------------------------
+
+use super::write::{abandon, begin, commit, WriteReq};
+use rods_core::ReplicaStatus;
+
+async fn add_resource(e: &Env, name: &str) {
+    sqlx::query(
+        "INSERT INTO resources (resource_id, name, kind, mover_url, vault_path) VALUES ($1, $2, 'unixfilesystem', $3, '/tmp/v')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(name)
+    .bind(format!("http://{name}.invalid"))
+    .execute(&e.state.pool)
+    .await
+    .unwrap();
+}
+
+fn wreq(path: &str, truncate: bool, parents: bool) -> WriteReq {
+    WriteReq { path: p(path), resource: None, create: true, truncate, parents, open_flags: 0 }
+}
+
+async fn replica_row(e: &Env, rid: Uuid) -> (ReplicaStatus, i64, Option<String>, String) {
+    sqlx::query_as("SELECT status, size_bytes, checksum, physical_path FROM replicas WHERE replica_id = $1")
+        .bind(rid)
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap()
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn write_lifecycle_under_wire_and_internal(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    for (i, prof) in [&Profile::IRODS_WIRE, &Profile::INTERNAL].into_iter().enumerate() {
+        let ctx = ctx(&e, &alice, prof);
+        let coll = format!("/{ZONE}/home/{ALICE}/w{i}");
+        let path = format!("{coll}/f.txt");
+        // Only the internal RPC creates missing collections.
+        assert!(matches!(begin(&ctx, wreq(&path, true, false)).await, Err(OpError::NotFound(_))));
+
+        let h = begin(&ctx, wreq(&path, true, true)).await.unwrap();
+        assert!(h.created_object && h.was_truncated && h.size == 0);
+        assert_eq!(h.replica.mover_url, "http://aResc.invalid");
+        assert_eq!(e.mover.get(&h.replica).unwrap(), b"", "the empty file exists before any data");
+        let (status, _, _, ppath) = replica_row(&e, h.replica.replica_id).await;
+        assert_eq!(status, prof.new_replica);
+        assert_eq!(ppath, format!("home/{ALICE}/w{i}/f.txt"));
+        assert_eq!(h.pep_resc_name, if prof.pep_resc_name == crate::ctx::PepRescName::Requested { "irodsResc" } else { "aResc" });
+
+        e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(b"hello")).await.unwrap();
+        let written = e.state.mover.finalize(&h.replica).await.unwrap();
+        assert_eq!(commit(&ctx, &h, &written, None).await.unwrap().bytes, 5);
+        let (status, size, sum, _) = replica_row(&e, h.replica.replica_id).await;
+        assert_eq!((status, size, sum), (ReplicaStatus::Good, 5, Some(written.irods_checksum())));
+
+        // An existing object: the same replica, emptied only on request.
+        let again = begin(&ctx, wreq(&path, false, true)).await.unwrap();
+        assert_eq!(again.replica.replica_id, h.replica.replica_id);
+        assert!(!again.created_object && !again.was_truncated);
+        assert_eq!(again.size, 5);
+        assert_eq!(e.mover.get(&h.replica).unwrap(), b"hello");
+        let trunc = begin(&ctx, wreq(&path, true, true)).await.unwrap();
+        assert_eq!((trunc.size, trunc.was_truncated), (0, true));
+        assert_eq!(e.mover.get(&h.replica).unwrap(), b"");
+
+        // iput -K: a different checksum is reported, after the commit.
+        e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(b"x")).await.unwrap();
+        let written = e.state.mover.finalize(&h.replica).await.unwrap();
+        assert!(matches!(commit(&ctx, &trunc, &written, Some("sha2:nope")).await, Err(OpError::ChecksumMismatch)));
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.1, 1);
+
+        // Abandoning a write to an existing object marks its replica stale.
+        abandon(&ctx, &trunc).await;
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.0, ReplicaStatus::Stale);
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn write_permissions_inheritance_and_failed_create(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let admin = claims(&e, ADMIN).await;
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+
+    // No CreateObject on someone else's home, no ModifyObject on someone else's object.
+    let admin_home = format!("/{ZONE}/home/{ADMIN}");
+    assert!(matches!(begin(&wire, wreq(&format!("{admin_home}/x"), true, false)).await, Err(OpError::Denied(_))));
+    let theirs = begin(&ctx(&e, &admin, &Profile::IRODS_WIRE), wreq(&format!("{admin_home}/y"), true, false)).await.unwrap();
+    assert!(matches!(begin(&wire, wreq(theirs.path.as_str(), false, false)).await, Err(OpError::Denied(_))));
+
+    // The wire copies every collection ACL to a new object; the internal RPC only with the
+    // inheritance flag.
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let home_id = collections::find_id(&mut e.state.pool.acquire().await.unwrap(), &p(&home)).await.unwrap().unwrap();
+    sqlx::query("INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('collection', $1, $2, $3)")
+        .bind(home_id)
+        .bind(admin.principal_id)
+        .bind(rods_core::PermissionLevel::ReadObject as i16)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+    let acl_count = |oid: Uuid| {
+        let pool = e.state.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM acls WHERE target_kind = 'object' AND target_id = $1 AND principal_id = $2")
+                .bind(oid)
+                .bind(admin.principal_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let w = begin(&wire, wreq(&format!("{home}/wire.txt"), true, false)).await.unwrap();
+    let i = begin(&internal, wreq(&format!("{home}/internal.txt"), true, false)).await.unwrap();
+    assert_eq!((acl_count(w.object_id).await, acl_count(i.object_id).await), (1, 0));
+
+    // A new file the mover cannot create leaves nothing behind.
+    e.mover.fail_next("truncate");
+    let failed = format!("{home}/failed.txt");
+    assert!(matches!(begin(&wire, wreq(&failed, true, false)).await, Err(OpError::Mover(_))));
+    assert!(obj_at(&e, &failed).await.is_none());
 }

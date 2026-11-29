@@ -74,3 +74,69 @@ pub(crate) async fn set_status(c: &mut PgConnection, replica_id: Uuid, status: r
         .await?;
     Ok(())
 }
+
+/// The replica a write to an existing object goes to: its first good replica, else its
+/// first replica of any status.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct WriteTarget {
+    pub object_id: Uuid,
+    pub replica_id: Uuid,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub size_bytes: i64,
+    pub resc_name: String,
+}
+
+pub(crate) async fn write_target(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<WriteTarget>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name \
+         FROM data_objects d \
+         JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE d.collection_id = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(coll_id)
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Insert an empty replica.
+pub(crate) async fn insert(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    object_id: Uuid,
+    resource_id: Uuid,
+    replica_num: i32,
+    physical_path: &str,
+    status: rods_core::ReplicaStatus,
+) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
+         VALUES ($1, $2, $3, $4, $5, 0, $6)",
+    )
+    .bind(replica_id)
+    .bind(object_id)
+    .bind(resource_id)
+    .bind(replica_num)
+    .bind(physical_path)
+    .bind(status)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// Record finished data: size and checksum from the mover's receipt, status `good`.
+pub(crate) async fn commit(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64, checksum: &str) -> Result<(), OpError> {
+    sqlx::query(
+        "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
+    )
+    .bind(size_bytes)
+    .bind(checksum)
+    .bind(replica_id)
+    .bind(rods_core::ReplicaStatus::Good)
+    .execute(c)
+    .await?;
+    Ok(())
+}

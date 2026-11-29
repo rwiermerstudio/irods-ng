@@ -376,7 +376,11 @@ impl Wire {
     }
 
     async fn call(&mut self, api: i32, xml: &str) -> IrodsMsg {
-        write_msg(&mut self.s, "RODS_API_REQ", api, xml, "", &[]).await.unwrap();
+        self.call_bs(api, xml, &[]).await
+    }
+
+    async fn call_bs(&mut self, api: i32, xml: &str, bs: &[u8]) -> IrodsMsg {
+        write_msg(&mut self.s, "RODS_API_REQ", api, xml, "", bs).await.unwrap();
         read_msg(&mut self.s).await.unwrap().expect("server closed the connection")
     }
 }
@@ -876,4 +880,52 @@ async fn internal_write_read_copy_and_checksum(pool: PgPool) {
     let (st, _) = msi(&e, "write_object", serde_json::json!({ "path": failed, "content_b64": B64.encode(b"x") })).await;
     assert_eq!(st, SYS_INTERNAL_ERR);
     assert!(!obj_exists(&e.state.pool, &failed).await);
+}
+
+fn opened(fd: i32, len: usize) -> String {
+    format!(
+        "<OpenedDataObjInp_PI>\n<l1descInx>{fd}</l1descInx>\n<len>{len}</len>\n<whence>0</whence>\n<oprType>0</oprType>\n\
+         <offset>0</offset>\n<bytesWritten>0</bytesWritten>\n{}</OpenedDataObjInp_PI>\n",
+        kvp(&[])
+    )
+}
+
+#[sqlx::test(migrations = false)]
+async fn wire_create_write_close_read(pool: PgPool) {
+    let e = env(pool).await;
+    register(&e, &format!("{HOME}/seed.txt")).await; // a resource for new replicas
+    let path = format!("{HOME}/put.txt");
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+
+    let fd = w.call(DATA_OBJ_CREATE_AN, &data_obj_inp(&path, &[])).await.int_info;
+    assert!(fd >= 3, "create: {fd}");
+    let r = w.call_bs(DATA_OBJ_WRITE_AN, &opened(fd, 5), b"hello").await;
+    assert_eq!(r.int_info, 5, "{}", r.error_msg);
+    let r = w.call(DATA_OBJ_CLOSE_AN, &opened(fd, 0)).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    let (rid, _) = good_replicas(&e.state.pool, &path).await[0];
+    assert_eq!(e.mover.get_id(rid).unwrap(), b"hello");
+    let (size, sum): (i64, Option<String>) =
+        sqlx::query_as("SELECT size_bytes, checksum FROM replicas WHERE replica_id = $1")
+            .bind(rid)
+            .fetch_one(&e.state.pool)
+            .await
+            .unwrap();
+    assert_eq!(size, 5);
+    assert!(sum.unwrap().starts_with("sha2:"));
+
+    let fd = w.call(DATA_OBJ_OPEN_AN, &data_obj_inp(&path, &[])).await.int_info;
+    assert!(fd >= 3, "open: {fd}");
+    let r = w.call(DATA_OBJ_READ_AN, &opened(fd, 100)).await;
+    assert_eq!((r.int_info, r.bs.as_slice()), (5, &b"hello"[..]), "{}", r.error_msg);
+    assert_eq!(w.call(DATA_OBJ_CLOSE_AN, &opened(fd, 0)).await.int_info, 0);
+
+    // A write the mover refuses fails the close and leaves the replica stale.
+    let fd = w.call(DATA_OBJ_CREATE_AN, &data_obj_inp(&path, &[])).await.int_info;
+    assert!(fd >= 3, "create again: {fd}");
+    e.mover.fail_next("put_chunk");
+    w.call_bs(DATA_OBJ_WRITE_AN, &opened(fd, 1), b"x").await;
+    let r = w.call(DATA_OBJ_CLOSE_AN, &opened(fd, 0)).await;
+    assert_eq!(r.int_info, SYS_INTERNAL_ERR);
+    assert!(good_replicas(&e.state.pool, &path).await.is_empty());
 }

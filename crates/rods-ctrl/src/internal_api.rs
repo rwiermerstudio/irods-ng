@@ -1,7 +1,7 @@
 //! Fast internal HTTP RPC endpoints on rods-ctrl used by the Stock Yoda Rule Engine
 //! for GenQuery1 and all iRODS / UU / Sudo microservices.
 
-use rods_core::{ReplicaStatus, TargetKind};
+use rods_core::TargetKind;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
@@ -679,21 +679,22 @@ async fn msi_op(
             let Ok(data) = B64.decode(s("content_b64")) else {
                 return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "content_b64 is not valid base64" }) }));
             };
-            let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &path).await? else {
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let Some(h) = begin_rule_write(&ctx, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            let written = match mover::write_all(&*state.mover, &loc, bytes::Bytes::from(data)).await {
+            let written = match mover::write_all(&*state.mover, &h.replica, bytes::Bytes::from(data)).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(path = %path, error = %format!("{e:#}"), "write_object failed");
-                    ops::write::abandon(&state, oid, &loc, created).await;
+                    ops::write::abandon(&ctx, &h).await;
                     return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
-            commit_rule_write(&state, &claims, &path, oid, &loc, &written).await?;
+            let out = ops::write::commit(&ctx, &h, &written, None).await?;
             Ok(Json(InternalMsiResp {
                 status: 0,
-                data: serde_json::json!({ "bytes_written": written.bytes }),
+                data: serde_json::json!({ "bytes_written": out.bytes }),
             }))
         }
         "copy_object" => {
@@ -708,21 +709,22 @@ async fn msi_op(
             if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/') {
                 return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
             }
-            let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &dst_path).await? else {
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let Some(h) = begin_rule_write(&ctx, &dst_path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            let written = match state.mover.copy(&src.loc, &loc).await {
+            let written = match state.mover.copy(&src.loc, &h.replica).await {
                 Ok(w) => w,
                 Err(e) => {
                     tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "copy_object failed");
-                    ops::write::abandon(&state, oid, &loc, created).await;
+                    ops::write::abandon(&ctx, &h).await;
                     return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
                 }
             };
-            commit_rule_write(&state, &claims, &dst_path, oid, &loc, &written).await?;
+            let out = ops::write::commit(&ctx, &h, &written, None).await?;
             Ok(Json(InternalMsiResp {
                 status: 0,
-                data: serde_json::json!({ "bytes_written": written.bytes }),
+                data: serde_json::json!({ "bytes_written": out.bytes }),
             }))
         }
         "chksum_object" => {
@@ -1002,136 +1004,14 @@ async fn replica_for_path(state: &AppState, path: &str) -> Result<Option<SrcRepl
     }))
 }
 
-/// The replica a rule write to `path` goes to: the existing object's, or a new object on
-/// the default resource (creating parent collections). Returns `created` for cleanup.
-async fn dst_replica_for_write(
-    state: &AppState,
-    claims: &SessionClaims,
-    path: &str,
-) -> Result<Option<(Uuid, mover::ReplicaLoc, bool)>, ApiError> {
-    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+/// Start a write from a rule (`write_object`, `copy_object`), creating missing parent
+/// collections as these ops always have. `None` for a path that is not a valid logical path.
+async fn begin_rule_write(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Option<ops::write::WriteHandle>, ApiError> {
+    let Ok(path) = crate::path::LogicalPath::parse(path) else {
         return Ok(None);
     };
-    let coll_id = create_coll_internal(state, claims, cp, true).await?;
-    let existing = sqlx::query(
-        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
-         FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE d.collection_id = $1 AND d.name = $2 \
-         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-    )
-    .bind(coll_id)
-    .bind(name)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    if let Some(row) = existing {
-        acl::require_permission(&state.pool, claims, TargetKind::Object, row.get(0), PermissionLevel::ModifyObject).await?;
-        let loc = mover::ReplicaLoc {
-            replica_id: row.get(1),
-            physical_path: row.get(2),
-            mover_url: row.get(3),
-        };
-        return Ok(Some((row.get(0), loc, false)));
-    }
-    acl::require_permission(&state.pool, claims, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
-    let rrow = sqlx::query(
-        "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
-    )
-    .fetch_one(&state.pool)
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let resc_id: Uuid = rrow.get(0);
-    let murl: String = rrow.get(1);
-    let oid = Uuid::new_v4();
-    let rid = Uuid::new_v4();
-    let ppath = format!(
-        "{}/{}",
-        cp.trim_start_matches(&format!("/{}/", state.zone_name)).trim_start_matches('/'),
-        name
-    );
-    sqlx::query(
-        "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
-         VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-    )
-    .bind(oid)
-    .bind(coll_id)
-    .bind(name)
-    .bind(claims.principal_id)
-    .execute(&state.pool)
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, oid).await.map_err(ApiError::from)?;
-    // 'intermediate' until the mover has confirmed the bytes.
-    sqlx::query(
-        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-         VALUES ($1, $2, $3, 0, $4, 0, $5)",
-    )
-    .bind(rid)
-    .bind(oid)
-    .bind(resc_id)
-    .bind(&ppath)
-    .bind(ReplicaStatus::Intermediate)
-    .execute(&state.pool)
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Some((oid, mover::ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, true)))
-}
-
-/// Record a finished rule write (size and checksum from the mover's receipt) and fire
-/// `pep_resource_modified_post` as iRODS does.
-async fn commit_rule_write(
-    state: &AppState,
-    claims: &SessionClaims,
-    path: &str,
-    oid: Uuid,
-    loc: &mover::ReplicaLoc,
-    written: &mover::Written,
-) -> Result<(), ApiError> {
-    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3")
-        .bind(written.bytes as i64)
-        .bind(written.irods_checksum())
-        .bind(loc.replica_id)
-        .bind(ReplicaStatus::Good)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
-        .bind(oid)
-        .execute(&state.pool)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    // A write from a rule (msiDataObjWrite/Close, msiDataObjCopy) modifies the replica like
-    // any other write: iRODS fires pep_resource_modified_post (Yoda ingests
-    // yoda-metadata.json and schedules revisions there). As on iRODS, the post-PEP completes
-    // before the write returns to the calling rule.
-    let resc_name: String = sqlx::query_scalar(
-        "SELECT res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.replica_id = $1",
-    )
-    .bind(loc.replica_id)
-    .fetch_optional(&state.pool)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or_default();
-    let pep_ctx = crate::pep::PepContext {
-        client_user: claims.username.clone(),
-        client_zone: claims.zone_name.clone(),
-        proxy_user: claims.username.clone(),
-        proxy_zone: claims.zone_name.clone(),
-        is_admin: claims.is_admin,
-        session_token: rods_core::sign_payload(claims, &state.ctrl_sk).unwrap_or_default(),
-        obj_path: path.trim_end_matches('/').to_string(),
-        physical_path: loc.physical_path.clone(),
-        resc_name,
-        data_size: written.bytes as i64,
-        ..Default::default()
-    };
-    state
-        .pep
-        .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
-        .await;
-    Ok(())
+    let req = ops::write::WriteReq { path, resource: None, create: true, truncate: false, parents: true, open_flags: 0 };
+    Ok(Some(ops::write::begin(ctx, req).await?))
 }
 
 async fn apply_acl_single(

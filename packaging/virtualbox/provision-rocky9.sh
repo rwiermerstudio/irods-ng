@@ -138,6 +138,8 @@ TMPFILES
 systemd-tmpfiles --create /etc/tmpfiles.d/irods-ng.conf
 chown -R rods:rods "$DATA" /etc/irods-ng
 chmod 0700 "$SECRETS"
+# Yoda writes publication and job logs to the stock iRODS log directory.
+install -d -o rods -g rods -m 0750 /var/lib/irods /var/lib/irods/log
 
 # ---------------------------------------------------------------------------------------------
 # 3. irods-ng source checkout & build (skipped when the installed build matches the checkout)

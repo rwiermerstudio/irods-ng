@@ -342,6 +342,7 @@ pub(super) async fn handle_exec_rule(
 
     let resp = engine_client
         .post(format!("{engine_base}/v1/exec_rule"))
+        .timeout(state.pep.rule_exec_timeout())
         .json(&payload)
         .send()
         .await;

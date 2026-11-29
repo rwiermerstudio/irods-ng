@@ -236,12 +236,14 @@ class Callback:
         data = resp.json()
         return [["" if c is None else str(c) for c in row] for row in data.get("rows", [])]
 
-    def _msi_rpc(self, op: str, params: Dict[str, Any], as_admin: bool = False) -> Dict[str, Any]:
+    def _msi_rpc(
+        self, op: str, params: Dict[str, Any], as_admin: bool = False, timeout: Optional[float] = 30
+    ) -> Dict[str, Any]:
         resp = _HTTP.session().post(
             f"{self._ctrl_url}/v1/internal/msi",
             headers=self._headers(),
             json={"op": op, "params": params, "as_admin": as_admin},
-            timeout=30,
+            timeout=timeout,
         )
         if resp.status_code != 200:
             return {"status": -154000, "data": {"error": resp.text}}
@@ -456,18 +458,45 @@ class Callback:
             path = parts.get("objPath", path)
             flags = parts.get("openFlags", "")
             writable = ("O_WRONLY" in flags) or ("O_RDWR" in flags) or ("O_CREAT" in flags)
-        r = self._msi_rpc("read_object", {"path": path})
-        if r["status"] != 0:
-            if writable:
-                buf = bytearray()
-            else:
-                return self._err(r["status"], inp, -1)
-        else:
-            buf = bytearray(base64.b64decode(r["data"].get("content_b64", "")))
         new_fd = self._next_fd
+        if not writable:
+            # Read-only: read ranges from rods-ctrl on demand instead of loading the object.
+            r = self._msi_rpc("read_object", {"path": path, "offset": 0, "length": 0})
+            if r["status"] != 0:
+                return self._err(r["status"], inp, -1)
+            self._next_fd += 1
+            self._open_fds[new_fd] = {
+                "path": path, "buf": None, "size": int(r["data"].get("size", 0)), "pos": 0, "dirty": False,
+            }
+            return self._ok(inp, new_fd)
+        # Writable: rule writes are small (metadata JSON); buffer them and write on close.
+        buf = bytearray()
+        r = self._msi_rpc("read_object", {"path": path})
+        if r["status"] == 0:
+            buf = bytearray(base64.b64decode(r["data"].get("content_b64", "")))
+        elif r["status"] != -310000:
+            return self._err(r["status"], inp, -1)
         self._next_fd += 1
         self._open_fds[new_fd] = {"path": path, "buf": buf, "pos": 0, "dirty": False}
         return self._ok(inp, new_fd)
+
+    _READ_RPC_MAX = 8 * 1024 * 1024
+
+    def _read_range(self, path: str, offset: int, length: int) -> Optional[bytes]:
+        """Read [offset, offset+length) from rods-ctrl in pieces; None on error."""
+        out = bytearray()
+        while length > 0:
+            n = min(length, self._READ_RPC_MAX)
+            r = self._msi_rpc("read_object", {"path": path, "offset": offset, "length": n})
+            if r["status"] != 0:
+                return None
+            piece = base64.b64decode(r["data"].get("content_b64", ""))
+            out += piece
+            if len(piece) < n:
+                break
+            offset += n
+            length -= n
+        return bytes(out)
 
     def msiDataObjRead(self, fd: Any, length: Any, out_buf: Any = None) -> Dict[str, Any]:
         info = self._open_fds.get(int(fd))
@@ -475,13 +504,19 @@ class Callback:
             return self._err(-154000, fd, length, irods_types.BytesBuf(b""))
         n = int(length)
         pos = info["pos"]
-        chunk = bytes(info["buf"][pos : pos + n])
+        if info["buf"] is None:
+            n = max(0, min(n, info["size"] - pos))
+            chunk = self._read_range(info["path"], pos, n) if n else b""
+            if chunk is None:
+                return self._err(-154000, fd, length, irods_types.BytesBuf(b""))
+        else:
+            chunk = bytes(info["buf"][pos : pos + n])
         info["pos"] = pos + len(chunk)
         return self._ok(fd, length, irods_types.BytesBuf(chunk, len(chunk)))
 
     def msiDataObjWrite(self, fd: Any, data: Any, out_len: int = 0) -> Dict[str, Any]:
         info = self._open_fds.get(int(fd))
-        if not info:
+        if not info or info["buf"] is None:
             return self._err(-154000, fd, data, 0)
         raw = data.get_bytes() if isinstance(data, irods_types.BytesBuf) else (
             data if isinstance(data, (bytes, bytearray)) else str(data).encode("utf-8")
@@ -498,10 +533,13 @@ class Callback:
     def msiDataObjClose(self, fd: Any, status: int = 0) -> Dict[str, Any]:
         info = self._open_fds.pop(int(fd), None)
         if info and info["dirty"]:
-            self._msi_rpc(
+            w = self._msi_rpc(
                 "write_object",
                 {"path": info["path"], "content_b64": base64.b64encode(bytes(info["buf"])).decode("ascii")},
+                timeout=None,
             )
+            if w["status"] != 0:
+                return self._err(w["status"], fd, w["status"])
         return self._ok(fd, 0)
 
     def msiDataObjUnlink(self, inp: str, status: int = 0) -> Dict[str, Any]:
@@ -517,21 +555,23 @@ class Callback:
         return self._ok(src, dst, obj_type, 0)
 
     def msiDataObjCopy(self, src: str, dst: str, opts: str = "", status: int = 0) -> Dict[str, Any]:
-        r = self._msi_rpc("read_object", {"path": str(src)})
-        if r["status"] != 0:
-            return self._err(r["status"], src, dst, opts, r["status"])
-        w = self._msi_rpc("write_object", {"path": str(dst), "content_b64": r["data"].get("content_b64", "")})
+        # rods-ctrl streams the copy between movers; no data passes through the rule engine.
+        # No read timeout: a multi-GiB copy only answers when it is done.
+        w = self._msi_rpc("copy_object", {"src": str(src), "dst": str(dst), "opts": str(opts)}, timeout=None)
         if w["status"] != 0:
             return self._err(w["status"], src, dst, opts, w["status"])
         return self._ok(src, dst, opts, 0)
 
     def msiDataObjChksum(self, path: str, opts: str = "", out_chksum: str = "") -> Dict[str, Any]:
-        r = self._msi_rpc("read_object", {"path": str(path)})
+        force = "forceChksum" in str(opts)
+        r = self._msi_rpc("chksum_object", {"path": str(path), "force": force}, timeout=None)
         if r["status"] != 0:
             return self._err(r["status"], path, opts, "")
-        raw = base64.b64decode(r["data"].get("content_b64", ""))
-        chksum = "sha2:" + base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii")
-        return self._ok(path, opts, chksum)
+        return self._ok(path, opts, r["data"].get("checksum", ""))
+
+    def msiSleep(self, secs: Any = 0, micros: Any = 0) -> Dict[str, Any]:
+        time.sleep(max(0.0, float(str(secs) or 0) + float(str(micros) or 0) / 1e6))
+        return self._ok(secs, micros)
 
     def msiDataObjRepl(self, path: str, opts: str = "", status: int = 0) -> Dict[str, Any]:
         return self._ok(path, opts, 0)
@@ -908,13 +948,23 @@ class Callback:
         # live behind a mover here, so the script gets a local copy instead.
         tmp_path = None
         if str(hint).strip() and str(use_vault).strip() not in ("", "0"):
-            r = self._msi_rpc("read_object", {"path": str(hint)})
+            r = self._msi_rpc("read_object", {"path": str(hint), "offset": 0, "length": 0})
             if r["status"] != 0:
                 res_out = {"stdout": "", "stderr": f"msiExecCmd: cannot read {hint}", "returncode": -1}
                 return self._err(r["status"], cmd, args, host, hint, use_vault, res_out)
+            size = int(r["data"].get("size", 0))
             fd, tmp_path = tempfile.mkstemp(prefix="msiExecCmd-", suffix="-" + os.path.basename(str(hint)))
             with os.fdopen(fd, "wb") as f:
-                f.write(base64.b64decode(r["data"].get("content_b64", "")))
+                off = 0
+                while off < size:
+                    piece = self._read_range(str(hint), off, min(self._READ_RPC_MAX, size - off))
+                    if not piece:
+                        res_out = {"stdout": "", "stderr": f"msiExecCmd: cannot read {hint}", "returncode": -1}
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_path)
+                        return self._err(-154000, cmd, args, host, hint, use_vault, res_out)
+                    f.write(piece)
+                    off += len(piece)
             argv.insert(1, tmp_path)
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=60, check=False)

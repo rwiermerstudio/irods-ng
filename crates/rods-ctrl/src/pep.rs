@@ -605,6 +605,20 @@ struct PostPepJob {
     ctx: PepContext,
 }
 
+/// A duration in seconds from the environment; 0 means "no limit" (a year, as reqwest has no
+/// way to switch a client-level timeout off for one request).
+fn env_secs(name: &str, default: u64) -> Duration {
+    let secs = std::env::var(name)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(default);
+    if secs == 0 {
+        Duration::from_secs(365 * 24 * 3600)
+    } else {
+        Duration::from_secs(secs)
+    }
+}
+
 pub struct PepDispatcher {
     enabled: bool,
     bitset: AtomicPepBitset,
@@ -616,6 +630,10 @@ pub struct PepDispatcher {
     post_mode: PepPostMode,
     post_tx: Option<mpsc::Sender<PostPepJob>>,
     max_depth: u8,
+    /// Per-request timeout for `EXEC_MY_RULE` / `/v1/rules/exec` / delayed rules
+    /// (`RODS_RULE_EXEC_TIMEOUT_SECS`, 0 = none). Separate from the PEP timeout because a
+    /// rule such as Yoda's copy-to-vault legitimately runs for minutes.
+    rule_exec_timeout: Duration,
     native_handlers: Vec<Arc<dyn PepHandler>>,
     pub lock_cache: Arc<YodaLockCache>,
     audit: AuditEmitter,
@@ -640,13 +658,15 @@ impl PepDispatcher {
             .and_then(|v| v.parse::<u8>().ok())
             .unwrap_or(4);
 
+        let pep_timeout = env_secs("RODS_PEP_TIMEOUT_SECS", 15);
+        let rule_exec_timeout = env_secs("RODS_RULE_EXEC_TIMEOUT_SECS", 0);
         let (http, engine_base_url, engine_is_uds) = match engine_url {
             Some(ref u) if u.starts_with("unix://") => {
                 let sock = u.trim_start_matches("unix://");
                 let client = reqwest::Client::builder()
                     .unix_socket(sock)
                     .pool_max_idle_per_host(32)
-                    .timeout(Duration::from_secs(15))
+                    .timeout(pep_timeout)
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
                 (client, Some("http://localhost".to_string()), true)
@@ -655,7 +675,7 @@ impl PepDispatcher {
                 let client = reqwest::Client::builder()
                     .pool_max_idle_per_host(32)
                     .tcp_nodelay(true)
-                    .timeout(Duration::from_secs(15))
+                    .timeout(pep_timeout)
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new());
                 (client, Some(u.trim_end_matches('/').to_string()), false)
@@ -725,6 +745,7 @@ impl PepDispatcher {
             post_mode,
             post_tx,
             max_depth,
+            rule_exec_timeout,
             native_handlers,
             lock_cache,
             audit,
@@ -785,6 +806,11 @@ impl PepDispatcher {
 
     pub fn manifest_version(&self) -> String {
         self.manifest_version.read().unwrap().clone()
+    }
+
+    /// Timeout to set on a rule-execution request (it overrides the client's PEP timeout).
+    pub fn rule_exec_timeout(&self) -> Duration {
+        self.rule_exec_timeout
     }
 
     /// Returns the UDS-or-TCP pooled HTTP client and resolved base URL for `rods-rule-engine`.

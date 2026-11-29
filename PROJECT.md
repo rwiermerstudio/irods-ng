@@ -21,11 +21,12 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 - `main.rs`: CLI (`keygen`, `migrate`, `set-password`, `serve`), app state, HTTP routes.
 - `auth.rs`: `AuthProvider` trait; default provider checks Argon2id hashes only.
 - `pam_temp.rs`: PAM temporary passwords for the native auth step (see Security).
-- `irods/`: wire protocol. `mod.rs` connection loop and API dispatch, `auth.rs` PAM/native/`AUTHENTICATION_APN`, `coll.rs`, `data_obj.rs`, `query.rs`, `transfer.rs` (`DATA_OBJ_PUT`/`GET`/`OPR_COMPLETE` for iput/iget), `trash.rs` (`irm` to `/<zone>/trash`, `irmtrash`). Every handler decodes both `XML_PROT` and `NATIVE_PROT` (the C iCommands always use the latter).
+- `irods/`: wire protocol. `mod.rs` connection loop and API dispatch, `fd_info.rs` + `replica_tokens.rs` GET_FILE_DESCRIPTOR_INFO / REPLICA_CLOSE for multi-threaded clients, `auth.rs` PAM/native/`AUTHENTICATION_APN`, `coll.rs`, `data_obj.rs`, `query.rs`, `transfer.rs` (`DATA_OBJ_PUT`/`GET`/`OPR_COMPLETE` for iput/iget), `trash.rs` (`irm` to `/<zone>/trash`, `irmtrash`). Every handler decodes both `XML_PROT` and `NATIVE_PROT` (the C iCommands always use the latter).
 - `irods_wire.rs`, `irods_native.rs`: framing, TLS, `packStruct` binary codec.
 - `genquery1.rs`, `query.rs`: GenQuery1 and GenQuery2 execution.
 - `acl.rs`, `resc.rs`, `repl.rs`, `tickets.rs`, `quota.rs`, `delay.rs`: catalog features.
 - `pep.rs`, `internal_api.rs`: PEP dispatcher and the internal RPC surface for the rule engine.
+- `mover_io.rs`: checked, chunked reads, writes and streaming copies against rods-mover (every response checked, catalog size and checksum from the mover's receipt). Use it for any new data path; never send one body over the mover's 64 MiB limit.
 - `audit.rs`: audit sinks (JSONL file, webhook, optional AMQP).
 
 ### Migrations
@@ -73,7 +74,7 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 ## Testing
 
 - `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (CI on Linux x86_64/ARM64 and macOS).
-- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, and `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS).
+- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS) and `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules).
 - CI `integration-pgbouncer`: `scripts/e2e-pgbouncer.sh`.
 - CI `integration-icommands`: stock iCommands 5.1.0 (runner) and 4.3.4 (container) run `scripts/icommands/test_icommands.sh` against a fresh stack from `scripts/icommands/start-stack.sh`.
 - Local suites against Yoda / DavRODS / stock iRODS: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`.

@@ -9,11 +9,11 @@ use base64::Engine;
 use chrono::Utc;
 use rods_core::{sign_payload, CapabilityTicket, PermissionLevel, SessionClaims, TicketOp};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use sqlx::Row;
 use uuid::Uuid;
 
 use crate::acl;
+use crate::mover_io;
 use crate::genquery1::{self, GenQuery1Req, GenQuery1Resp};
 use crate::{authenticate, ApiError, AppState};
 
@@ -564,194 +564,104 @@ pub async fn internal_msi(
             }))
         }
         "read_object" => {
+            // Optional `offset`/`length` read a byte range, so rules can read big objects
+            // piecewise instead of moving the whole object as one base64 string. Without
+            // them the whole object is returned, up to READ_OBJECT_MAX.
             let path = s("path");
-            let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+            let Some(src) = replica_for_path(&state, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
             };
-            let row = sqlx::query(
-                "SELECT r.replica_id, r.physical_path, res.mover_url \
-                 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                 JOIN replicas r ON r.object_id = d.object_id \
-                 JOIN resources res ON res.resource_id = r.resource_id \
-                 WHERE c.path = $1 AND d.name = $2 \
-                 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-            )
-            .bind(cp)
-            .bind(name)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let Some(row) = row else {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
-            };
-            let rid: Uuid = row.get(0);
-            let ppath: String = row.get(1);
-            let murl: String = row.get(2);
-            let ticket = CapabilityTicket {
-                replica_id: rid,
-                op: TicketOp::Download,
-                physical_path: ppath,
-                max_bytes: u64::MAX,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
-            };
-            let tok = sign_payload(&ticket, &state.ctrl_sk)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let resp = state
-                .http
-                .get(format!("{}/v1/objects/{rid}", murl.trim_end_matches('/')))
-                .header("x-rods-ticket", tok)
-                .send()
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, e.to_string()))?;
-            if !resp.status().is_success() {
-                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
+            let length = p.get("length").and_then(|v| v.as_u64());
+            if length.is_none() && src.size > READ_OBJECT_MAX {
+                return Ok(Json(InternalMsiResp {
+                    status: -154000,
+                    data: serde_json::json!({
+                        "error": format!("object is {} bytes; read it in ranges (offset/length)", src.size),
+                        "size": src.size,
+                    }),
+                }));
             }
-            let bytes = resp.bytes().await.unwrap_or_default();
+            let len = length.unwrap_or(src.size).min(READ_OBJECT_MAX);
+            let bytes = mover_io::read_range(&state, &src.loc, offset, len)
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             Ok(Json(InternalMsiResp {
                 status: 0,
-                data: serde_json::json!({ "content_b64": B64.encode(&bytes) }),
+                data: serde_json::json!({ "content_b64": B64.encode(&bytes), "size": src.size }),
             }))
         }
         "write_object" => {
             let path = s("path");
-            let content_b64 = s("content_b64");
-            let data = B64.decode(&content_b64).unwrap_or_default();
-            let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+            let Ok(data) = B64.decode(s("content_b64")) else {
+                return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": "content_b64 is not valid base64" }) }));
+            };
+            let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
             };
-            let coll_id = create_coll_internal(&state, &claims, cp, true).await?;
-            let existing = sqlx::query(
-                "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
-                 FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
-                 JOIN resources res ON res.resource_id = r.resource_id \
-                 WHERE d.collection_id = $1 AND d.name = $2 LIMIT 1",
-            )
-            .bind(coll_id)
-            .bind(name)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-            let (oid, rid, ppath, murl) = if let Some(row) = existing {
-                (row.get(0), row.get(1), row.get(2), row.get(3))
-            } else {
-                let rrow = sqlx::query(
-                    "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
-                )
-                .fetch_one(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let resc_id: Uuid = rrow.get(0);
-                let murl: String = rrow.get(1);
-                let oid = Uuid::new_v4();
-                let rid = Uuid::new_v4();
-                let ppath = format!(
-                    "{}/{}",
-                    cp.trim_start_matches(&format!("/{}/", state.zone_name)).trim_start_matches('/'),
-                    name
-                );
-                sqlx::query(
-                    "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
-                     VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-                )
-                .bind(oid)
-                .bind(coll_id)
-                .bind(name)
-                .bind(claims.principal_id)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
-                sqlx::query(
-                    "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-                     VALUES ($1, $2, $3, 0, $4, 0, 'good')",
-                )
-                .bind(rid)
-                .bind(oid)
-                .bind(resc_id)
-                .bind(&ppath)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                (oid, rid, ppath, murl)
+            let written = match mover_io::write_all(&state, &loc, bytes::Bytes::from(data)).await {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::error!(path = %path, error = %format!("{e:#}"), "write_object failed");
+                    mover_io::abandon_write(&state, oid, &loc, created).await;
+                    return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": format!("{e:#}") }) }));
+                }
             };
-
-            let ticket = CapabilityTicket {
-                replica_id: rid,
-                op: TicketOp::Upload,
-                physical_path: ppath.clone(),
-                max_bytes: (data.len() as u64).max(1) + 1024,
-                mover_url: murl.clone(),
-                exp: Utc::now().timestamp() + 120,
-            };
-            let tok = sign_payload(&ticket, &state.ctrl_sk)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let base = murl.trim_end_matches('/');
-            let _ = state
-                .http
-                .post(format!("{base}/v1/objects/{rid}/truncate?size={}", data.len()))
-                .header("x-rods-ticket", &tok)
-                .send()
-                .await;
-            if !data.is_empty() {
-                let _ = state
-                    .http
-                    .put(format!("{base}/v1/chunks/{rid}?offset=0"))
-                    .header("x-rods-ticket", &tok)
-                    .body(data.clone())
-                    .send()
-                    .await;
-            }
-            let sha2_irods = format!("sha2:{}", B64.encode(Sha256::digest(&data)));
-            sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3")
-                .bind(data.len() as i64)
-                .bind(&sha2_irods)
-                .bind(rid)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
-                .bind(oid)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            // A write from a rule (msiDataObjWrite/Close, msiDataObjCopy) modifies the
-            // replica like any other write: iRODS fires pep_resource_modified_post (Yoda
-            // ingests yoda-metadata.json and schedules revisions there). Fired in the
-            // background so the rule that is writing does not wait on a nested rule call.
-            let resc_name: String = sqlx::query_scalar(
-                "SELECT res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.replica_id = $1",
-            )
-            .bind(rid)
-            .fetch_optional(&state.pool)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-            let pep_ctx = crate::pep::PepContext {
-                client_user: claims.username.clone(),
-                client_zone: claims.zone_name.clone(),
-                proxy_user: claims.username.clone(),
-                proxy_zone: claims.zone_name.clone(),
-                is_admin: claims.is_admin,
-                session_token: rods_core::sign_payload(&claims, &state.ctrl_sk).unwrap_or_default(),
-                obj_path: path.trim_end_matches('/').to_string(),
-                physical_path: ppath.clone(),
-                resc_name,
-                data_size: data.len() as i64,
-                ..Default::default()
-            };
-            // As on iRODS, the post-PEP (Yoda's metadata ingest, license AVUs, ...)
-            // completes before the write returns to the calling rule.
-            state
-                .pep
-                .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
-                .await;
+            commit_rule_write(&state, &claims, &path, oid, &loc, &written).await?;
             Ok(Json(InternalMsiResp {
                 status: 0,
-                data: serde_json::json!({ "bytes_written": data.len() }),
+                data: serde_json::json!({ "bytes_written": written.bytes }),
             }))
+        }
+        "copy_object" => {
+            // msiDataObjCopy: a streaming mover-to-mover copy. The data never goes through
+            // the rule engine and is never held in memory as a whole.
+            let src_path = s("src");
+            let dst_path = s("dst");
+            let Some(src) = replica_for_path(&state, &src_path).await? else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/') {
+                return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
+            }
+            let Some((oid, loc, created)) = dst_replica_for_write(&state, &claims, &dst_path).await? else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            let written = match mover_io::copy_replica(&state, &src.loc, &loc).await {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "copy_object failed");
+                    mover_io::abandon_write(&state, oid, &loc, created).await;
+                    return Ok(Json(InternalMsiResp { status: -154000, data: serde_json::json!({ "error": format!("{e:#}") }) }));
+                }
+            };
+            commit_rule_write(&state, &claims, &dst_path, oid, &loc, &written).await?;
+            Ok(Json(InternalMsiResp {
+                status: 0,
+                data: serde_json::json!({ "bytes_written": written.bytes }),
+            }))
+        }
+        "chksum_object" => {
+            // msiDataObjChksum: the catalog checksum, or (when missing or `force`) one the
+            // mover computes over the stored bytes.
+            let path = s("path");
+            let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let Some(src) = replica_for_path(&state, &path).await? else {
+                return Ok(Json(InternalMsiResp { status: -310000, data: serde_json::json!({}) }));
+            };
+            if !force && !src.checksum.is_empty() {
+                return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": src.checksum }) }));
+            }
+            let sum = mover_io::vault_checksum(&state, &src.loc)
+                .await
+                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
+            sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
+                .bind(&sum)
+                .bind(src.loc.replica_id)
+                .execute(&state.pool)
+                .await
+                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": sum }) }))
         }
         "unlink_object" => {
             let path = s("path");
@@ -1011,6 +921,173 @@ pub async fn internal_msi(
             data: serde_json::json!({}),
         })),
     }
+}
+
+/// Largest object `read_object` returns in one piece (it travels as base64 JSON).
+const READ_OBJECT_MAX: u64 = 64 * 1024 * 1024;
+
+struct SrcReplica {
+    loc: mover_io::ReplicaLoc,
+    size: u64,
+    checksum: String,
+}
+
+/// The best replica of the object at `path`.
+async fn replica_for_path(state: &AppState, path: &str) -> Result<Option<SrcReplica>, ApiError> {
+    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+        return Ok(None);
+    };
+    let cp = if cp.is_empty() { "/" } else { cp };
+    let row = sqlx::query(
+        "SELECT r.replica_id, r.physical_path, res.mover_url, r.size_bytes, COALESCE(irods_checksum(r.checksum), '') \
+         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
+         JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE c.path = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(cp)
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(row.map(|row| SrcReplica {
+        loc: mover_io::ReplicaLoc {
+            replica_id: row.get(0),
+            physical_path: row.get(1),
+            mover_url: row.get(2),
+        },
+        size: row.get::<i64, _>(3).max(0) as u64,
+        checksum: row.get(4),
+    }))
+}
+
+/// The replica a rule write to `path` goes to: the existing object's, or a new object on
+/// the default resource (creating parent collections). Returns `created` for cleanup.
+async fn dst_replica_for_write(
+    state: &AppState,
+    claims: &SessionClaims,
+    path: &str,
+) -> Result<Option<(Uuid, mover_io::ReplicaLoc, bool)>, ApiError> {
+    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+        return Ok(None);
+    };
+    let coll_id = create_coll_internal(state, claims, cp, true).await?;
+    let existing = sqlx::query(
+        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url \
+         FROM data_objects d JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE d.collection_id = $1 AND d.name = $2 \
+         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(coll_id)
+    .bind(name)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if let Some(row) = existing {
+        let loc = mover_io::ReplicaLoc {
+            replica_id: row.get(1),
+            physical_path: row.get(2),
+            mover_url: row.get(3),
+        };
+        return Ok(Some((row.get(0), loc, false)));
+    }
+    let rrow = sqlx::query(
+        "SELECT resource_id, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
+    )
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let resc_id: Uuid = rrow.get(0);
+    let murl: String = rrow.get(1);
+    let oid = Uuid::new_v4();
+    let rid = Uuid::new_v4();
+    let ppath = format!(
+        "{}/{}",
+        cp.trim_start_matches(&format!("/{}/", state.zone_name)).trim_start_matches('/'),
+        name
+    );
+    sqlx::query(
+        "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
+         VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
+    )
+    .bind(oid)
+    .bind(coll_id)
+    .bind(name)
+    .bind(claims.principal_id)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    acl::inherit_parent_acls(&state.pool, coll_id, "object", oid).await;
+    // 'intermediate' until the mover has confirmed the bytes.
+    sqlx::query(
+        "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
+         VALUES ($1, $2, $3, 0, $4, 0, 'intermediate')",
+    )
+    .bind(rid)
+    .bind(oid)
+    .bind(resc_id)
+    .bind(&ppath)
+    .execute(&state.pool)
+    .await
+    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Some((oid, mover_io::ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, true)))
+}
+
+/// Record a finished rule write (size and checksum from the mover's receipt) and fire
+/// `pep_resource_modified_post` as iRODS does.
+async fn commit_rule_write(
+    state: &AppState,
+    claims: &SessionClaims,
+    path: &str,
+    oid: Uuid,
+    loc: &mover_io::ReplicaLoc,
+    written: &mover_io::Written,
+) -> Result<(), ApiError> {
+    sqlx::query("UPDATE replicas SET size_bytes = $1, checksum = $2, status = 'good', modified_at = NOW() WHERE replica_id = $3")
+        .bind(written.bytes as i64)
+        .bind(written.irods_checksum())
+        .bind(loc.replica_id)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
+        .bind(oid)
+        .execute(&state.pool)
+        .await
+        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // A write from a rule (msiDataObjWrite/Close, msiDataObjCopy) modifies the replica like
+    // any other write: iRODS fires pep_resource_modified_post (Yoda ingests
+    // yoda-metadata.json and schedules revisions there). As on iRODS, the post-PEP completes
+    // before the write returns to the calling rule.
+    let resc_name: String = sqlx::query_scalar(
+        "SELECT res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id WHERE r.replica_id = $1",
+    )
+    .bind(loc.replica_id)
+    .fetch_optional(&state.pool)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+    let pep_ctx = crate::pep::PepContext {
+        client_user: claims.username.clone(),
+        client_zone: claims.zone_name.clone(),
+        proxy_user: claims.username.clone(),
+        proxy_zone: claims.zone_name.clone(),
+        is_admin: claims.is_admin,
+        session_token: rods_core::sign_payload(claims, &state.ctrl_sk).unwrap_or_default(),
+        obj_path: path.trim_end_matches('/').to_string(),
+        physical_path: loc.physical_path.clone(),
+        resc_name,
+        data_size: written.bytes as i64,
+        ..Default::default()
+    };
+    state
+        .pep
+        .fire_post(crate::pep::PepId::ResourceModifiedPost, 1, move || pep_ctx)
+        .await;
+    Ok(())
 }
 
 async fn apply_acl_single(

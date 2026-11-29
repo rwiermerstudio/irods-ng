@@ -106,6 +106,16 @@ Passwords are checked only against the Argon2id hashes in the catalog, for both 
 - **`native`**: accepts only those PAM temporary passwords (challenge/response verified per connection), so python-irodsclient's PAM-then-native flow and iCommands' cached `.irodsA` keep working. By default native login with a user's real password is not possible, because only hashes are stored: use `pam_password` instead. To allow it (stock `iinit` with `irods_authentication_scheme: native`), start `rods-ctrl` with `RODS_NATIVE_PASSWORDS=1`: every password set from then on is also stored in `principals.native_secret`, encrypted with AES-256-GCM under a key derived from the ctrl private key. Passwords set before the switch keep working only through PAM until they are set again. `rods-ctrl set-password` and `migrate` need the ctrl private key (`RODS_CTRL_PRIVATE_KEY_FILE` or the credentials directory) when the setting is on. Without it, setting a password clears any stored secret and stored secrets are never used. Temporary passwords last `RODS_PAM_PASSWORD_TTL_SECS` (default 14 days), are derived with an HMAC keyed from the ctrl signing key (the catalog holds only a nonce and an expiry), and stop working when the user's password changes.
 - `rods-cli iinit` takes `--password-file` or prompts; `--password` still works but shows up in `ps`.
 
+## Rules and large transfers
+
+- **Rule timeouts.** `EXEC_MY_RULE` (`irule`), `/v1/rules/exec` and delayed rules wait for the rule to finish: `RODS_RULE_EXEC_TIMEOUT_SECS` (default `0`, no limit, as in iRODS). Policy enforcement points have their own limit, `RODS_PEP_TIMEOUT_SECS` (default 15).
+- **Server-side copies** (`DATA_OBJ_COPY`, `msiDataObjCopy`, `icp`/`irsync` between two iRODS paths with `rods-cli`, `POST /v1/objects/copy`) stream from mover to mover in 8 MiB chunks, so object size does not matter and nothing is buffered whole. The destination's size and checksum come from the mover's signed receipt and must match the bytes read from the source, or the copy fails (a new destination is removed, an overwritten one is marked stale).
+- **python-irodsclient multi-threaded put/get** (its default above 32 MiB) works: `GET_FILE_DESCRIPTOR_INFO` hands out a replica token, the extra streams open the replica with it and finish with `REPLICA_CLOSE`. Tokens live in the rods-ctrl process, so all connections of one transfer must reach the same instance.
+- **Long transfers.** Mover tickets of an open descriptor are re-signed before they expire, so a transfer can stay open as long as it needs. HTTP API transfer tickets last 15 minutes plus one second per MiB of the object.
+- Uploads through the wire protocol are hashed by the mover as the bytes arrive, so close only hashes what was written out of order.
+
+`scripts/test_large_transfers.py` checks all of this with python-irodsclient (CI runs it with `--with-rules`).
+
 ## Running behind PgBouncer
 
 `rods-ctrl serve` can connect to PostgreSQL through PgBouncer in `transaction` pooling mode:

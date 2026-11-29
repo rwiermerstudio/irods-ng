@@ -384,6 +384,16 @@ jobs:
       - name: iCommands 4.3.4 (container)
         run: ./scripts/icommands/run-in-docker.sh "$RUNNER_TEMP/icmd"
 
+      - name: Native login with the real password is refused by default
+        run: ./scripts/icommands/test_native_password.sh off
+
+      - name: Native login with RODS_NATIVE_PASSWORDS=1 (5.1.0 and 4.3.4)
+        run: |
+          ./scripts/icommands/stop-stack.sh "$RUNNER_TEMP/icmd"
+          RODS_NATIVE_PASSWORDS=1 ./scripts/icommands/start-stack.sh "$RUNNER_TEMP/icmd" postgres://rods:rods_ci_password@127.0.0.1:5432/rods_ng_icmd
+          ./scripts/icommands/test_native_password.sh on
+          ./scripts/icommands/run-in-docker.sh "$RUNNER_TEMP/icmd" test_native_password.sh on
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4

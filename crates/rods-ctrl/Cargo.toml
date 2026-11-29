@@ -19,6 +19,7 @@ hex.workspace = true
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
 lapin = { version = "2", optional = true }
+aes-gcm.workspace = true
 hmac.workspace = true
 md-5.workspace = true
 quick-xml.workspace = true

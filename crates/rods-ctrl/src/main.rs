@@ -7,6 +7,7 @@ mod internal_api;
 mod irods;
 mod irods_native;
 mod irods_wire;
+mod native_pw;
 mod pam_temp;
 mod pep;
 mod query;
@@ -187,6 +188,8 @@ pub(crate) struct AppState {
     /// HMAC key for PAM temporary passwords (derived from `ctrl_sk`, see `pam_temp`).
     pub pam_temp_key: std::sync::Arc<rods_core::Zeroizing<[u8; 32]>>,
     pub pam_password_ttl_secs: i64,
+    /// Key for stored native-auth password secrets; `Some` only with `RODS_NATIVE_PASSWORDS=1`.
+    pub native_pw_key: Option<std::sync::Arc<rods_core::Zeroizing<[u8; 32]>>>,
     pub query_timeout_ms: u64,
     pub query_default_limit: i64,
     pub query_max_limit: i64,
@@ -209,6 +212,24 @@ impl From<sqlx::Error> for ApiError {
     fn from(e: sqlx::Error) -> Self {
         ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
     }
+}
+
+/// For the CLI commands that set passwords: the native-password key, loaded from the ctrl
+/// private key (`RODS_CTRL_PRIVATE_KEY_FILE` or the credentials directory) when
+/// `RODS_NATIVE_PASSWORDS` is on.
+fn native_pw_key_for_cli() -> Result<Option<rods_core::Zeroizing<[u8; 32]>>> {
+    if !native_pw::enabled_from_env() {
+        return Ok(None);
+    }
+    let file = std::env::var("RODS_CTRL_PRIVATE_KEY_FILE").ok();
+    let key = rods_core::require_secret(rods_core::SecretSpec {
+        cred_name: "ctrl_private_key",
+        file_path: file.as_deref(),
+        legacy_env: "RODS_CTRL_PRIVATE_KEY",
+    })
+    .context("RODS_NATIVE_PASSWORDS needs the ctrl private key to store the password secret")?;
+    let sk = signing_key_from_b64(&key)?;
+    Ok(Some(rods_core::Zeroizing::new(native_pw::key_from_signing_key(&sk))))
 }
 
 fn hash_password(password: &str) -> Result<String> {
@@ -324,6 +345,7 @@ async fn run_migrations_and_bootstrap(
     zone_name: &str,
     admin_user: &str,
     admin_password: Option<&str>,
+    native_key: Option<&[u8; 32]>,
 ) -> Result<()> {
     info!("Running PostgreSQL catalog migrations...");
     MIGRATOR.run(pool).await.context("run sqlx migrations")?;
@@ -376,6 +398,7 @@ async fn run_migrations_and_bootstrap(
         .bind(pw_hash)
         .execute(pool)
         .await?;
+        native_pw::store(pool, native_key, id, admin_password).await?;
         info!(admin = admin_user, "Bootstrapped admin user");
         id
     };
@@ -514,6 +537,7 @@ async fn create_user(
     .bind(pw_hash)
     .execute(&state.pool)
     .await?;
+    native_pw::store(&state.pool, state.native_pw_key.as_deref().map(|k| &**k), uid, &req.password).await?;
 
     // Create home collection
     let home_parent: Option<Uuid> =
@@ -2201,21 +2225,22 @@ async fn main() -> Result<()> {
             if password.is_empty() {
                 anyhow::bail!("refusing to set an empty password");
             }
+            let native_key = native_pw_key_for_cli()?;
             let pool = connect_db(&database_url, 2, false).await?;
             let pw_hash = hash_password(&password)?;
-            let updated = sqlx::query(
+            let updated: Option<Uuid> = sqlx::query_scalar(
                 "UPDATE principals p SET password_hash = $1 FROM zones z \
-                 WHERE z.zone_id = p.zone_id AND p.name = $2 AND z.name = $3",
+                 WHERE z.zone_id = p.zone_id AND p.name = $2 AND z.name = $3 RETURNING p.principal_id",
             )
             .bind(pw_hash)
             .bind(&user)
             .bind(&zone_name)
-            .execute(&pool)
-            .await?
-            .rows_affected();
-            if updated == 0 {
+            .fetch_optional(&pool)
+            .await?;
+            let Some(pid) = updated else {
                 anyhow::bail!("no such user {user}#{zone_name}");
-            }
+            };
+            native_pw::store(&pool, native_key.as_deref(), pid, &password).await?;
             info!(user = %user, zone = %zone_name, "password updated");
         }
         Command::Migrate {
@@ -2234,12 +2259,14 @@ async fn main() -> Result<()> {
                 file_path: admin_password_file.as_deref(),
                 legacy_env: "RODS_ADMIN_PASSWORD",
             })?;
+            let native_key = native_pw_key_for_cli()?;
             let pool = connect_db(&database_url, 5, false).await?;
             run_migrations_and_bootstrap(
                 &pool,
                 &zone_name,
                 &admin_user,
                 admin_password.as_deref().map(String::as_str),
+                native_key.as_deref(),
             )
             .await?;
             info!("Migration and bootstrap complete.");
@@ -2325,6 +2352,13 @@ async fn main() -> Result<()> {
                      leak; run `rods-ctrl migrate` directly against PostgreSQL instead"
                 );
             }
+            let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
+            let native_pw_key = native_pw::enabled_from_env().then(|| {
+                std::sync::Arc::new(rods_core::Zeroizing::new(native_pw::key_from_signing_key(&ctrl_sk)))
+            });
+            if native_pw_key.is_some() {
+                info!("RODS_NATIVE_PASSWORDS: native authentication with stored passwords is enabled");
+            }
             if auto_migrate {
                 let admin_password = rods_core::resolve_secret(rods_core::SecretSpec {
                     cred_name: "admin_password",
@@ -2336,11 +2370,10 @@ async fn main() -> Result<()> {
                     &zone_name,
                     &admin_user,
                     admin_password.as_deref().map(String::as_str),
+                    native_pw_key.as_deref().map(|k| &**k),
                 )
                 .await?;
             }
-
-            let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
             let ctrl_vk = ctrl_sk.verifying_key();
             let mover_vk = verifying_key_from_b64(&mover_public_key_str)?;
 
@@ -2386,6 +2419,7 @@ async fn main() -> Result<()> {
                 internal_secret,
                 pam_temp_key,
                 pam_password_ttl_secs,
+                native_pw_key,
                 query_timeout_ms,
                 query_default_limit,
                 query_max_limit,

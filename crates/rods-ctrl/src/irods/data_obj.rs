@@ -157,26 +157,6 @@ pub(super) async fn handle_obj_stat(
 }
 
 
-async fn pick_default_leaf(state: &AppState, resc_hint: Option<&str>) -> Result<(Uuid, String, String)> {
-    if let Some(name) = resc_hint.filter(|s| !s.is_empty()) {
-        if let Some(row) = sqlx::query(
-            "SELECT resource_id, mover_url, vault_path FROM resources WHERE name = $1 AND mover_url <> ''",
-        )
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            return Ok((row.get(0), row.get(1), row.get(2)));
-        }
-    }
-    let row = sqlx::query(
-        "SELECT resource_id, mover_url, vault_path FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
-    )
-    .fetch_one(&state.pool)
-    .await?;
-    Ok((row.get(0), row.get(1), row.get(2)))
-}
-
 pub(super) async fn handle_data_obj_open(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -205,6 +185,9 @@ pub(super) async fn handle_data_obj_open(
 
 /// Open (or create) a data object for the session and return its descriptor, or an iRODS
 /// error code. Shared by DATA_OBJ_OPEN/CREATE and DATA_OBJ_PUT/GET.
+///
+/// A write opened by this descriptor goes through `ops::write::begin`; reads and the extra
+/// streams of a multi-threaded transfer (`replicaToken`) open an existing replica here.
 pub(super) async fn open_data_obj(
     state: &AppState,
     conn: &mut ConnState,
@@ -222,32 +205,84 @@ pub(super) async fn open_data_obj(
     let writable = is_create || (open_flags & O_ACCMODE) != 0 || (open_flags & O_CREAT) != 0;
     let is_creating = is_create || (open_flags & O_CREAT) != 0;
 
-    if is_creating {
-        if let crate::pep::PepDecision::Deny { code, reason } = state
-            .pep
-            .check_pre(crate::pep::PepId::ApiDataObjCreatePre, 0, || {
-                let mut ctx = conn.base_pep_ctx(state);
-                ctx.obj_path = path.clone();
-                ctx.open_flags = open_flags;
-                ctx.write_flag = 1;
-                ctx.cond_input = kvp.clone();
-                ctx
-            })
-            .await
-        {
-            return Ok(Err((code, reason)));
+    // `replicaToken` (from GET_FILE_DESCRIPTOR_INFO on another connection): open exactly that
+    // replica, as one more stream of a multi-threaded transfer.
+    let token_replica = kvp
+        .get("replicaToken")
+        .filter(|t| !t.is_empty())
+        .map(|t| replica_tokens::lookup(t).ok_or(()));
+    let token_replica = match token_replica {
+        None => None,
+        Some(Ok(rid)) => Some(rid),
+        Some(Err(())) => return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token".into()))),
+    };
+    let secondary = token_replica.is_some();
+
+    if writable && !secondary {
+        if conn.open_files.len() >= MAX_OPEN_FILES {
+            return Ok(Err((SYS_INTERNAL_ERR, String::new())));
         }
-    } else if writable {
+        let Ok(lpath) = crate::path::LogicalPath::parse(&path) else {
+            return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+        };
+        let mut scope = conn.pep_scope();
+        scope.cond_input = kvp.clone();
+        let ticket = conn.ticket.clone();
+        let ctx = crate::ctx::OpCtx::from_wire(state, &claims, conn.native_prot, scope, ticket.as_deref());
+        let req = ops::write::WriteReq {
+            path: lpath,
+            resource: resc_hint.map(str::to_string),
+            create: is_creating,
+            truncate: is_create || (open_flags & O_TRUNC) != 0,
+            parents: false,
+            open_flags,
+        };
+        let h = match ops::write::begin(&ctx, req).await {
+            Ok(h) => h,
+            Err(e) => return wire_op_error(e),
+        };
+        let fd = conn.next_fd;
+        conn.next_fd += 1;
+        conn.open_files.insert(
+            fd,
+            OpenFile {
+                object_id: h.object_id,
+                replica_id: h.replica.replica_id,
+                logical_path: h.path.to_string(),
+                resc_name: resc_hint.unwrap_or("irodsResc").to_string(),
+                physical_path: h.replica.physical_path.clone(),
+                mover_url: h.replica.mover_url.clone(),
+                offset: 0,
+                size: h.size,
+                writable,
+                dirty: is_create || h.was_truncated,
+                replica_token: None,
+                secondary,
+                verify_chksum: None,
+                write_behind: None,
+                write_error: None,
+                read_ahead: None,
+                write: Some(h),
+            },
+        );
+        return Ok(Ok(fd));
+    }
+
+    if writable {
         if let crate::pep::PepDecision::Deny { code, reason } = state
             .pep
-            .check_pre(crate::pep::PepId::AcPreprocForDataObjOpen, 0, || {
-                let mut ctx = conn.base_pep_ctx(state);
-                ctx.obj_path = path.clone();
-                ctx.open_flags = open_flags;
-                ctx.write_flag = 1;
-                ctx.cond_input = kvp.clone();
-                ctx
-            })
+            .check_pre(
+                if is_creating { crate::pep::PepId::ApiDataObjCreatePre } else { crate::pep::PepId::AcPreprocForDataObjOpen },
+                0,
+                || {
+                    let mut ctx = conn.base_pep_ctx(state);
+                    ctx.obj_path = path.clone();
+                    ctx.open_flags = open_flags;
+                    ctx.write_flag = 1;
+                    ctx.cond_input = kvp.clone();
+                    ctx
+                },
+            )
             .await
         {
             return Ok(Err((code, reason)));
@@ -265,18 +300,6 @@ pub(super) async fn open_data_obj(
         return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
     };
 
-    // `replicaToken` (from GET_FILE_DESCRIPTOR_INFO on another connection): open exactly that
-    // replica, as one more stream of a multi-threaded transfer.
-    let token_replica = kvp
-        .get("replicaToken")
-        .filter(|t| !t.is_empty())
-        .map(|t| replica_tokens::lookup(t).ok_or(()));
-    let token_replica = match token_replica {
-        None => None,
-        Some(Ok(rid)) => Some(rid),
-        Some(Err(())) => return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token".into()))),
-    };
-    let secondary = token_replica.is_some();
     let existing = sqlx::query(
         "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes \
          FROM data_objects d \
@@ -290,113 +313,33 @@ pub(super) async fn open_data_obj(
     .bind(token_replica)
     .fetch_optional(&state.pool)
     .await?;
-    if secondary && existing.is_none() {
-        return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object".into())));
-    }
+    let Some(row) = existing else {
+        if secondary {
+            return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object".into())));
+        }
+        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+    };
 
     if conn.open_files.len() >= MAX_OPEN_FILES {
         return Ok(Err((SYS_INTERNAL_ERR, String::new())));
     }
 
-    let (object_id, replica_id, physical_path, mover_url, initial_size, truncated) =
-        if let Some(row) = existing {
-            let oid: Uuid = row.get(0);
-            let rid: Uuid = row.get(1);
-            let ppath: String = row.get(2);
-            let murl: String = row.get(3);
-            let existing_size: i64 = row.get(4);
-            let req_perm = if writable {
-                PermissionLevel::ModifyObject
-            } else {
-                PermissionLevel::ReadObject
-            };
-            if !claims.is_admin
-                && acl::effective_permission(&state.pool, &claims, TargetKind::Object, oid)
-                    .await
-                    .unwrap_or(PermissionLevel::Null)
-                    < req_perm
-                // A session ticket (iget -t) grants reads; write tickets are not supported here.
-                && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(oid), false, true).await?)
-            {
-                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
-            }
-            // The other streams of a multi-threaded transfer must not truncate what the first
-            // one (and each other) wrote.
-            let trunc = !secondary && (is_create || (open_flags & O_TRUNC) != 0);
-            if trunc {
-                let loc = ReplicaLoc { replica_id: rid, physical_path: ppath.clone(), mover_url: murl.clone() };
-                if let Err(e) = state.mover.truncate(&loc, 0).await {
-                    tracing::error!(path = %path, error = %format!("{e:#}"), "truncate on open failed");
-                    return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
-                }
-                (oid, rid, ppath, murl, 0u64, true)
-            } else {
-                (oid, rid, ppath, murl, existing_size.max(0) as u64, false)
-            }
-        } else {
-            if !writable {
-                return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
-            }
-            if !claims.is_admin
-                && acl::effective_permission(&state.pool, &claims, TargetKind::Collection, coll_id)
-                    .await
-                    .unwrap_or(PermissionLevel::Null)
-                    < PermissionLevel::CreateObject
-            {
-                return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
-            }
-            let (resc_id, murl, _vpath) = pick_default_leaf(state, resc_hint).await?;
-            let oid = Uuid::new_v4();
-            let rid = Uuid::new_v4();
-            let rel_path = format!(
-                "{}/{}",
-                coll_path
-                    .trim_start_matches(&format!("/{}/", state.zone_name))
-                    .trim_start_matches('/'),
-                obj_name
-            );
-            sqlx::query(
-                "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
-                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
-            )
-            .bind(oid)
-            .bind(coll_id)
-            .bind(obj_name)
-            .bind(claims.principal_id)
-            .execute(&state.pool)
-            .await?;
-            sqlx::query(
-                "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, status) \
-                 VALUES ($1, $2, $3, 0, $4, 0, $5)",
-            )
-            .bind(rid)
-            .bind(oid)
-            .bind(resc_id)
-            .bind(&rel_path)
-            .bind(ReplicaStatus::Good)
-            .execute(&state.pool)
-            .await?;
-            // Copy inherited ACLs from parent collection
-            sqlx::query(
-                "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
-                 SELECT 'object', $1, principal_id, permission_level FROM acls \
-                 WHERE target_kind = 'collection' AND target_id = $2 \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(oid)
-            .bind(coll_id)
-            .execute(&state.pool)
-            .await?;
-            // Create the empty file before the descriptor is handed out. This also lets
-            // the mover hash the upload as it arrives instead of re-reading it at close.
-            let loc = ReplicaLoc { replica_id: rid, physical_path: rel_path.clone(), mover_url: murl.clone() };
-            if let Err(e) = state.mover.truncate(&loc, 0).await {
-                tracing::error!(path = %path, error = %format!("{e:#}"), "creating the replica file failed");
-                ops::write::abandon(state, oid, &loc, true).await;
-                return Ok(Err((SYS_INTERNAL_ERR, format!("{e:#}"))));
-            }
-            (oid, rid, rel_path, murl, 0u64, true)
-        };
+    let object_id: Uuid = row.get(0);
+    let replica_id: Uuid = row.get(1);
+    let physical_path: String = row.get(2);
+    let mover_url: String = row.get(3);
+    let existing_size: i64 = row.get(4);
+    let req_perm = if writable { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
+    if !claims.is_admin
+        && acl::effective_permission(&state.pool, &claims, TargetKind::Object, object_id)
+            .await
+            .unwrap_or(PermissionLevel::Null)
+            < req_perm
+        // A session ticket (iget -t) grants reads; write tickets are not supported here.
+        && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(object_id), false, true).await?)
+    {
+        return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
+    }
 
     let fd = conn.next_fd;
     conn.next_fd += 1;
@@ -410,18 +353,36 @@ pub(super) async fn open_data_obj(
             physical_path,
             mover_url,
             offset: 0,
-            size: initial_size,
+            size: existing_size.max(0) as u64,
             writable,
-            dirty: is_create || truncated,
+            // The other streams of a multi-threaded transfer never truncate what the first
+            // one (and each other) wrote, and leave finalizing to it.
+            dirty: is_create,
             replica_token: None,
             secondary,
             verify_chksum: None,
             write_behind: None,
             write_error: None,
             read_ahead: None,
+            write: None,
         },
     );
     Ok(Ok(fd))
+}
+
+/// A service-layer error as the `(code, message)` an open answers with; server-side
+/// failures (database) take the connection's usual error path.
+fn wire_op_error<T>(e: crate::error::OpError) -> Result<std::result::Result<T, (i32, String)>> {
+    use crate::error::OpError;
+    match e {
+        OpError::Internal(_) => Err(e.into()),
+        OpError::Policy { code, reason } => Ok(Err((code, reason))),
+        OpError::Mover(ref err) => {
+            tracing::error!(error = %format!("{err:#}"), "preparing the replica failed");
+            Ok(Err((e.irods_code(), format!("{err:#}"))))
+        }
+        other => Ok(Err((other.irods_code(), String::new()))),
+    }
 }
 
 pub(super) async fn handle_data_obj_read(
@@ -619,88 +580,52 @@ pub(super) async fn handle_data_obj_close(
 /// Close a descriptor: finalize a written replica (size, checksum, PEPs). Returns 0, or
 /// USER_CHKSUM_MISMATCH when the client asked to verify a checksum that does not match.
 pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<i32> {
-    let mut status = 0;
-    if let Some(mut f) = conn.open_files.remove(&fd) {
-        if let Some(tok) = f.replica_token.take() {
-            replica_tokens::release(&tok);
+    let Some(mut f) = conn.open_files.remove(&fd) else {
+        return Ok(0);
+    };
+    if let Some(tok) = f.replica_token.take() {
+        replica_tokens::release(&tok);
+    }
+    f.read_ahead = None;
+    // Every queued write must be stored before the replica is finalized; a failed one
+    // fails the close and leaves the replica stale rather than finalizing partial data.
+    if let Err(e) = flush_writes(&mut f).await {
+        tracing::error!(path = %f.logical_path, error = %e, "close: an earlier write failed");
+        if !f.secondary {
+            ops::write::abandon_replica(state, f.object_id, &f.loc(), false).await;
         }
-        f.read_ahead = None;
-        // Every queued write must be stored before the replica is finalized; a failed one
-        // fails the close and leaves the replica stale rather than finalizing partial data.
-        if let Err(e) = flush_writes(&mut f).await {
-            tracing::error!(path = %f.logical_path, error = %e, "close: an earlier write failed");
-            if !f.secondary {
-                ops::write::abandon(state, f.object_id, &f.loc(), false).await;
-            }
+        return Ok(SYS_INTERNAL_ERR);
+    }
+    // A descriptor opened with another descriptor's replica token (a python-irodsclient
+    // transfer thread) has no write handle: finalizing is left to the one that owns the token.
+    let Some(h) = f.write.as_ref().filter(|_| f.dirty) else {
+        return Ok(0);
+    };
+    // Make sure a zero-byte object has a file before finalize, without touching data
+    // that other connections may have written to the same replica.
+    let fin = async {
+        if f.size == 0 {
+            mover::touch(&*state.mover, &h.replica).await?;
+        }
+        state.mover.finalize(&h.replica).await
+    }
+    .await;
+    let written = match fin {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!(path = %f.logical_path, error = %format!("{e:#}"), "finalize on close failed");
+            ops::write::abandon_replica(state, f.object_id, &h.replica, false).await;
             return Ok(SYS_INTERNAL_ERR);
         }
-        // A descriptor opened with another descriptor's replica token (a python-irodsclient
-        // transfer thread) leaves finalizing to the descriptor that owns the token.
-        if f.dirty && !f.secondary {
-            let loc = f.loc();
-            // Make sure a zero-byte object has a file before finalize, without touching data
-            // that other connections may have written to the same replica.
-            let fin = async {
-                if f.size == 0 {
-                    mover::touch(&*state.mover, &loc).await?;
-                }
-                state.mover.finalize(&loc).await
-            }
-            .await;
-            let written = match fin {
-                Ok(w) => w,
-                Err(e) => {
-                    tracing::error!(path = %f.logical_path, error = %format!("{e:#}"), "finalize on close failed");
-                    ops::write::abandon(state, f.object_id, &loc, false).await;
-                    return Ok(SYS_INTERNAL_ERR);
-                }
-            };
-            let (final_size, sha2_irods) = (written.bytes as i64, written.irods_checksum());
-
-            sqlx::query(
-                "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
-            )
-            .bind(final_size)
-            .bind(&sha2_irods)
-            .bind(f.replica_id)
-            .bind(ReplicaStatus::Good)
-            .execute(&state.pool)
-            .await?;
-            sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
-                .bind(f.object_id)
-                .execute(&state.pool)
-                .await?;
-
-            state
-                .pep
-                .fire_post(crate::pep::PepId::AcPostProcForPut, 0, || {
-                    let mut ctx = conn.base_pep_ctx(state);
-                    ctx.obj_path = f.logical_path.clone();
-                    ctx.physical_path = f.physical_path.clone();
-                    ctx.resc_name = f.resc_name.clone();
-                    ctx.data_size = final_size;
-                    ctx
-                })
-                .await;
-            state
-                .pep
-                .fire_post(crate::pep::PepId::ResourceModifiedPost, 0, || {
-                    let mut ctx = conn.base_pep_ctx(state);
-                    ctx.obj_path = f.logical_path.clone();
-                    ctx.physical_path = f.physical_path.clone();
-                    ctx.resc_name = f.resc_name.clone();
-                    ctx.data_size = final_size;
-                    ctx
-                })
-                .await;
-            if let Some(want) = f.verify_chksum.as_deref() {
-                if !want.is_empty() && want != sha2_irods {
-                    status = USER_CHKSUM_MISMATCH;
-                }
-            }
-        }
+    };
+    let claims = require_auth(conn)?.clone();
+    let ticket = conn.ticket.clone();
+    let ctx = crate::ctx::OpCtx::from_wire(state, &claims, conn.native_prot, conn.pep_scope(), ticket.as_deref());
+    match ops::write::commit(&ctx, h, &written, f.verify_chksum.as_deref()).await {
+        Ok(_) => Ok(0),
+        Err(crate::error::OpError::ChecksumMismatch) => Ok(USER_CHKSUM_MISMATCH),
+        Err(e) => Err(e.into()),
     }
-    Ok(status)
 }
 
 pub(super) async fn handle_data_obj_unlink(
@@ -1049,7 +974,10 @@ pub(super) async fn handle_data_obj_copy(
         }
         (oid, ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl }, false)
     } else {
-        let (dst_resc_id, dst_murl, _) = pick_default_leaf(state, None).await?;
+        let leaf = crate::catalog::resources::pick_leaf(&mut *state.pool.acquire().await?, None)
+            .await?
+            .ok_or_else(|| crate::error::OpError::Internal(sqlx::Error::RowNotFound.into()))?;
+        let (dst_resc_id, dst_murl) = (leaf.resource_id, leaf.mover_url);
         let oid = Uuid::new_v4();
         let rid = Uuid::new_v4();
         let rel = format!(
@@ -1097,7 +1025,7 @@ pub(super) async fn handle_data_obj_copy(
         Ok(w) => w,
         Err(e) => {
             tracing::error!(src, dst, error = %format!("{e:#}"), "DATA_OBJ_COPY failed");
-            ops::write::abandon(state, dst_oid, &dst_loc, created).await;
+            ops::write::abandon_replica(state, dst_oid, &dst_loc, created).await;
             return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("copy failed: {e:#}")).into());
         }
     };

@@ -42,3 +42,19 @@ pub(crate) async fn inherit_from_collection(
     .await?;
     Ok(())
 }
+
+/// Copy every ACL of the collection `parent` to the new data object `target`, whatever the
+/// collection's inheritance flag (the wire protocol's behaviour today, `InheritAcl::Always`).
+pub(crate) async fn copy_from_collection(c: &mut PgConnection, parent: Uuid, target: Uuid) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
+         SELECT 'object', $1, principal_id, permission_level FROM acls \
+         WHERE target_kind = 'collection' AND target_id = $2 \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target)
+    .bind(parent)
+    .execute(c)
+    .await?;
+    Ok(())
+}

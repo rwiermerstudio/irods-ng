@@ -63,6 +63,15 @@ pub(crate) enum TrashLayout {
     Flat,
 }
 
+/// The resource name a finished write reports to its post-PEPs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PepRescName {
+    /// The resource the client asked for (`destRescName`/`rescName`), else `irodsResc`.
+    Requested,
+    /// The resource the replica is on.
+    Actual,
+}
+
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -100,6 +109,9 @@ pub(crate) struct Profile {
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
     /// the destination name.
     pub rename_into_existing_coll: bool,
+    /// A finished write fires `acPostProcForPut` before `pep_resource_modified_post`.
+    pub put_post_pep: bool,
+    pub pep_resc_name: PepRescName,
 }
 
 impl Profile {
@@ -122,6 +134,8 @@ impl Profile {
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
+        put_post_pep: false,
+        pep_resc_name: PepRescName::Actual,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -143,6 +157,8 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
+        put_post_pep: true,
+        pep_resc_name: PepRescName::Requested,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -164,6 +180,8 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
+        put_post_pep: false,
+        pep_resc_name: PepRescName::Actual,
     };
 }
 
@@ -328,6 +346,11 @@ mod tests {
         assert_eq!(h.physical_path, PhysPath::WithZone);
         assert_eq!(w.inherit_acl, InheritAcl::Always);
         assert!(!h.rename_checks_dst && w.rename_checks_dst && !i.rename_checks_dst);
+        assert!(!h.put_post_pep && w.put_post_pep && !i.put_post_pep);
+        assert_eq!(
+            (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),
+            (PepRescName::Actual, PepRescName::Requested, PepRescName::Actual)
+        );
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

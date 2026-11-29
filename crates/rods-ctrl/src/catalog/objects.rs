@@ -108,3 +108,27 @@ pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError
         .await?;
     Ok(())
 }
+
+/// Insert a new data object row (with a fresh legacy id).
+pub(crate) async fn insert(c: &mut PgConnection, id: Uuid, coll_id: Uuid, name: &str, owner_id: Uuid) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO data_objects (object_id, collection_id, name, owner_id, legacy_id) \
+         VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq'))",
+    )
+    .bind(id)
+    .bind(coll_id)
+    .bind(name)
+    .bind(owner_id)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// Set the object's modification time to now.
+pub(crate) async fn touch(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
+    sqlx::query("UPDATE data_objects SET modified_at = NOW() WHERE object_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}

@@ -12,7 +12,6 @@ use crate::{acl, AppState};
 
 use super::*;
 
-const CAT_TICKET_INVALID: i32 = -890000;
 
 /// `ticketAdminInp_PI`: `str *arg1; .. str *arg6; struct KeyValPair_PI condInput;`.
 fn parse_args(conn: &ConnState, xml: &str, raw: &[u8]) -> [String; 6] {

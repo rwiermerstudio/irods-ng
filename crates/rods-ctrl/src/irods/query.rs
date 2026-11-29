@@ -732,7 +732,7 @@ pub(super) async fn handle_mod_acl(
                 StatusCode::NOT_FOUND if e.1.starts_with("principal") => CAT_INVALID_USER,
                 StatusCode::NOT_FOUND => OBJ_PATH_DOES_NOT_EXIST,
                 StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
-                StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+                StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
                 _ => SYS_INTERNAL_ERR,
             }
         }
@@ -748,9 +748,9 @@ pub(super) async fn handle_mod_acl(
 fn map_resc_api_err(err: &crate::ApiError) -> i32 {
     use axum::http::StatusCode;
     match err.0 {
-        StatusCode::BAD_REQUEST => -816000, // CAT_INVALID_ARGUMENT
+        StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
         StatusCode::NOT_FOUND => -78000,    // SYS_RESC_DOES_NOT_EXIST
-        StatusCode::CONFLICT => -809000,    // CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
+        StatusCode::CONFLICT => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
         StatusCode::FORBIDDEN => CAT_NO_ACCESS_PERMISSION,
         _ => SYS_INTERNAL_ERR,
     }
@@ -882,7 +882,7 @@ pub(super) async fn handle_general_admin(
                         write_api_err(
                             stream,
                             conn,
-                            -816000, // CAT_INVALID_ARGUMENT
+                            CAT_INVALID_ARGUMENT,
                             "cannot decode the obfuscated password (session not natively authenticated)",
                         )
                         .await?;

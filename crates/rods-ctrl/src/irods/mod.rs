@@ -41,65 +41,9 @@ use crate::irods_wire::{
 };
 use crate::AppState;
 
-// Standard iRODS API numbers
-const DATA_OBJ_CREATE_AN: i32 = 601;
-const DATA_OBJ_OPEN_AN: i32 = 602;
-const DATA_OBJ_PUT_AN: i32 = 606;
-const DATA_OBJ_GET_AN: i32 = 608;
-const OPR_COMPLETE_AN: i32 = 626;
-const DATA_OBJ_TRIM_AN: i32 = 632;
-const DATA_OBJ_REPL_AN: i32 = 695;
-const DATA_OBJ_PHYMV_AN: i32 = 697;
-const DATA_OBJ_COPY_OLD_AN: i32 = 613;
-const DATA_OBJ_UNLINK_AN: i32 = 615;
-const EXEC_MY_RULE_AN: i32 = 625;
-const DATA_OBJ_RENAME_AN: i32 = 627;
-const DATA_OBJ_CHKSUM_AN: i32 = 629;
-const OBJ_STAT_AN: i32 = 633;
-const DATA_OBJ_TRUNCATE_AN: i32 = 652;
-const DATA_OBJ_CLOSE_AN: i32 = 673;
-const DATA_OBJ_LSEEK_AN: i32 = 674;
-const DATA_OBJ_READ_AN: i32 = 675;
-const DATA_OBJ_WRITE_AN: i32 = 676;
-const RM_COLL_AN: i32 = 679;
-const COLL_CREATE_AN: i32 = 681;
-const DATA_OBJ_COPY_AN: i32 = 696;
-const GET_MISC_SVR_INFO_AN: i32 = 700;
-const GENERAL_ADMIN_AN: i32 = 701;
-const GEN_QUERY_AN: i32 = 702;
-const AUTH_REQUEST_AN: i32 = 703;
-const AUTH_RESPONSE_AN: i32 = 704;
-const MOD_AVU_METADATA_AN: i32 = 706;
-const MOD_ACCESS_CONTROL_AN: i32 = 707;
-const PAM_AUTH_REQUEST_AN: i32 = 725;
-const TICKET_ADMIN_AN: i32 = 723;
-const OPEN_COLLECTION_AN: i32 = 780;
-const READ_COLLECTION_AN: i32 = 781;
-const CLOSE_COLLECTION_AN: i32 = 782;
-const SSL_START_AN: i32 = 1100;
-const SSL_END_AN: i32 = 1101;
-const GET_FILE_DESCRIPTOR_INFO_APN: i32 = 20000;
-const REPLICA_CLOSE_APN: i32 = 20004;
-const AUTH_PLUG_REQ_AN: i32 = 1201;
-const AUTHENTICATION_APN: i32 = 110000;
-
-// Standard iRODS error codes
-const CAT_NO_ROWS_FOUND: i32 = -808000;
-const CAT_INVALID_AUTHENTICATION: i32 = -826000;
-const CAT_INVALID_USER: i32 = -827000;
-const CAT_NO_ACCESS_PERMISSION: i32 = -818000;
-const CAT_INSUFFICIENT_PRIVILEGE_LEVEL: i32 = -830000;
-const OBJ_PATH_DOES_NOT_EXIST: i32 = -310000;
-const CAT_INVALID_ARGUMENT: i32 = -816000;
-const CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME: i32 = -809000;
-const CAT_COLLECTION_NOT_EMPTY: i32 = -821000;
-const USER_CHKSUM_MISMATCH: i32 = -314000;
-const CAT_SUCCESS_BUT_WITH_NO_INFO: i32 = -807000;
-const SYS_INTERNAL_ERR: i32 = -154000;
-const SYS_REPLICA_ACCESS_TOKEN_INVALID: i32 = -1830000;
-const SYS_FILE_DESC_OUT_OF_RANGE: i32 = -1806000;
-const SYS_NOT_SUPPORTED: i32 = -169000;
-const FAIL_ACTION_ENCOUNTERED_ERR: i32 = -1097000;
+// iRODS API numbers and error codes, shared with the internal RPC and the PEP dispatcher.
+#[allow(unused_imports)]
+pub(super) use rods_core::irods::{api::*, err::*, obj_type::*, open_flags::*};
 
 pub(super) const MAX_OPEN_FILES: usize = 256;
 pub(super) const MAX_OPEN_COLLS: usize = 64;
@@ -157,7 +101,7 @@ pub(super) struct QueryCursor {
 }
 
 pub(super) struct CollEntry {
-    pub obj_type: i32, // 1 = data object, 2 = collection
+    pub obj_type: i32, // DATA_OBJ_T or COLL_OBJ_T
     pub coll_name: String,
     pub data_name: String,
     pub data_id: String,

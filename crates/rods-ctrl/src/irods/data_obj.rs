@@ -115,7 +115,7 @@ pub(super) async fn handle_obj_stat(
         let zone: String = row.get(3);
         let ctime: i64 = row.get(4);
         let mtime: i64 = row.get(5);
-        write_obj_stat_reply(stream, conn, 0, 2, &id_str, "", &owner, &zone, ctime, mtime).await?;
+        write_obj_stat_reply(stream, conn, 0, COLL_OBJ_T, &id_str, "", &owner, &zone, ctime, mtime).await?;
         return Ok(());
     }
 
@@ -156,7 +156,7 @@ pub(super) async fn handle_obj_stat(
             let chksum: String = row.get(5);
             let ctime: i64 = row.get(6);
             let mtime: i64 = row.get(7);
-            write_obj_stat_reply(stream, conn, size, 1, &id_str, &chksum, &owner, &zone, ctime, mtime).await?;
+            write_obj_stat_reply(stream, conn, size, DATA_OBJ_T, &id_str, &chksum, &owner, &zone, ctime, mtime).await?;
             return Ok(());
         }
     }
@@ -228,8 +228,8 @@ pub(super) async fn open_data_obj(
     };
     let path = path.to_string();
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
-    let writable = is_create || (open_flags & 0x3) != 0 || (open_flags & 0x40) != 0;
-    let is_creating = is_create || (open_flags & 0x40) != 0;
+    let writable = is_create || (open_flags & O_ACCMODE) != 0 || (open_flags & O_CREAT) != 0;
+    let is_creating = is_create || (open_flags & O_CREAT) != 0;
 
     if is_creating {
         if let crate::pep::PepDecision::Deny { code, reason } = state
@@ -335,7 +335,7 @@ pub(super) async fn open_data_obj(
             }
             // The other streams of a multi-threaded transfer must not truncate what the first
             // one (and each other) wrote.
-            let trunc = !secondary && (is_create || (open_flags & 0x200) != 0);
+            let trunc = !secondary && (is_create || (open_flags & O_TRUNC) != 0);
             if trunc {
                 let up_ticket = CapabilityTicket {
                     replica_id: rid,

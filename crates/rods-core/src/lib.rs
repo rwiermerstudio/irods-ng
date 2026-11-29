@@ -1,5 +1,6 @@
 pub mod api;
 pub mod audit;
+pub mod irods;
 pub mod permissions;
 pub mod secrets;
 pub mod ticket;

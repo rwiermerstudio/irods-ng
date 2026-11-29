@@ -298,7 +298,7 @@ pub(super) async fn handle_open_collection(
 
     for r in sub_rows {
         entries.push_back(CollEntry {
-            obj_type: 2,
+            obj_type: COLL_OBJ_T,
             coll_name: r.get(0),
             data_name: String::new(),
             data_id: r.get(1),
@@ -361,7 +361,7 @@ pub(super) async fn handle_open_collection(
 
     for r in obj_rows {
         entries.push_back(CollEntry {
-            obj_type: 1,
+            obj_type: DATA_OBJ_T,
             coll_name: path.to_string(),
             data_name: r.get(0),
             data_id: r.get(1),

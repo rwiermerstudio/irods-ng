@@ -20,8 +20,7 @@ use super::*;
 /// iRODS `MAX_SZ_FOR_SINGLE_BUF`: 32 MiB.
 const SINGLE_BUF_MAX: i64 = 32 * 1024 * 1024;
 /// `O_WRONLY | O_CREAT | O_TRUNC`.
-const PUT_OPEN_FLAGS: i32 = 0o1 | 0o100 | 0o1000;
-const OVERWRITE_WITHOUT_FORCE_FLAG: i32 = -312000;
+const PUT_OPEN_FLAGS: i32 = O_WRONLY | O_CREAT | O_TRUNC;
 
 pub(super) struct PutGetInp {
     pub(super) path: String,

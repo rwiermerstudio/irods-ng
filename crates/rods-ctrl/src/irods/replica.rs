@@ -18,7 +18,6 @@ const RESC_NAME_KW: &str = "rescName";
 const REPL_NUM_KW: &str = "replNum";
 const COPIES_KW: &str = "copies";
 const DEF_RESC_NAME_KW: &str = "defRescName";
-const SYS_RESC_DOES_NOT_EXIST: i32 = -78000;
 
 fn api_error_code(e: &ApiError) -> i32 {
     tracing::warn!(status = %e.0, error = %e.1, "replica operation failed");

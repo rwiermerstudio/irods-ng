@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use rods_core::irods::err;
 use rods_core::{
     AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
     PepAuditEntry, AUDIT_SCHEMA_VERSION,
@@ -371,7 +372,7 @@ impl YodaFastPepHandler {
             PepId::ApiDataObjPutPre | PepId::ApiDataObjCopyPre => {
                 if ctx.cond_input.contains_key("filePath") {
                     return PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Physical path specification is not allowed".into(),
                     };
                 }
@@ -389,7 +390,7 @@ impl YodaFastPepHandler {
                             || self.lock_cache.is_locked(target)
                         {
                             PepResolution::Deny {
-                                code: -130000,
+                                code: err::SYS_INVALID_INPUT_PARAM,
                                 reason: "Folder is locked".into(),
                             }
                         } else {
@@ -413,7 +414,7 @@ impl YodaFastPepHandler {
                             || self.lock_cache.is_locked(&ctx.obj_path)
                         {
                             PepResolution::Deny {
-                                code: -130000,
+                                code: err::SYS_INVALID_INPUT_PARAM,
                                 reason: "Folder is locked".into(),
                             }
                         } else {
@@ -437,7 +438,7 @@ impl YodaFastPepHandler {
                     "research" | "deposit" => {
                         if self.lock_cache.is_locked(Self::parent_of(target)) {
                             PepResolution::Deny {
-                                code: -130000,
+                                code: err::SYS_INVALID_INPUT_PARAM,
                                 reason: "Parent folder is locked".into(),
                             }
                         } else {
@@ -459,7 +460,7 @@ impl YodaFastPepHandler {
                 };
                 if Self::is_direct_home_child(target) {
                     return PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Cannot delete or move collections directly under /home".into(),
                     };
                 }
@@ -467,7 +468,7 @@ impl YodaFastPepHandler {
                     "research" | "deposit" => {
                         if self.lock_cache.has_locks(target) {
                             PepResolution::Deny {
-                                code: -130000,
+                                code: err::SYS_INVALID_INPUT_PARAM,
                                 reason: "Folder or subfolder is locked".into(),
                             }
                         } else {
@@ -488,7 +489,7 @@ impl YodaFastPepHandler {
                             || self.lock_cache.is_locked(Self::parent_of(&ctx.obj_path))
                         {
                             PepResolution::Deny {
-                                code: -818000,
+                                code: err::CAT_NO_ACCESS_PERMISSION,
                                 reason: "Data object is locked".into(),
                             }
                         } else {
@@ -510,7 +511,7 @@ impl YodaFastPepHandler {
                 }
                 if ctx.opr_type == 12 && Self::is_direct_home_child(&ctx.obj_path) {
                     return PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Cannot delete or move collections directly under /home".into(),
                     };
                 }
@@ -519,7 +520,7 @@ impl YodaFastPepHandler {
                         || self.lock_cache.is_locked(Self::parent_of(&ctx.obj_path)))
                 {
                     return PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Source is locked".into(),
                     };
                 }
@@ -528,7 +529,7 @@ impl YodaFastPepHandler {
                         || self.lock_cache.is_locked(&ctx.dst_path))
                 {
                     return PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Destination is locked".into(),
                     };
                 }
@@ -545,7 +546,7 @@ impl YodaFastPepHandler {
                 };
                 if matches!(Self::space_of(target), "research" | "deposit") {
                     PepResolution::Deny {
-                        code: -130000,
+                        code: err::SYS_INVALID_INPUT_PARAM,
                         reason: "Mod access control not allowed".into(),
                     }
                 } else {
@@ -716,7 +717,7 @@ impl PepDispatcher {
                             ),
                             Err(e) => {
                                 tracing::warn!(pep = %job.ctx.pep, error = %e, "async post-PEP dispatch failed");
-                                ("error", -1097000, Some(e.to_string()))
+                                ("error", err::FAIL_ACTION_ENCOUNTERED_ERR, Some(e.to_string()))
                             }
                         };
                         emit_pep_audit(&audit, &job.ctx, "post", engine_label, decision, code, err_msg, dur_ms);
@@ -953,13 +954,13 @@ impl PepDispatcher {
             Ok(resp) => match resp.json::<ExecPepResp>().await {
                 Ok(parsed) if parsed.allowed => PepDecision::Allow,
                 Ok(parsed) => PepDecision::Deny {
-                    code: if parsed.code != 0 { parsed.code } else { -130000 },
+                    code: if parsed.code != 0 { parsed.code } else { err::SYS_INVALID_INPUT_PARAM },
                     reason: parsed.reason,
                 },
                 Err(e) => {
                     tracing::warn!(pep = %ctx.pep, error = %e, "failed to decode PEP response");
                     PepDecision::Deny {
-                        code: -1097000,
+                        code: err::FAIL_ACTION_ENCOUNTERED_ERR,
                         reason: format!("PEP decode error: {e}"),
                     }
                 }
@@ -967,7 +968,7 @@ impl PepDispatcher {
             Err(e) => {
                 tracing::warn!(pep = %ctx.pep, error = %e, "PEP IPC call failed");
                 PepDecision::Deny {
-                    code: -1097000,
+                    code: err::FAIL_ACTION_ENCOUNTERED_ERR,
                     reason: format!("PEP IPC error: {e}"),
                 }
             }
@@ -1135,11 +1136,11 @@ mod tests {
         cache.add_lock("/tempZone/home/research-initial/proj");
         assert!(matches!(
             handler.evaluate(PepId::ApiDataObjCreatePre, &ctx).await,
-            PepResolution::Deny { code: -130000, .. }
+            PepResolution::Deny { code: err::SYS_INVALID_INPUT_PARAM, .. }
         ));
         assert!(matches!(
             handler.evaluate(PepId::AcDataDeletePolicy, &ctx).await,
-            PepResolution::Deny { code: -818000, .. }
+            PepResolution::Deny { code: err::CAT_NO_ACCESS_PERMISSION, .. }
         ));
         ctx.is_admin = true;
         assert_eq!(
@@ -1152,7 +1153,7 @@ mod tests {
         ctx.path = "/tempZone/home/research-initial/proj".into();
         assert!(matches!(
             handler.evaluate(PepId::ApiModAccessControlPre, &ctx).await,
-            PepResolution::Deny { code: -130000, .. }
+            PepResolution::Deny { code: err::SYS_INVALID_INPUT_PARAM, .. }
         ));
 
         // Intake space -> DeferToEngine

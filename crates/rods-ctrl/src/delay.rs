@@ -32,6 +32,8 @@ struct EngineExecReq {
     principal_id: String,
     is_admin: bool,
     session_token: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    params: Vec<(String, String)>,
 }
 
 #[derive(Deserialize)]
@@ -105,6 +107,7 @@ async fn invoke_rule_engine(
     state: &AppState,
     claims: &SessionClaims,
     rule_text: String,
+    params: Vec<(String, String)>,
 ) -> Result<ExecRuleResponse, ApiError> {
     let (engine_client, engine_base) = state.pep.engine_http();
     let Some(engine_base) = engine_base else {
@@ -125,6 +128,7 @@ async fn invoke_rule_engine(
         principal_id: claims.principal_id.to_string(),
         is_admin: claims.is_admin,
         session_token,
+        params,
     };
 
     let resp = engine_client
@@ -161,7 +165,7 @@ pub(crate) async fn exec_rule(
     Json(req): Json<ExecRuleRequest>,
 ) -> Result<Json<ExecRuleResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let out = invoke_rule_engine(&state, &claims, req.rule_text).await?;
+    let out = invoke_rule_engine(&state, &claims, req.rule_text, req.params).await?;
     Ok(Json(out))
 }
 
@@ -463,7 +467,7 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
 
         debug!(rule_exec_id = id, rule = %rule_name, user = %user_name, "executing delayed rule");
         let started = Instant::now();
-        let res = invoke_rule_engine(state, &claims, body).await;
+        let res = invoke_rule_engine(state, &claims, body, Vec::new()).await;
         let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
         let now_str = Utc::now().timestamp().to_string();
 

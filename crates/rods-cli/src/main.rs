@@ -1732,12 +1732,20 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
                 rule_file = Some(args[i + 1].clone());
                 i += 2;
             }
+            // Rule engine instance (`-r irods_rule_engine_plugin-...`): there is one engine.
+            "-r" if i + 1 < args.len() => {
+                i += 2;
+            }
+            "-s" | "-t" | "-v" | "-l" => {
+                i += 1;
+            }
             other => {
                 pos.push(other.to_string());
                 i += 1;
             }
         }
     }
+    let from_file = rule_file.is_some();
     let rule_text = if let Some(f) = rule_file {
         fs::read_to_string(&f).with_context(|| format!("read rule file {f}"))?
     } else if !pos.is_empty() {
@@ -1745,6 +1753,27 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
     } else {
         bail!("usage: irule [-d <delay_secs>] [--freq '<spec>'] [-F <file> | <rule_text>]");
     };
+    // Like iRODS irule: INPUT/OUTPUT lines of a rule file declare parameters; INPUT
+    // defaults are overridden by `*name=value` arguments (with -F every argument is one,
+    // otherwise the second argument holds `%`-separated inputs).
+    let (rule_text, mut params) = split_rule_io(&rule_text);
+    let overrides: Vec<String> = if from_file {
+        pos.clone()
+    } else {
+        pos.get(1).map(|s| s.split('%').map(str::to_string).collect()).unwrap_or_default()
+    };
+    for o in overrides {
+        if let Some((k, v)) = o.split_once('=') {
+            let k = k.trim().to_string();
+            if !k.starts_with('*') {
+                continue;
+            }
+            match params.iter_mut().find(|(n, _)| *n == k) {
+                Some(p) => p.1 = v.trim().to_string(),
+                None => params.push((k, v.trim().to_string())),
+            }
+        }
+    }
 
     let client = http_client();
     if let Some(delay) = delay_secs {
@@ -1776,7 +1805,8 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
                 .bearer_auth(&sess.token)
                 .json(&ExecRuleRequest {
                     rule_text,
-                    args: pos.into_iter().skip(1).collect(),
+                    args: Vec::new(),
+                    params,
                 })
                 .send()
                 .await?,
@@ -1795,6 +1825,49 @@ async fn cmd_irule(args: &[String]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Strip the INPUT/OUTPUT lines of an iRODS rule file and return the INPUT defaults.
+fn split_rule_io(text: &str) -> (String, Vec<(String, String)>) {
+    let mut body = Vec::new();
+    let mut params = Vec::new();
+    for line in text.lines() {
+        let t = line.trim_start();
+        let upper = t.get(..7).map(str::to_ascii_uppercase).unwrap_or_default();
+        if upper.starts_with("INPUT ") || upper.starts_with("INPUT\t") {
+            for part in split_outside_quotes(&t[6..], ',') {
+                let part = part.trim();
+                if let Some((k, v)) = part.split_once('=') {
+                    if k.trim().starts_with('*') {
+                        params.push((k.trim().to_string(), v.trim().to_string()));
+                    }
+                }
+            }
+        } else if upper.starts_with("OUTPUT ") || upper.starts_with("OUTPUT\t") {
+            continue;
+        } else {
+            body.push(line);
+        }
+    }
+    (body.join("\n"), params)
+}
+
+fn split_outside_quotes(s: &str, sep: char) -> Vec<String> {
+    let mut out = vec![String::new()];
+    let mut quote: Option<char> = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => quote = Some(c),
+            None if c == sep => {
+                out.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        out.last_mut().expect("non-empty").push(c);
+    }
+    out
 }
 
 async fn cmd_iqstat() -> Result<()> {

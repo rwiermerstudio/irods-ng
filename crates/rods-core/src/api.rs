@@ -300,6 +300,10 @@ pub struct ExecRuleRequest {
     pub rule_text: String,
     #[serde(default)]
     pub args: Vec<String>,
+    /// INPUT parameters (`*name`, value as written, e.g. `"text"` or `1`), like the
+    /// MsParamArray of a native ExecMyRuleInp.
+    #[serde(default)]
+    pub params: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

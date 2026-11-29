@@ -234,6 +234,28 @@ RODS_CTRL_PUBLIC_KEY="$CTRL_PUB" \
   "$BIN/rods-mover" >"$LOGS/mover.log" 2>&1 &
 PIDS+=($!)
 
+# msiExecCmd scripts, installed like the yoda_rulesets Ansible role does
+# (/var/lib/irods/msiExecCmd_bin). They call `irule -F /etc/irods/yoda-ruleset/tools/...`,
+# so the ruleset must also be reachable at its installed path.
+EXEC_BIN="$RT/msiExecCmd_bin"
+mkdir -p "$EXEC_BIN"
+for f in admin-remove-orphan-vault-if-empty.sh admin-vaultactions.sh admin-vaultingest.sh \
+         admin-vault-deaccession.sh admin-copy-to-research.sh admin-vault-archive.sh; do
+  install -m 0755 "$YODA_SRC/yoda-ruleset/tools/admin/$f" "$EXEC_BIN/$f"
+done
+install -m 0755 "$YODA_SRC/yoda-ruleset/tools/securecopy.sh" "$EXEC_BIN/securecopy.sh"
+RULESET_REAL="$(readlink -f "$YODA_SRC/yoda-ruleset")"
+if [ "$(readlink -f /etc/irods/yoda-ruleset 2>/dev/null)" != "$RULESET_REAL" ]; then
+  if [ -e /etc/irods/yoda-ruleset ] && [ ! -L /etc/irods/yoda-ruleset ]; then
+    echo "WARN: /etc/irods/yoda-ruleset is another ruleset; vault publication and copy back may fail"
+  else
+    { mkdir -p /etc/irods && ln -sfn "$RULESET_REAL" /etc/irods/yoda-ruleset; } 2>/dev/null \
+      || { sudo -n mkdir -p /etc/irods && sudo -n ln -sfn "$RULESET_REAL" /etc/irods/yoda-ruleset; } 2>/dev/null \
+      || echo "WARN: cannot link /etc/irods/yoda-ruleset; vault publication and copy back will fail"
+  fi
+fi
+
+RODS_EXEC_CMD_BIN="$EXEC_BIN" \
 "$YODA_SRC/venv-rules/bin/python" "$REPO/crates/rods-rule-engine/server.py" \
   --bind "unix://$RULE_UDS" \
   --ctrl-url "unix://$CTRL_UDS" \

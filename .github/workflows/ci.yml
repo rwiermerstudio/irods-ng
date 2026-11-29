@@ -254,6 +254,85 @@ jobs:
           PG_DB: rods_ng_pgb
         run: ./scripts/e2e-pgbouncer.sh
 
+  integration-yoda:
+    name: Integration (stock Yoda portal + ruleset on irods-ng)
+    runs-on: ubuntu-24.04
+    # Reports which Yoda workflows work on irods-ng. Known gaps are listed in the
+    # job summary; flip continue-on-error off once the workflows are green.
+    continue-on-error: true
+    timeout-minutes: 60
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: rods
+          POSTGRES_PASSWORD: rods_ci_password
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rods"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: x86_64-unknown-linux-gnu
+
+      - name: Install system packages (libmagic for python-magic)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libmagic1t64 python3.12-venv
+
+      - name: Cache Yoda checkouts and virtualenvs
+        uses: actions/cache@v4
+        with:
+          path: target/yoda-e2e/src
+          key: yoda-e2e-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-${{ github.run_id }}
+          restore-keys: yoda-e2e-${{ runner.os }}-${{ hashFiles('scripts/yoda-e2e/run.sh') }}-
+
+      - name: Build release workspace
+        run: cargo build --release --workspace --locked
+
+      - name: Run Yoda workflows against irods-ng
+        env:
+          PG_HOST: 127.0.0.1
+          PG_PORT: "5432"
+          PG_USER: rods
+          PG_PASSWORD: rods_ci_password
+          PG_DB: rods_ng_yoda_e2e
+          YODA_API_SUITE: ${{ github.event_name == 'workflow_dispatch' && '1' || '0' }}
+        run: |
+          # Refresh the cached Yoda checkouts so the test always runs current stock Yoda.
+          for d in yoda-ruleset yoda-portal yoda; do
+            [ -d "target/yoda-e2e/src/$d/.git" ] && git -C "target/yoda-e2e/src/$d" pull -q --ff-only || true
+          done
+          ./scripts/yoda-e2e/run.sh
+
+      - name: Job summary
+        if: always()
+        run: cat target/yoda-e2e/report.md >>"$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload report and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: yoda-e2e-report
+          path: |
+            target/yoda-e2e/report.md
+            target/yoda-e2e/report.json
+            target/yoda-e2e/provision-issues.json
+            target/yoda-e2e/yoda-api-suite.xml
+            target/yoda-e2e/run/logs/
+          if-no-files-found: ignore
+
   security-audit:
     name: Security Audit (cargo-audit)
     runs-on: ubuntu-24.04

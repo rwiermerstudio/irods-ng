@@ -123,6 +123,29 @@ Requirements and notes:
 
 `scripts/e2e-pgbouncer.sh` runs the stack through PgBouncer in transaction mode with a concurrent workload, and CI runs it on every push. Run it with `PGB_MAX_PREPARED=0` to reproduce the failure.
 
+## Yoda integration test
+
+`scripts/yoda-e2e/run.sh` runs unmodified Yoda on irods-ng and drives the important
+Yoda workflows through the stock portal:
+
+```bash
+cargo build --release --workspace
+PG_PASSWORD=... ./scripts/yoda-e2e/run.sh            # needs PostgreSQL with CREATEDB rights
+YODA_API_SUITE=1 ./scripts/yoda-e2e/run.sh           # also run Yoda's own pytest-bdd API suite
+KEEP_RUNNING=1 ./scripts/yoda-e2e/run.sh             # leave portal (https://localhost:8443) up afterwards
+```
+
+It clones stock `yoda-ruleset`, `yoda-portal` and the `yoda` Ansible repository (for test
+users, groups and data), starts rods-ctrl (native protocol on :1247 with TLS), rods-mover,
+the rule engine and the portal (gunicorn, HTTPS), and provisions Yoda the way Yoda's
+Ansible `yoda_rulesets` and `yoda_test` roles do, over the native protocol
+(`provision.py`). `test_yoda_workflows.py` then checks PAM login, group management,
+browsing and search, folder/file operations, upload/download, the metadata form,
+folder locking, submit/reject/accept, securing into the vault (with Yoda's
+`copy-to-vault.r` cron job) and data package actions. The report lands in
+`target/yoda-e2e/report.md`; provisioning steps that only worked through a fallback are
+listed there as issues. CI runs it as the `integration-yoda` job.
+
 ## Migration & Testing Scripts
 
 - `scripts/migrate_icat_to_rods_ng.py`: Migrates an existing iRODS ICAT PostgreSQL database to the `rods-ng` schema.

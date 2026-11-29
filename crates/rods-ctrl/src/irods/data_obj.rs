@@ -444,6 +444,9 @@ pub(super) async fn open_data_obj(
             replica_token: None,
             secondary,
             verify_chksum: None,
+            write_behind: None,
+            write_error: None,
+            read_ahead: None,
         },
     );
     Ok(Ok(fd))
@@ -511,8 +514,24 @@ pub(super) async fn handle_data_obj_read(
     Ok(())
 }
 
+/// Wait for the descriptor's queued writes. `Err` with the first failure, which also stays
+/// recorded so every later call on the descriptor fails.
+pub(super) async fn flush_writes(f: &mut OpenFile) -> std::result::Result<(), String> {
+    if let Some(wb) = f.write_behind.take() {
+        if let Err(e) = wb.finish().await {
+            tracing::error!(path = %f.logical_path, error = %e, "queued mover write failed");
+            f.write_error.get_or_insert(e);
+        }
+    }
+    match &f.write_error {
+        Some(e) => Err(e.clone()),
+        None => Ok(()),
+    }
+}
+
 /// Read up to `len` bytes at the descriptor's offset, or an iRODS error code (no such
 /// descriptor, or the mover failed: a failed read is never reported as end of file).
+/// Sequential reads of a read-only descriptor are served from a read-ahead.
 pub(super) async fn read_fd(
     state: &AppState,
     conn: &mut ConnState,
@@ -522,39 +541,38 @@ pub(super) async fn read_fd(
     let Some(f) = conn.open_files.get_mut(&fd) else {
         return Ok(Err(SYS_INTERNAL_ERR));
     };
+    // Reads must see this descriptor's own writes.
+    if flush_writes(f).await.is_err() {
+        return Ok(Err(SYS_INTERNAL_ERR));
+    }
     if len == 0 || f.offset >= f.size {
         return Ok(Ok(bytes::Bytes::new()));
     }
     refresh_fd_tickets(state, f)?;
-    let end = (f.offset + len as u64 - 1).min(f.size - 1);
-    let range_hdr = format!("bytes={}-{end}", f.offset);
-    let tok = f.download_ticket.as_deref().unwrap_or_default();
+    let want = (len as u64).min(f.size - f.offset);
+    let tok = f.download_ticket.clone().unwrap_or_default();
     let url = format!("{}/v1/objects/{}", f.mover_url.trim_end_matches('/'), f.replica_id);
-    let resp = state
-        .http
-        .get(&url)
-        .header("x-rods-ticket", tok)
-        .header("range", &range_hdr)
-        .send()
-        .await;
-    let slice = match resp {
-        Ok(r) if r.status().is_success() => match r.bytes().await {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!(path = %f.logical_path, error = %e, "mover read body failed");
-                return Ok(Err(SYS_INTERNAL_ERR));
-            }
-        },
-        Ok(r) => {
-            tracing::error!(path = %f.logical_path, status = %r.status(), "mover read failed");
-            return Ok(Err(SYS_INTERNAL_ERR));
-        }
+    let prefetched = match f.read_ahead.take() {
+        Some(ra) if ra.offset == f.offset && ra.len == want => Some(ra.take().await),
+        _ => None, // dropping a read-ahead that does not match cancels it
+    };
+    let slice = match prefetched {
+        Some(r) => r,
+        None => fd_io::fetch_range(&state.http, &url, &tok, f.offset, want).await,
+    };
+    let slice = match slice {
+        Ok(b) => b,
         Err(e) => {
-            tracing::error!(path = %f.logical_path, error = %e, "mover read request failed");
+            tracing::error!(path = %f.logical_path, error = %e, "mover read failed");
             return Ok(Err(SYS_INTERNAL_ERR));
         }
     };
     f.offset += slice.len() as u64;
+    // Writable descriptors can change under a prefetch; only read-only ones read ahead.
+    if !f.writable && slice.len() as u64 == want && f.offset < f.size {
+        let next = (len as u64).min(f.size - f.offset);
+        f.read_ahead = Some(fd_io::ReadAhead::start(state.http.clone(), url, tok, f.offset, next));
+    }
     Ok(Ok(slice))
 }
 
@@ -564,14 +582,14 @@ pub(super) async fn handle_data_obj_write(
     conn: &mut ConnState,
     xml: &str,
     raw_bytes: &[u8],
-    bs: &[u8],
+    bs: Vec<u8>,
 ) -> Result<()> {
     let fd = if conn.native_prot {
         parse_opened_data_obj_inp_native(raw_bytes).l1desc_inx
     } else {
         xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
     };
-    let n = write_fd(state, conn, fd, bs).await?;
+    let n = write_fd(state, conn, fd, bytes::Bytes::from(bs)).await?;
     if n < 0 {
         write_api_err(stream, conn, n, "write failed").await?;
     } else {
@@ -581,37 +599,42 @@ pub(super) async fn handle_data_obj_write(
 }
 
 /// Write `bs` at the descriptor's offset. Returns the byte count or an iRODS error code.
-pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs: &[u8]) -> Result<i32> {
+/// The chunk is queued for the mover (see `fd_io`); a failure shows up on a later call.
+pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs: bytes::Bytes) -> Result<i32> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
         return Ok(SYS_INTERNAL_ERR);
     };
     if !f.writable {
         return Ok(CAT_NO_ACCESS_PERMISSION);
     }
+    if f.write_error.is_some() {
+        return Ok(SYS_INTERNAL_ERR);
+    }
     if !bs.is_empty() {
         refresh_fd_tickets(state, f)?;
-        let tok = f.upload_ticket.as_deref().unwrap_or_default();
-        let url = format!(
-            "{}/v1/chunks/{}?offset={}",
-            f.mover_url.trim_end_matches('/'),
-            f.replica_id,
-            f.offset
-        );
-        let resp = state
-            .http
-            .put(&url)
-            .header("x-rods-ticket", tok)
-            .body(bs.to_vec())
-            .send()
-            .await?;
-        if !resp.status().is_success() {
+        let tok = f.upload_ticket.clone().unwrap_or_default();
+        let n = bs.len() as u64;
+        let wb = f.write_behind.get_or_insert_with(|| {
+            fd_io::WriteBehind::new(
+                state.http.clone(),
+                ReplicaLoc {
+                    replica_id: f.replica_id,
+                    physical_path: f.physical_path.clone(),
+                    mover_url: f.mover_url.clone(),
+                },
+            )
+        });
+        if wb.queue(f.offset, bs, tok).await.is_err() {
+            let _ = flush_writes(f).await;
             return Ok(SYS_INTERNAL_ERR);
         }
-        f.offset += bs.len() as u64;
+        f.read_ahead = None;
+        f.offset += n;
         f.size = f.size.max(f.offset);
         f.dirty = true;
+        return Ok(n as i32);
     }
-    Ok(bs.len() as i32)
+    Ok(0)
 }
 
 pub(super) async fn handle_data_obj_lseek(
@@ -680,6 +703,21 @@ pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i
     if let Some(mut f) = conn.open_files.remove(&fd) {
         if let Some(tok) = f.replica_token.take() {
             replica_tokens::release(&tok);
+        }
+        f.read_ahead = None;
+        // Every queued write must be stored before the replica is finalized; a failed one
+        // fails the close and leaves the replica stale rather than finalizing partial data.
+        if let Err(e) = flush_writes(&mut f).await {
+            tracing::error!(path = %f.logical_path, error = %e, "close: an earlier write failed");
+            if !f.secondary {
+                let loc = ReplicaLoc {
+                    replica_id: f.replica_id,
+                    physical_path: f.physical_path.clone(),
+                    mover_url: f.mover_url.clone(),
+                };
+                mover_io::abandon_write(state, f.object_id, &loc, false).await;
+            }
+            return Ok(SYS_INTERNAL_ERR);
         }
         // A descriptor opened with another descriptor's replica token (a python-irodsclient
         // transfer thread) leaves finalizing to the descriptor that owns the token.

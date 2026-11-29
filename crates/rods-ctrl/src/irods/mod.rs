@@ -6,6 +6,7 @@ mod auth;
 mod coll;
 mod data_obj;
 mod fd_info;
+mod fd_io;
 mod obf;
 mod query;
 mod replica;
@@ -132,6 +133,12 @@ pub(super) struct OpenFile {
     pub secondary: bool,
     /// `iput -K`: the client's checksum, compared with the replica's on close.
     pub verify_chksum: Option<String>,
+    /// Writes queued for the mover (see `fd_io`).
+    pub write_behind: Option<fd_io::WriteBehind>,
+    /// First failed queued write; every later call on the descriptor fails with it.
+    pub write_error: Option<String>,
+    /// Background fetch of the range a sequential reader asks for next.
+    pub read_ahead: Option<fd_io::ReadAhead>,
 }
 
 impl Drop for OpenFile {
@@ -437,7 +444,7 @@ async fn handle_connection(
     }
 
     // 4. Main request loop (with per-message idle timeout)
-    while let Some(req) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
+    while let Some(mut req) = tokio::time::timeout(idle_timeout, read_msg(&mut stream))
         .await
         .map_err(|_| anyhow!("iRODS connection idle timeout"))??
     {
@@ -572,7 +579,7 @@ async fn handle_connection(
                 data_obj::handle_data_obj_read(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
             }
             DATA_OBJ_WRITE_AN => {
-                data_obj::handle_data_obj_write(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, &req.bs).await?;
+                data_obj::handle_data_obj_write(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, std::mem::take(&mut req.bs)).await?;
             }
             DATA_OBJ_LSEEK_AN => {
                 data_obj::handle_data_obj_lseek(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;

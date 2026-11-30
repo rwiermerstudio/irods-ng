@@ -228,6 +228,30 @@ async fn http_create_and_list_collection(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn http_public_body_limit(pool: PgPool) {
+    let e = env(pool).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let app = crate::http::router(e.state.clone());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let auth = e.admin.get(header::AUTHORIZATION).unwrap().to_str().unwrap().to_string();
+    let post = |path: &'static str, len: usize| {
+        reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .header(header::AUTHORIZATION, auth.clone())
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(vec![b' '; len])
+            .send()
+    };
+    let over = crate::http::PUBLIC_BODY_LIMIT + 1;
+    assert_eq!(post("/v1/avus", over).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // A body under the limit reaches the handler (and fails there as malformed JSON).
+    assert_ne!(post("/v1/avus", 1024).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+    // The msi route keeps the larger limit for whole objects.
+    assert_ne!(post("/v1/internal/msi", over).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[sqlx::test(migrations = false)]
 async fn http_create_collection_needs_permission(pool: PgPool) {
     let e = env(pool).await;
     let err = create_collection(

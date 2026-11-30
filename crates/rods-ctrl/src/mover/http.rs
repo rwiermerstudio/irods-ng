@@ -50,10 +50,9 @@ impl HttpMover {
         )
     }
 
-    /// A ticket for one request on `loc`. Data movement inside rods-ctrl is not limited
-    /// by size here; the limit that matters is the one on client tickets.
-    fn ticket(&self, loc: &ReplicaLoc, op: TicketOp) -> Result<String> {
-        let max_bytes = if matches!(op, TicketOp::Vault | TicketOp::Delete) { 0 } else { u64::MAX };
+    /// A ticket for one request on `loc` that writes up to `max_bytes` (the end offset
+    /// of a chunk, the size of a truncate, 0 for anything that writes nothing).
+    fn ticket(&self, loc: &ReplicaLoc, op: TicketOp, max_bytes: u64) -> Result<String> {
         self.sign(loc.replica_id, op, &loc.physical_path, &loc.mover_url, max_bytes, REQUEST_TICKET_TTL_SECS)
     }
 
@@ -62,7 +61,7 @@ impl HttpMover {
     }
 
     async fn restore_call(&self, method: reqwest::Method, loc: &ReplicaLoc, query: String) -> Result<MoverReply> {
-        let tok = self.ticket(loc, TicketOp::Download)?;
+        let tok = self.ticket(loc, TicketOp::Download, 0)?;
         let url = format!("{}/v1/objects/{}/restore{query}", loc.base(), loc.replica_id);
         let resp = self.request(method, url, tok).send().await?;
         let status = resp.status().as_u16();
@@ -83,7 +82,7 @@ async fn check(resp: reqwest::Response, what: &str) -> Result<reqwest::Response>
 #[async_trait]
 impl Mover for HttpMover {
     async fn truncate(&self, loc: &ReplicaLoc, size: u64) -> Result<()> {
-        let tok = self.ticket(loc, TicketOp::Upload)?;
+        let tok = self.ticket(loc, TicketOp::Upload, size)?;
         let url = format!("{}/v1/objects/{}/truncate?size={size}", loc.base(), loc.replica_id);
         let resp = self.request(reqwest::Method::POST, url, tok).send().await.context("mover truncate request")?;
         check(resp, "truncate").await?;
@@ -91,7 +90,8 @@ impl Mover for HttpMover {
     }
 
     async fn put_chunk(&self, loc: &ReplicaLoc, offset: u64, body: Bytes) -> Result<()> {
-        let tok = self.ticket(loc, TicketOp::Upload)?;
+        let end = offset.checked_add(body.len() as u64).context("chunk end offset overflows")?;
+        let tok = self.ticket(loc, TicketOp::Upload, end)?;
         let url = format!("{}/v1/chunks/{}?offset={offset}", loc.base(), loc.replica_id);
         let resp = self
             .request(reqwest::Method::PUT, url, tok)
@@ -107,7 +107,7 @@ impl Mover for HttpMover {
         if len == 0 {
             return Ok(Bytes::new());
         }
-        let tok = self.ticket(loc, TicketOp::Download)?;
+        let tok = self.ticket(loc, TicketOp::Download, 0)?;
         let url = format!("{}/v1/objects/{}", loc.base(), loc.replica_id);
         let resp = self
             .request(reqwest::Method::GET, url, tok)
@@ -122,7 +122,7 @@ impl Mover for HttpMover {
     }
 
     async fn finalize(&self, loc: &ReplicaLoc) -> Result<Written> {
-        let tok = self.ticket(loc, TicketOp::Upload)?;
+        let tok = self.ticket(loc, TicketOp::Upload, 0)?;
         let url = format!("{}/v1/uploads/{}/finalize", loc.base(), loc.replica_id);
         let resp = self.request(reqwest::Method::POST, url, tok).send().await.context("mover finalize request")?;
         let fin: FinalizeMoverResponse = check(resp, "finalize").await?.json().await?;
@@ -136,7 +136,7 @@ impl Mover for HttpMover {
     /// Streams the source in [`CHUNK_SIZE`] pieces with a few chunk uploads in flight, so
     /// memory use is about `COPY_PARALLEL_PUTS + 1` chunks whatever the object size.
     async fn copy(&self, src: &ReplicaLoc, dst: &ReplicaLoc) -> Result<Written> {
-        let dl = self.ticket(src, TicketOp::Download)?;
+        let dl = self.ticket(src, TicketOp::Download, 0)?;
         let url = format!("{}/v1/objects/{}", src.base(), src.replica_id);
         let resp = self.request(reqwest::Method::GET, url, dl).send().await.context("mover source read request")?;
         let resp = check(resp, "source read").await?;
@@ -214,7 +214,7 @@ impl Mover for HttpMover {
     }
 
     async fn checksum(&self, loc: &ReplicaLoc) -> Result<String> {
-        let tok = self.ticket(loc, TicketOp::Vault)?;
+        let tok = self.ticket(loc, TicketOp::Vault, 0)?;
         let url = format!("{}/v1/vault/checksum", loc.base());
         let resp = self.request(reqwest::Method::GET, url, tok).send().await.context("mover checksum request")?;
         let v: serde_json::Value = check(resp, "checksum").await?.json().await?;
@@ -229,7 +229,7 @@ impl Mover for HttpMover {
         if loc.mover_url.is_empty() {
             return Ok(());
         }
-        let tok = self.ticket(loc, TicketOp::Delete)?;
+        let tok = self.ticket(loc, TicketOp::Delete, 0)?;
         let url = format!("{}/v1/objects/{}", loc.base(), loc.replica_id);
         let resp = self.request(reqwest::Method::DELETE, url, tok).send().await.context("mover delete request")?;
         check(resp, "delete").await?;

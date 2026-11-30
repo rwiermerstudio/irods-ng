@@ -231,17 +231,18 @@ pub struct DataObjInp {
     pub kvp: HashMap<String, String>,
 }
 
-pub fn parse_data_obj_inp_native(r: &mut NativeReader<'_>) -> DataObjInp {
-    let obj_path = r.get_cstr().unwrap_or_default();
-    let create_mode = r.get_i32().unwrap_or(0);
-    let open_flags = r.get_i32().unwrap_or(0);
-    let offset = r.get_i64().unwrap_or(0);
-    let data_size = r.get_i64().unwrap_or(0);
-    let num_threads = r.get_i32().unwrap_or(0);
-    let opr_type = r.get_i32().unwrap_or(0);
+/// `None` when the body ends before the fixed fields do.
+pub fn parse_data_obj_inp_native(r: &mut NativeReader<'_>) -> Option<DataObjInp> {
+    let obj_path = r.get_cstr()?;
+    let create_mode = r.get_i32()?;
+    let open_flags = r.get_i32()?;
+    let offset = r.get_i64()?;
+    let data_size = r.get_i64()?;
+    let num_threads = r.get_i32()?;
+    let opr_type = r.get_i32()?;
     r.skip_opt_spec_coll();
     let kvp = r.get_kvp();
-    DataObjInp {
+    Some(DataObjInp {
         obj_path,
         create_mode,
         open_flags,
@@ -250,7 +251,7 @@ pub fn parse_data_obj_inp_native(r: &mut NativeReader<'_>) -> DataObjInp {
         num_threads,
         opr_type,
         kvp,
-    }
+    })
 }
 
 /// Parsed fields of OpenedDataObjInp_PI.

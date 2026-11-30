@@ -46,6 +46,13 @@ impl fmt::Display for IrodsError {
 impl std::error::Error for IrodsError {}
 
 /// Service-layer errors reach wire clients with the code chosen in `OpError::irods_code`.
+/// For helpers that still return `ApiError` (`acl.rs`), through the same mapping as `OpError`.
+impl From<crate::ApiError> for IrodsError {
+    fn from(e: crate::ApiError) -> Self {
+        crate::error::OpError::from(e).into()
+    }
+}
+
 impl From<crate::error::OpError> for IrodsError {
     fn from(e: crate::error::OpError) -> Self {
         e.log_if_server_side();

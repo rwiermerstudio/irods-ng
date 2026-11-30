@@ -40,8 +40,20 @@ async fn compute_collection_usage(pool: &PgPool, coll_path: &str) -> Result<(i64
     Ok((row.get("obj_cnt"), row.get("byte_cnt")))
 }
 
+/// The error for `qpath` when `cur + delta` goes over `limit` (only growth is refused).
+fn over_limit(qpath: &str, what: &str, cur: i64, delta: i64, limit: Option<i64>) -> Result<(), ApiError> {
+    match limit {
+        Some(limit) if delta > 0 && cur.saturating_add(delta) > limit => Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("logical quota exceeded on '{qpath}': {what} {cur} + {delta} > limit {limit}"),
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// Check all ancestor collections of `target_collection_path` for logical quota limits
-/// before allowing a write of `delta_objects` / `delta_bytes`.
+/// before allowing a write of `delta_objects` / `delta_bytes`. An early refusal only:
+/// `apply_logical_quota_delta` is the check that holds.
 pub(crate) async fn check_logical_quota_for_write(
     pool: &PgPool,
     target_collection_path: &str,
@@ -60,34 +72,54 @@ pub(crate) async fn check_logical_quota_for_write(
 
     for r in rows {
         let qpath: String = r.get("path");
-        let max_objects: Option<i64> = r.get("max_objects");
-        let max_bytes: Option<i64> = r.get("max_bytes");
-        let cur_objects: i64 = r.get("current_objects");
-        let cur_bytes: i64 = r.get("current_bytes");
-
-        if let Some(limit) = max_objects {
-            if cur_objects.saturating_add(delta_objects) > limit {
-                return Err(ApiError(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!(
-                        "logical quota exceeded on '{qpath}': objects {} + {} > limit {limit}",
-                        cur_objects, delta_objects
-                    ),
-                ));
-            }
-        }
-        if let Some(limit) = max_bytes {
-            if cur_bytes.saturating_add(delta_bytes) > limit {
-                return Err(ApiError(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!(
-                        "logical quota exceeded on '{qpath}': bytes {} + {} > limit {limit}",
-                        cur_bytes, delta_bytes
-                    ),
-                ));
-            }
-        }
+        over_limit(&qpath, "objects", r.get("current_objects"), delta_objects, r.get("max_objects"))?;
+        over_limit(&qpath, "bytes", r.get("current_bytes"), delta_bytes, r.get("max_bytes"))?;
     }
+    Ok(())
+}
+
+/// Check and record a write's delta on every monitored ancestor of `coll_path`, in the
+/// caller's transaction. The quota rows stay locked until it ends, so two writes cannot
+/// both fit under a limit that only one of them fits under.
+pub(crate) async fn apply_logical_quota_delta(
+    conn: &mut sqlx::PgConnection,
+    coll_path: &str,
+    delta_objects: i64,
+    delta_bytes: i64,
+) -> Result<(), ApiError> {
+    let rows = sqlx::query(
+        "SELECT q.collection_id, c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
+         FROM logical_quotas q \
+         JOIN collections c ON c.collection_id = q.collection_id \
+         WHERE $1 = c.path OR starts_with($1, c.path || '/') \
+         ORDER BY q.collection_id \
+         FOR UPDATE OF q",
+    )
+    .bind(coll_path)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let qpath: String = r.get("path");
+        over_limit(&qpath, "objects", r.get("current_objects"), delta_objects, r.get("max_objects"))?;
+        over_limit(&qpath, "bytes", r.get("current_bytes"), delta_bytes, r.get("max_bytes"))?;
+        ids.push(r.get::<Uuid, _>("collection_id"));
+    }
+    sqlx::query(
+        "UPDATE logical_quotas \
+         SET current_objects = GREATEST(0, current_objects + $1), \
+             current_bytes = GREATEST(0, current_bytes + $2), \
+             updated_at = NOW() \
+         WHERE collection_id = ANY($3)",
+    )
+    .bind(delta_objects)
+    .bind(delta_bytes)
+    .bind(&ids)
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 

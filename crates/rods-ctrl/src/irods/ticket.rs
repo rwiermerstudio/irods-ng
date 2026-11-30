@@ -107,7 +107,7 @@ async fn create(
     let need = if ttype == "write" { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
     let have = acl::effective_permission(&state.pool, claims, kind, target_id)
         .await
-        .unwrap_or(PermissionLevel::Null);
+            .map_err(IrodsError::from)?;
     if !claims.is_admin && have < need {
         return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission on the target").into());
     }

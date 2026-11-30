@@ -1099,6 +1099,23 @@ async fn quota_counts_and_limits_under_every_front_end(pool: PgPool) {
         // Overwriting an existing object is still allowed at the limit.
         write_file(&e, &ctx, &format!("{base}/c"), b"yy").await;
         assert_eq!(counters().await, (3, 5), "{}", fe.name);
+
+        // Two writes that both pass the early check at 2 of 3: the second to commit is
+        // refused, and its object is gone.
+        sqlx::query("UPDATE logical_quotas SET current_objects = 2").execute(&e.state.pool).await.unwrap();
+        let (one, two) = (format!("{base}/race1"), format!("{base}/race2"));
+        let h1 = begin(&ctx, wreq(&one, true, true)).await.unwrap();
+        let h2 = begin(&ctx, wreq(&two, true, true)).await.unwrap();
+        for h in [&h1, &h2] {
+            e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(b"z")).await.unwrap();
+        }
+        let w1 = e.state.mover.finalize(&h1.replica).await.unwrap();
+        let w2 = e.state.mover.finalize(&h2.replica).await.unwrap();
+        commit(&ctx, &h1, &w1, None).await.unwrap();
+        let late = commit(&ctx, &h2, &w2, None).await;
+        assert!(matches!(late, Err(OpError::Quota(_))), "{}: {late:?}", fe.name);
+        assert_eq!(counters().await.0, 3, "{}", fe.name);
+        assert!(crate::catalog::objects::find_by_path(&mut e.state.pool.acquire().await.unwrap(), &p(&two)).await.unwrap().is_none());
     }
 }
 

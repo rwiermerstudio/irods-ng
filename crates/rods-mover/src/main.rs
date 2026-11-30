@@ -501,6 +501,12 @@ async fn truncate_object(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     let ticket = extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Upload)?;
+    if q.size > ticket.max_bytes {
+        return Err(ApiError(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("truncate size exceeds ticket max_bytes ({})", ticket.max_bytes),
+        ));
+    }
 
     state
         .storage
@@ -766,5 +772,40 @@ mod tests {
         assert_eq!(status2, StatusCode::NO_CONTENT);
 
         let _ = fs::remove_dir_all(&vault_root);
+    }
+
+    #[tokio::test]
+    async fn truncate_is_bounded_by_ticket_max_bytes() {
+        let vault_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("test_mover_truncate_{}", Uuid::new_v4()));
+        fs::create_dir_all(vault_root.join("home/alice")).unwrap();
+        let file_path = vault_root.join("home/alice/t.bin");
+        fs::write(&file_path, b"hello").unwrap();
+        let (state, ctrl_sk) = test_state(vault_root.clone());
+        let replica_id = Uuid::new_v4();
+        let headers = |max_bytes: u64| {
+            let t = CapabilityTicket {
+                replica_id,
+                op: TicketOp::Upload,
+                physical_path: "home/alice/t.bin".into(),
+                max_bytes,
+                mover_url: "http://127.0.0.1:8443".into(),
+                exp: Utc::now().timestamp() + 300,
+            };
+            let mut h = HeaderMap::new();
+            h.insert("x-rods-ticket", sign_payload(&t, &ctrl_sk).unwrap().parse().unwrap());
+            h
+        };
+        let err = truncate_object(State(state.clone()), AxumPath(replica_id), Query(TruncateQuery { size: 1 << 40 }), headers(3))
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(fs::metadata(&file_path).unwrap().len(), 5);
+        truncate_object(State(state), AxumPath(replica_id), Query(TruncateQuery { size: 3 }), headers(3))
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&file_path).unwrap(), b"hel");
+        let _ = fs::remove_dir_all(vault_root);
     }
 }

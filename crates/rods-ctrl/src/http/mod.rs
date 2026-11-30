@@ -225,6 +225,11 @@ pub(crate) async fn reload_peps_endpoint(
     })))
 }
 
+/// Request body limit on the public router.
+pub(crate) const PUBLIC_BODY_LIMIT: usize = 16 << 20;
+/// Request body limit for the rule engine's msi calls, which may carry a whole object.
+pub(crate) const MSI_BODY_LIMIT: usize = 1 << 30;
+
 /// The public HTTP API.
 pub(crate) fn router(state: AppState) -> Router {
     Router::new()
@@ -304,8 +309,14 @@ pub(crate) fn router(state: AppState) -> Router {
         )
         .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
         .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
-        .route("/v1/internal/msi", post(internal_api::internal_msi))
-        .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
+        // msiDataObjCopy/msiDataObjWrite carry whole objects (base64) in the body.
+        .route(
+            "/v1/internal/msi",
+            post(internal_api::internal_msi).layer(axum::extract::DefaultBodyLimit::max(MSI_BODY_LIMIT)),
+        )
+        // Object data goes to the mover, so no other public request carries more than
+        // metadata, a query or a rule.
+        .layer(axum::extract::DefaultBodyLimit::max(PUBLIC_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             audit_http_middleware,
@@ -324,7 +335,7 @@ pub(crate) fn uds_router(state: AppState) -> Router {
         .route("/v1/internal/msi", post(internal_api::internal_msi))
         // msiDataObjCopy/msiDataObjWrite carry whole objects (base64) in
         // the body; axum's 2 MiB default would reject anything larger.
-        .layer(axum::extract::DefaultBodyLimit::max(1 << 30))
+        .layer(axum::extract::DefaultBodyLimit::max(MSI_BODY_LIMIT))
         .layer(axum::Extension(internal_api::UdsPeerTrusted(true)))
         .with_state(state)
 }

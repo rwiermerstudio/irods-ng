@@ -19,14 +19,10 @@ cd "$(dirname "$0")/.."
 SQL_ALLOWED=(
   acl.rs
   delay.rs
-  genquery1.rs
   http/objects.rs
   irods/misc.rs
   irods/query.rs
-  irods/ticket.rs
-  query.rs
   quota.rs
-  tickets.rs
 )
 
 SQL_RE='sqlx::query|query_as|query_scalar|\bsqlx::raw_sql'

@@ -8,7 +8,7 @@ use std::collections::BTreeSet;
 
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 // GenQuery1 select/flag bitmasks (iRODS rodsGenQuery.h)
@@ -937,34 +937,17 @@ pub async fn execute_genquery1(
         all_cols.iter().map(|c| c.as_str()).collect::<Vec<_>>().join(", ")
     );
 
-    let mut q = sqlx::query(&sql);
-    for p in &params {
-        q = q.bind(p);
-    }
-    let db_rows = q.fetch_all(pool).await?;
-
-    let has_more = db_rows.len() > max_rows as usize;
-    let take_n = db_rows.len().min(max_rows as usize);
-    let mut out_rows = Vec::with_capacity(take_n);
-    for r in db_rows.into_iter().take(take_n) {
-        let mut row_vals = Vec::with_capacity(col_ids.len());
-        for idx in 0..col_ids.len() {
-            let v: String = r.try_get::<String, _>(idx).unwrap_or_default();
-            row_vals.push(v);
-        }
-        out_rows.push(row_vals);
-    }
+    let mut c = pool.acquire().await?;
+    let mut out_rows = crate::catalog::dynamic::text_rows(&mut c, &sql, &params, col_ids.len()).await?;
+    let has_more = out_rows.len() > max_rows as usize;
+    out_rows.truncate(max_rows as usize);
 
     let total_row_count = if (req.options & RETURN_TOTAL_ROW_COUNT) != 0 {
         let count_sql = format!(
             "SELECT COUNT(*)::bigint FROM (SELECT {distinct_kw}{} {from_sql}{where_sql}{group_sql}) _sub",
             select_cols.join(", ")
         );
-        let mut cq = sqlx::query_scalar::<_, i64>(&count_sql);
-        for p in &params {
-            cq = cq.bind(p);
-        }
-        cq.fetch_one(pool).await.unwrap_or(out_rows.len() as i64)
+        crate::catalog::dynamic::count(&mut c, &count_sql, &params).await.unwrap_or(out_rows.len() as i64)
     } else {
         out_rows.len() as i64
     };

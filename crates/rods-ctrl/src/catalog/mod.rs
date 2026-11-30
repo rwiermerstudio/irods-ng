@@ -13,6 +13,7 @@
 pub(crate) mod acls;
 pub(crate) mod avus;
 pub(crate) mod collections;
+pub(crate) mod dynamic;
 pub(crate) mod listing;
 pub(crate) mod objects;
 pub(crate) mod principals;
@@ -22,6 +23,7 @@ pub(crate) mod resolve;
 pub(crate) mod rules;
 pub(crate) mod stat;
 pub(crate) mod temp_passwords;
+pub(crate) mod tickets;
 
 pub(crate) use resolve::{resolve, Target};
 

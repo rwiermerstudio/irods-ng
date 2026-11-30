@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 use rand::distributions::Alphanumeric;
 use rand::Rng;
 use rods_core::{CreateTicketRequest, ModifyTicketRequest, PermissionLevel, TicketInfo};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{acl, authenticate, normalize_path, split_logical_path, ApiError, AppState};
@@ -75,24 +75,26 @@ pub(crate) async fn create_ticket(
     let write_file_limit = req.write_file_limit.unwrap_or(10);
     let write_byte_limit = req.write_byte_limit.unwrap_or(0);
 
-    sqlx::query(
-        "INSERT INTO tickets \
-         (ticket_id, ticket_string, ticket_type, target_kind, target_id, owner_id, \
-          uses_limit, write_file_limit, write_byte_limit, expires_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    let mut c = state.pool.acquire().await?;
+    let created = crate::catalog::tickets::insert(
+        &mut c,
+        &crate::catalog::tickets::NewTicket {
+            id: ticket_id,
+            string: &ticket_string,
+            ticket_type: &ttype,
+            target_kind,
+            target_id,
+            owner: claims.principal_id,
+            uses_limit,
+            write_file_limit,
+            write_byte_limit,
+            expires_at: req.expires_at,
+        },
     )
-    .bind(ticket_id)
-    .bind(&ticket_string)
-    .bind(&ttype)
-    .bind(target_kind)
-    .bind(target_id)
-    .bind(claims.principal_id)
-    .bind(uses_limit)
-    .bind(write_file_limit)
-    .bind(write_byte_limit)
-    .bind(req.expires_at)
-    .execute(&state.pool)
     .await?;
+    if !created {
+        return Err(ApiError(StatusCode::CONFLICT, format!("ticket already exists: {ticket_string}")));
+    }
 
     Ok(Json(TicketInfo {
         ticket_id,
@@ -117,58 +119,24 @@ pub(crate) async fn list_tickets(
     headers: HeaderMap,
 ) -> Result<Json<Vec<TicketInfo>>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let rows = if claims.is_admin {
-        sqlx::query(
-            "SELECT t.ticket_id, t.ticket_string, t.ticket_type, t.target_kind, t.target_id, \
-                    p.name AS owner_name, t.uses_limit, t.uses_count, \
-                    t.write_file_limit, t.write_file_count, t.write_byte_limit, t.write_byte_count, \
-                    t.expires_at, \
-                    COALESCE(c.path, dc.path || '/' || d.name, '') AS target_path \
-             FROM tickets t \
-             JOIN principals p ON p.principal_id = t.owner_id \
-             LEFT JOIN collections c ON t.target_kind = 'collection' AND c.collection_id = t.target_id \
-             LEFT JOIN data_objects d ON t.target_kind = 'object' AND d.object_id = t.target_id \
-             LEFT JOIN collections dc ON dc.collection_id = d.collection_id \
-             ORDER BY t.created_at DESC",
-        )
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT t.ticket_id, t.ticket_string, t.ticket_type, t.target_kind, t.target_id, \
-                    p.name AS owner_name, t.uses_limit, t.uses_count, \
-                    t.write_file_limit, t.write_file_count, t.write_byte_limit, t.write_byte_count, \
-                    t.expires_at, \
-                    COALESCE(c.path, dc.path || '/' || d.name, '') AS target_path \
-             FROM tickets t \
-             JOIN principals p ON p.principal_id = t.owner_id \
-             LEFT JOIN collections c ON t.target_kind = 'collection' AND c.collection_id = t.target_id \
-             LEFT JOIN data_objects d ON t.target_kind = 'object' AND d.object_id = t.target_id \
-             LEFT JOIN collections dc ON dc.collection_id = d.collection_id \
-             WHERE t.owner_id = $1 \
-             ORDER BY t.created_at DESC",
-        )
-        .bind(claims.principal_id)
-        .fetch_all(&state.pool)
-        .await?
-    };
-
+    let owner = (!claims.is_admin).then_some(claims.principal_id);
+    let rows = crate::catalog::tickets::list(&mut *state.pool.acquire().await?, owner).await?;
     let list = rows
         .into_iter()
         .map(|r| TicketInfo {
-            ticket_id: r.get("ticket_id"),
-            ticket_string: r.get("ticket_string"),
-            ticket_type: r.get("ticket_type"),
-            target_kind: r.get("target_kind"),
-            target_path: r.get("target_path"),
-            owner_name: r.get("owner_name"),
-            uses_limit: r.get("uses_limit"),
-            uses_count: r.get("uses_count"),
-            write_file_limit: r.get("write_file_limit"),
-            write_file_count: r.get("write_file_count"),
-            write_byte_limit: r.get("write_byte_limit"),
-            write_byte_count: r.get("write_byte_count"),
-            expires_at: r.get("expires_at"),
+            ticket_id: r.ticket_id,
+            ticket_string: r.ticket_string,
+            ticket_type: r.ticket_type,
+            target_kind: r.target_kind,
+            target_path: r.target_path,
+            owner_name: r.owner_name,
+            uses_limit: r.uses_limit,
+            uses_count: r.uses_count,
+            write_file_limit: r.write_file_limit,
+            write_file_count: r.write_file_count,
+            write_byte_limit: r.write_byte_limit,
+            write_byte_count: r.write_byte_count,
+            expires_at: r.expires_at,
         })
         .collect();
     Ok(Json(list))
@@ -182,12 +150,8 @@ pub(crate) async fn modify_ticket(
     Json(req): Json<ModifyTicketRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let owner_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT owner_id FROM tickets WHERE ticket_string = $1")
-            .bind(&ticket_str)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some(owner_id) = owner_id else {
+    let mut c = state.pool.acquire().await?;
+    let Some((ticket_id, owner_id)) = crate::catalog::tickets::find(&mut c, &ticket_str, None).await? else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("ticket not found: {ticket_str}"),
@@ -204,11 +168,7 @@ pub(crate) async fn modify_ticket(
                 .trim()
                 .parse()
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid uses limit".into()))?;
-            sqlx::query("UPDATE tickets SET uses_limit = $1 WHERE ticket_string = $2")
-                .bind(v.max(0))
-                .bind(&ticket_str)
-                .execute(&state.pool)
-                .await?;
+            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::Uses, v.max(0)).await?;
         }
         "write-file" | "write_file" => {
             let v: i64 = req
@@ -216,11 +176,7 @@ pub(crate) async fn modify_ticket(
                 .trim()
                 .parse()
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid write-file limit".into()))?;
-            sqlx::query("UPDATE tickets SET write_file_limit = $1 WHERE ticket_string = $2")
-                .bind(v.max(0))
-                .bind(&ticket_str)
-                .execute(&state.pool)
-                .await?;
+            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::WriteFile, v.max(0)).await?;
         }
         "write-byte" | "write_byte" => {
             let v: i64 = req
@@ -228,11 +184,7 @@ pub(crate) async fn modify_ticket(
                 .trim()
                 .parse()
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid write-byte limit".into()))?;
-            sqlx::query("UPDATE tickets SET write_byte_limit = $1 WHERE ticket_string = $2")
-                .bind(v.max(0))
-                .bind(&ticket_str)
-                .execute(&state.pool)
-                .await?;
+            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::WriteByte, v.max(0)).await?;
         }
         "expire" => {
             let exp: Option<DateTime<Utc>> = if req.value.trim().is_empty() || req.value.trim() == "0" {
@@ -249,11 +201,7 @@ pub(crate) async fn modify_ticket(
                         })?,
                 )
             };
-            sqlx::query("UPDATE tickets SET expires_at = $1 WHERE ticket_string = $2")
-                .bind(exp)
-                .bind(&ticket_str)
-                .execute(&state.pool)
-                .await?;
+            crate::catalog::tickets::set_expiry(&mut c, ticket_id, exp).await?;
         }
         other => {
             return Err(ApiError(
@@ -272,12 +220,8 @@ pub(crate) async fn delete_ticket(
     Path(ticket_str): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let owner_id: Option<Uuid> =
-        sqlx::query_scalar("SELECT owner_id FROM tickets WHERE ticket_string = $1")
-            .bind(&ticket_str)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some(owner_id) = owner_id else {
+    let mut c = state.pool.acquire().await?;
+    let Some((ticket_id, owner_id)) = crate::catalog::tickets::find(&mut c, &ticket_str, None).await? else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("ticket not found: {ticket_str}"),
@@ -286,9 +230,6 @@ pub(crate) async fn delete_ticket(
     if !claims.is_admin && owner_id != claims.principal_id {
         return Err(ApiError(StatusCode::FORBIDDEN, "permission denied".into()));
     }
-    sqlx::query("DELETE FROM tickets WHERE ticket_string = $1")
-        .bind(&ticket_str)
-        .execute(&state.pool)
-        .await?;
+    crate::catalog::tickets::delete(&mut c, ticket_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

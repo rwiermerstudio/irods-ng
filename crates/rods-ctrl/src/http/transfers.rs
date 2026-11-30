@@ -34,14 +34,15 @@ pub(crate) async fn initiate_upload(
     Ok(Json(InitiateUploadResponse { replica_id: h.replica.replica_id, mover_url: h.replica.mover_url, ticket }))
 }
 
-/// A `write::begin` request for an HTTP upload or copy: the client writes a new replica.
+/// A `write::begin` request for an HTTP upload: the client sends the whole object, so an
+/// existing replica is emptied first.
 pub(crate) fn http_write_req(path: &str, resource: Option<String>, force: bool, size: u64) -> Result<ops::write::WriteReq, ApiError> {
     Ok(ops::write::WriteReq {
         path: path::LogicalPath::parse(path)?,
         purpose: ops::write::Purpose::Write,
         resource,
         create: true,
-        truncate: false,
+        truncate: true,
         parents: false,
         open_flags: 0,
         force,

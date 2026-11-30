@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, CopyPostPep, InheritAcl, LeafPick, OpCtx, Overwrite, PepRescName, PhysPath};
+use crate::ctx::{ChecksumForm, CopyPostPep, LeafPick, OpCtx, PepRescName, PhysPath};
 use crate::error::OpError;
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
@@ -44,8 +44,8 @@ pub(crate) struct WriteReq {
     pub parents: bool,
     /// Wire `openFlags`, for the pre-PEP context.
     pub open_flags: i32,
-    /// `NewReplica` only: replace an existing object (`iput -f`); without it an existing
-    /// object is `AlreadyExists`.
+    /// Replace an existing object (`iput -f`); without it an existing object is
+    /// `AlreadyExists`. The wire and the internal RPC always pass it, as their opens do.
     pub force: bool,
     /// The size the client announces, for the quota check.
     pub size_hint: u64,
@@ -65,6 +65,9 @@ pub(crate) struct WriteHandle {
     pub pep_resc_name: String,
     pub created_object: bool,
     pub was_truncated: bool,
+    /// The status an existing replica had before `begin` made it `intermediate`, for
+    /// `release`; `None` for a replica this write created.
+    pub prior_status: Option<ReplicaStatus>,
 }
 
 #[derive(Clone, Debug)]
@@ -74,15 +77,16 @@ pub(crate) struct WriteOut {
     pub sha256_hex: String,
 }
 
-/// Authorise a write and prepare its replica, by the profile's `Overwrite`:
+/// Authorise a write and prepare its replica, in place as in iRODS (decision D1):
 ///
-/// * `InPlace` (wire, internal): an existing object's first good replica (`ModifyObject`),
-///   emptied if `truncate`, or a new object and replica (`CreateObject` on the
-///   collection) whose empty file is created on the mover before any data is sent.
-/// * `NewReplica` (HTTP): always a new `intermediate` replica, the client writes it
-///   through the mover itself; an existing object needs `force` and `ModifyObject`, and its
-///   replicas are `write_locked` until `commit` or `abandon`. Quota and lock checks per
-///   profile.
+/// * An existing object (`force` and `ModifyObject`): its first good replica becomes
+///   `intermediate` and is emptied if `truncate`; its other good replicas are
+///   `write_locked` until `commit` (then `stale`), `abandon` or `release`.
+/// * A new object (`CreateObject` on the collection): a new object and replica with
+///   `Profile::new_replica` status, whose empty file is created on the mover before any
+///   data is sent (the client's or the rule's).
+///
+/// Quota and lock checks per profile.
 pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle, OpError> {
     let pep = if req.create { PepId::ApiDataObjCreatePre } else { PepId::AcPreprocForDataObjOpen };
     ctx.pre(pep, |p| {
@@ -102,10 +106,7 @@ pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle,
             .await?
             .ok_or_else(|| OpError::NotFound(coll_path.to_string()))?
     };
-    match ctx.profile.overwrite {
-        Overwrite::InPlace => begin_in_place(ctx, &req, &coll_path, coll_id, name).await,
-        Overwrite::NewReplica => begin_new_replica(ctx, &req, &coll_path, coll_id, name).await,
-    }
+    begin_in_place(ctx, &req, &coll_path, coll_id, name).await
 }
 
 fn requested_resc(req: &WriteReq) -> String {
@@ -121,6 +122,10 @@ async fn begin_in_place(
 ) -> Result<WriteHandle, OpError> {
     let mut c = ctx.state.pool.acquire().await?;
     if let Some(t) = replicas::write_target(&mut c, coll_id, name).await? {
+        if !req.force {
+            require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
+            return Err(OpError::AlreadyExists(format!("data object {} (use -f to overwrite)", req.path)));
+        }
         require_permission(ctx, &mut c, TargetKind::Object, t.object_id, PermissionLevel::ModifyObject).await?;
         if ctx.profile.locks && replicas::is_locked(&mut c, t.object_id).await? {
             return Err(OpError::Locked);
@@ -139,11 +144,16 @@ async fn begin_in_place(
             },
             created_object: false,
             was_truncated: req.truncate,
+            prior_status: Some(t.status),
         };
         check_quota(ctx, coll_path, false, req.size_hint).await?;
+        claim(ctx, &h).await?;
         if req.truncate {
-            // The replica keeps its old contents if this fails, so nothing to undo.
-            ctx.state.mover.truncate(&h.replica, 0).await.map_err(OpError::Mover)?;
+            if let Err(e) = ctx.state.mover.truncate(&h.replica, 0).await {
+                // The replica keeps its old contents, so it goes back to what it was.
+                release(ctx.state, &h).await;
+                return Err(OpError::Mover(e));
+            }
         }
         return Ok(h);
     }
@@ -152,7 +162,7 @@ async fn begin_in_place(
     drop(c);
     let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
     check_quota(ctx, coll_path, true, req.size_hint).await?;
-    let h = create_replica(ctx, req, coll_path, coll_id, name, None, leaf).await?;
+    let h = create_replica(ctx, req, coll_path, coll_id, name, leaf).await?;
     if req.purpose == Purpose::Copy {
         return Ok(h);
     }
@@ -163,38 +173,6 @@ async fn begin_in_place(
         return Err(OpError::Mover(e));
     }
     Ok(h)
-}
-
-async fn begin_new_replica(
-    ctx: &OpCtx<'_>,
-    req: &WriteReq,
-    coll_path: &LogicalPath,
-    coll_id: Uuid,
-    name: &str,
-) -> Result<WriteHandle, OpError> {
-    let mut c = ctx.state.pool.acquire().await?;
-    let existing = objects::find_id(&mut c, coll_id, name).await?;
-    match existing {
-        Some(id) if req.force => {
-            require_permission(ctx, &mut c, TargetKind::Object, id, PermissionLevel::ModifyObject).await?;
-        }
-        Some(_) => {
-            require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
-            return Err(OpError::AlreadyExists(format!("data object {} (use -f to overwrite)", req.path)));
-        }
-        None => {
-            require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
-        }
-    }
-    drop(c);
-    let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
-    check_quota(ctx, coll_path, existing.is_none(), req.size_hint).await?;
-    if let Some(id) = existing {
-        if ctx.profile.locks && replicas::is_locked(&mut *ctx.state.pool.acquire().await?, id).await? {
-            return Err(OpError::Locked);
-        }
-    }
-    create_replica(ctx, req, coll_path, coll_id, name, existing, leaf).await
 }
 
 /// Refuse a write that would take a monitored collection over its logical quota: one more
@@ -227,36 +205,22 @@ async fn pick_leaf(ctx: &OpCtx<'_>, hint: Option<&str>) -> Result<resources::Lea
     }
 }
 
-/// One transaction: the new object (unless `existing`) and its new replica, with the
-/// profile's replica status, physical path and ACL inheritance. The replicas of an
-/// `existing` object are `write_locked` meanwhile.
+/// One transaction: the new object and its first replica, with the profile's replica
+/// status and physical path, and the collection's ACLs if it has the inheritance flag.
 async fn create_replica(
     ctx: &OpCtx<'_>,
     req: &WriteReq,
     coll_path: &LogicalPath,
     coll_id: Uuid,
     name: &str,
-    existing: Option<Uuid>,
     leaf: resources::Leaf,
 ) -> Result<WriteHandle, OpError> {
     let replica_id = Uuid::new_v4();
     let physical_path = physical_path(ctx, coll_path, name);
     let mut tx = ctx.state.pool.begin().await?;
-    let (object_id, replica_num) = match existing {
-        Some(id) => {
-            replicas::set_status_all(&mut tx, id, ReplicaStatus::WriteLocked).await?;
-            (id, replicas::next_num(&mut tx, id).await?)
-        }
-        None => {
-            let id = Uuid::new_v4();
-            objects::insert(&mut tx, id, coll_id, name, ctx.claims.principal_id).await?;
-            match ctx.profile.inherit_acl {
-                InheritAcl::Always => acls::copy_from_collection(&mut tx, coll_id, id).await?,
-                InheritAcl::ByFlag => acls::inherit_from_collection(&mut tx, coll_id, TargetKind::Object, id).await?,
-            }
-            (id, 0)
-        }
-    };
+    let (object_id, replica_num) = (Uuid::new_v4(), 0);
+    objects::insert(&mut tx, object_id, coll_id, name, ctx.claims.principal_id).await?;
+    acls::inherit_from_collection(&mut tx, coll_id, TargetKind::Object, object_id).await?;
     let status = match req.purpose {
         Purpose::Write => ctx.profile.new_replica,
         Purpose::Copy => ctx.profile.copy_replica,
@@ -274,8 +238,9 @@ async fn create_replica(
             PepRescName::Requested => requested_resc(req),
             PepRescName::Actual => leaf.name,
         },
-        created_object: existing.is_none(),
+        created_object: true,
         was_truncated: true,
+        prior_status: None,
     })
 }
 
@@ -297,8 +262,9 @@ pub(crate) async fn resume(ctx: &OpCtx<'_>, replica_id: Uuid) -> Result<WriteHan
         purpose: Purpose::Write,
         size: 0,
         pep_resc_name: r.resc_name,
-        created_object: false,
+        created_object: r.fresh,
         was_truncated: true,
+        prior_status: None,
     })
 }
 
@@ -319,35 +285,14 @@ pub(crate) async fn commit(
     };
     let mut tx = ctx.state.pool.begin().await?;
     // What the object held before this write, for the quota counters: the replica's own
-    // recorded size (in place; the catalog still has it), or the largest replica this
-    // write replaces.
-    let (old_size, replaced_old) = match ctx.profile.overwrite {
-        Overwrite::InPlace => {
-            let old = replicas::size_of(&mut tx, h.replica.replica_id).await?;
-            replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await?;
-            // The other replicas still hold the old data (iRODS marks them stale too).
-            replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::Good, ReplicaStatus::Stale)
-                .await?;
-            objects::touch(&mut tx, h.object_id).await?;
-            (old, !h.created_object)
-        }
-        Overwrite::NewReplica => {
-            let old = replicas::max_sibling_size(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::WriteLocked).await?;
-            if !replicas::commit_intermediate(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await? {
-                return Err(OpError::NotFound("intermediate replica".into()));
-            }
-            // The replicas this write replaces.
-            let replaced = replicas::set_siblings_status(
-                &mut tx,
-                h.object_id,
-                h.replica.replica_id,
-                ReplicaStatus::WriteLocked,
-                ReplicaStatus::Stale,
-            )
-            .await?;
-            (old, replaced > 0)
-        }
-    };
+    // recorded size (the catalog still has it).
+    let old_size = replicas::size_of(&mut tx, h.replica.replica_id).await?;
+    replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await?;
+    // The other replicas still hold the old data: stale, as in iRODS.
+    for from in [ReplicaStatus::Good, ReplicaStatus::WriteLocked] {
+        replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, from, ReplicaStatus::Stale).await?;
+    }
+    objects::touch(&mut tx, h.object_id).await?;
     if ctx.profile.outbox {
         let payload = serde_json::json!({
             "replica_id": h.replica.replica_id,
@@ -366,7 +311,7 @@ pub(crate) async fn commit(
                 crate::quota::record_logical_quota_delta(
                     &ctx.state.pool,
                     coll.as_str(),
-                    i64::from(!replaced_old),
+                    i64::from(h.created_object),
                     written.bytes as i64 - old_size,
                 )
                 .await,
@@ -415,29 +360,48 @@ pub(crate) async fn commit(
     Ok(WriteOut { bytes: written.bytes, sha256_hex: written.sha256_hex.clone() })
 }
 
-/// Undo a failed write. `InPlace`: remove what `begin` created, or mark the existing
-/// replica stale. `NewReplica`: drop the new replica and its file, give the old replicas
-/// back their `good` status, and drop an object that has no replica left. Logs, never fails.
+/// Undo a failed write: remove what `begin` created, or mark the existing replica stale
+/// (its data may be half written) and give its siblings back their `good` status. Logs,
+/// never fails.
 pub(crate) async fn abandon(ctx: &OpCtx<'_>, h: &WriteHandle) {
-    match ctx.profile.overwrite {
-        Overwrite::InPlace => abandon_replica(ctx.state, h.object_id, &h.replica, h.created_object).await,
-        Overwrite::NewReplica => {
-            mover::delete_quietly(&*ctx.state.mover, &h.replica).await;
-            let res: Result<(), OpError> = async {
-                let mut tx = ctx.state.pool.begin().await?;
-                replicas::delete(&mut tx, h.replica.replica_id).await?;
-                replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::WriteLocked, ReplicaStatus::Good)
-                    .await?;
-                objects::delete_if_empty(&mut tx, h.object_id).await?;
-                tx.commit().await?;
-                Ok(())
-            }
-            .await;
-            if let Err(e) = res {
-                tracing::warn!(replica = %h.replica.replica_id, error = %e, "could not clean up after a failed write");
-            }
-        }
+    abandon_replica(ctx.state, h.object_id, &h.replica, h.created_object).await
+}
+
+/// End a write that wrote nothing (a wire descriptor opened for writing and closed
+/// unchanged, or a truncate that failed): the replica and its siblings get back the
+/// status they had before `begin`. A replica the write created is left to `abandon`.
+pub(crate) async fn release(state: &AppState, h: &WriteHandle) {
+    let Some(prior) = h.prior_status else {
+        return;
+    };
+    let res: Result<(), OpError> = async {
+        let mut tx = state.pool.begin().await?;
+        replicas::set_status(&mut tx, h.replica.replica_id, prior).await?;
+        replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::WriteLocked, ReplicaStatus::Good)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
+    .await;
+    crate::best_effort::log_and_continue(res, "release an unchanged replica");
+}
+
+/// Make an existing replica the target of a write: `intermediate`, with its good siblings
+/// `write_locked`, in one transaction on the object's row so two writers cannot both
+/// claim it (the second one is `Locked`).
+async fn claim(ctx: &OpCtx<'_>, h: &WriteHandle) -> Result<(), OpError> {
+    let mut tx = ctx.state.pool.begin().await?;
+    if !objects::lock(&mut tx, h.object_id).await? {
+        return Err(OpError::NotFound(format!("data object {}", h.path)));
+    }
+    if ctx.profile.locks && replicas::is_locked(&mut tx, h.object_id).await? {
+        return Err(OpError::Locked);
+    }
+    replicas::set_status(&mut tx, h.replica.replica_id, ReplicaStatus::Intermediate).await?;
+    replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::Good, ReplicaStatus::WriteLocked)
+        .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// The vault-relative path of a new replica.
@@ -473,7 +437,13 @@ pub(crate) async fn abandon_replica(state: &AppState, object_id: Uuid, loc: &Rep
             tracing::warn!(object = %object_id, error = %e, "could not remove the catalog entry of a failed write");
         }
         mover::delete_quietly(&*state.mover, loc).await;
-    } else if let Err(e) = replicas::set_status(&mut c, loc.replica_id, ReplicaStatus::Stale).await {
-        tracing::warn!(replica = %loc.replica_id, error = %e, "could not mark the replica of a failed write stale");
+    } else {
+        if let Err(e) = replicas::set_status(&mut c, loc.replica_id, ReplicaStatus::Stale).await {
+            tracing::warn!(replica = %loc.replica_id, error = %e, "could not mark the replica of a failed write stale");
+        }
+        // The siblings were not touched: they are good again.
+        let restored =
+            replicas::set_siblings_status(&mut c, object_id, loc.replica_id, ReplicaStatus::WriteLocked, ReplicaStatus::Good).await;
+        crate::best_effort::log_and_continue(restored, "give the siblings of a failed write back their status");
     }
 }

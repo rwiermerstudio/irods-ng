@@ -22,7 +22,7 @@ const RENAME_COLL: i32 = 12;
 /// `ModifyObject` on the source and `CreateObject` on the destination's parent, and a
 /// collection cannot move into itself.
 pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpError> {
-    let RenameReq { src, mut dst } = req;
+    let RenameReq { src, dst } = req;
     if src == dst && !ctx.profile.rename_checks_dst {
         return Ok(());
     }
@@ -36,11 +36,6 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
     .await?;
 
     let target = catalog::resolve::require(&mut c, &src).await?;
-    if let Target::Object(_) = &target {
-        if ctx.profile.rename_into_existing_coll && collections::find_id(&mut c, &dst).await?.is_some() {
-            dst = dst.join(src.name());
-        }
-    }
     let (dst_parent, dst_name) = dst
         .split()
         .ok_or_else(|| OpError::Invalid("cannot move onto /".into()))?;

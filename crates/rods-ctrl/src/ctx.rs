@@ -204,7 +204,7 @@ impl Profile {
         name: "irods_wire",
         acl: true,
         quota: true,
-        locks: false,
+        locks: true,
         pre_peps: true,
         post_peps: true,
         fanout: false,
@@ -236,7 +236,7 @@ impl Profile {
         name: "internal",
         acl: true,
         quota: true,
-        locks: false,
+        locks: true,
         pre_peps: false,
         post_peps: true,
         fanout: false,
@@ -423,7 +423,7 @@ mod tests {
         let (h, w, i) = (&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL);
         assert!(h.acl && w.acl && i.acl);
         assert!(h.quota && w.quota && i.quota);
-        assert!(h.locks && !w.locks && !i.locks);
+        assert!(h.locks && w.locks && i.locks);
         assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
         assert!(!h.post_peps && w.post_peps && i.post_peps);
         assert!(h.fanout && !w.fanout && !i.fanout);

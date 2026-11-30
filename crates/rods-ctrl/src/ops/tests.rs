@@ -1125,3 +1125,73 @@ async fn every_profile_records_a_put_in_the_outbox(pool: PgPool) {
         assert_eq!((n, bytes), (1, Some(3)), "{}", prof.name);
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool: PgPool) {
+    use super::resource::{add_child, create as mkresc, CreateReq as RescReq};
+    let e = env(pool).await;
+    let admin = claims(&e, ADMIN).await;
+    let actx = ctx(&e, &admin, &Profile::HTTP);
+    mkresc(&actx, RescReq { name: "fanRepl", kind: "replication", mover_url: "", vault_path: "" }).await.unwrap();
+    for leaf in ["fanA", "fanB"] {
+        let url = format!("http://{leaf}.invalid");
+        mkresc(&actx, RescReq { name: leaf, kind: "unixfilesystem", mover_url: &url, vault_path: "/v" }).await.unwrap();
+        add_child(&actx, "fanRepl", leaf).await.unwrap();
+    }
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES.into_iter().filter(|p| p.fanout) {
+        let ctx = ctx(&e, &alice, prof);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+        // A new object, then an overwrite: both end with a good, current replica on each leaf.
+        for data in [&b"fan"[..], &b"fanned"[..]] {
+            let mut req = wreq(&path, true, true);
+            req.resource = Some("fanA".into());
+            let h = begin(&ctx, req).await.unwrap();
+            e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::copy_from_slice(data)).await.unwrap();
+            let written = e.state.mover.finalize(&h.replica).await.unwrap();
+            commit(&ctx, &h, &written, None).await.unwrap();
+            let mut on: Vec<(String, String, i64)> = sqlx::query_as(
+                "SELECT res.name, r.status, r.size_bytes FROM replicas r JOIN resources res USING (resource_id) \
+                 WHERE r.object_id = $1",
+            )
+            .bind(h.object_id)
+            .fetch_all(&e.state.pool)
+            .await
+            .unwrap();
+            on.sort();
+            // `NewReplica` (HTTP) keeps the replaced replica as a stale row until D1.
+            if prof.overwrite == crate::ctx::Overwrite::NewReplica {
+                on.retain(|r| r.1 == "good");
+            }
+            let n = data.len() as i64;
+            assert_eq!(on, [("fanA".into(), "good".into(), n), ("fanB".into(), "good".into(), n)], "{}", prof.name);
+        }
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_in_place_overwrite_marks_the_other_replicas_stale(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "sResc").await;
+    add_resource(&e, "tResc").await;
+    let alice = claims(&e, ALICE).await;
+    for prof in [&Profile::IRODS_WIRE, &Profile::INTERNAL] {
+        let ctx = ctx(&e, &alice, prof);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+        let h = write_file(&e, &ctx, &path, b"old").await;
+        let other = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO replicas (replica_id, object_id, resource_id, replica_num, physical_path, status, size_bytes) \
+             SELECT $1, $2, resource_id, 1, 'x', 'good', 3 FROM resources WHERE name = 'tResc'",
+        )
+        .bind(other)
+        .bind(h.object_id)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+        let again = write_file(&e, &ctx, &path, b"newer").await;
+        assert_eq!(again.replica.replica_id, h.replica.replica_id, "{}", prof.name);
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.0, ReplicaStatus::Good);
+        assert_eq!(replica_row(&e, other).await.0, ReplicaStatus::Stale, "{}", prof.name);
+    }
+}

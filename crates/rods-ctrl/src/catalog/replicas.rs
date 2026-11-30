@@ -301,6 +301,27 @@ pub(crate) async fn set_size(c: &mut PgConnection, replica_id: Uuid, size_bytes:
     Ok(())
 }
 
+/// Take a stale replica of the object on `resource` for an update (a replication that
+/// brings it up to date): it becomes `intermediate`. Its id and number, or `None`.
+pub(crate) async fn claim_stale_on(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource_id: Uuid,
+) -> Result<Option<(Uuid, i32, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "UPDATE replicas SET status = $3, modified_at = NOW() WHERE replica_id = ( \
+             SELECT replica_id FROM replicas WHERE object_id = $1 AND resource_id = $2 AND status = $4 \
+             ORDER BY replica_num LIMIT 1 FOR UPDATE SKIP LOCKED) \
+         AND status = $4 RETURNING replica_id, replica_num, physical_path",
+    )
+    .bind(object_id)
+    .bind(resource_id)
+    .bind(rods_core::ReplicaStatus::Intermediate)
+    .bind(rods_core::ReplicaStatus::Stale)
+    .fetch_optional(c)
+    .await?)
+}
+
 /// Whether `resource` holds a good replica of the object.
 pub(crate) async fn has_good_on(c: &mut PgConnection, object_id: Uuid, resource_id: Uuid) -> Result<bool, OpError> {
     Ok(sqlx::query_scalar(

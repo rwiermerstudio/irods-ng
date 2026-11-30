@@ -77,7 +77,8 @@ pub(crate) async fn replicate(ctx: &OpCtx<'_>, req: &ReplicateRequest) -> Result
 }
 
 /// Copy the object's first good replica (on an `up` resource) to `leaf` through the mover,
-/// check size and checksum, and record the new replica as good. `None` if `leaf` already
+/// check size and checksum, and record the replica as good: a stale one already on `leaf`
+/// is updated in place, otherwise a new one is added. `None` if `leaf` already
 /// holds a good replica, or `Conflict` with `conflict_if_exists`.
 pub(crate) async fn replicate_to_leaf(
     state: &AppState,
@@ -96,21 +97,36 @@ pub(crate) async fn replicate_to_leaf(
     let src = replicas::replication_source(&mut c, object_id)
         .await?
         .ok_or_else(|| OpError::NotFound("no good source replica available for replication".into()))?;
-    if replicas::shares_file(&mut c, object_id, &src.physical_path, &leaf.mover_url).await? {
-        return Err(OpError::Invalid(format!(
-            "resource '{}' uses the same mover as an existing replica, so the copy would overwrite it",
-            leaf.name
-        )));
-    }
-    let num = replicas::next_num(&mut c, object_id).await?;
-    let dst_id = Uuid::new_v4();
-    replicas::insert(&mut c, dst_id, object_id, leaf.resource_id, num, &src.physical_path, ReplicaStatus::Intermediate).await?;
+    // A stale replica on the leaf (an overwrite left it behind) is brought up to date in
+    // its own file, as iRODS does; otherwise a new replica is added.
+    let (dst_id, num, dst_path, updating) = match replicas::claim_stale_on(&mut c, object_id, leaf.resource_id).await? {
+        Some((id, num, path)) => (id, num, path, true),
+        None => {
+            if replicas::shares_file(&mut c, object_id, &src.physical_path, &leaf.mover_url).await? {
+                return Err(OpError::Invalid(format!(
+                    "resource '{}' uses the same mover as an existing replica, so the copy would overwrite it",
+                    leaf.name
+                )));
+            }
+            let num = replicas::next_num(&mut c, object_id).await?;
+            let id = Uuid::new_v4();
+            replicas::insert(&mut c, id, object_id, leaf.resource_id, num, &src.physical_path, ReplicaStatus::Intermediate)
+                .await?;
+            (id, num, src.physical_path.clone(), false)
+        }
+    };
     drop(c);
 
     let src_loc = ReplicaLoc { replica_id: src.replica_id, physical_path: src.physical_path.clone(), mover_url: src.mover_url };
-    let dst_loc = ReplicaLoc { replica_id: dst_id, physical_path: src.physical_path, mover_url: leaf.mover_url.clone() };
+    let dst_loc = ReplicaLoc { replica_id: dst_id, physical_path: dst_path, mover_url: leaf.mover_url.clone() };
     let written = match copy_and_verify(state, &src_loc, &dst_loc, src.size_bytes as u64, src.checksum.as_deref()).await {
         Ok(w) => w,
+        Err(e) if updating => {
+            // The replica stays, stale as before.
+            let cleanup = async { replicas::set_status(&mut *state.pool.acquire().await?, dst_id, ReplicaStatus::Stale).await };
+            crate::best_effort::log_and_continue(cleanup.await, "replication cleanup: mark the replica stale again");
+            return Err(e);
+        }
         Err(e) => {
             // Drop the partial file and the intermediate row.
             mover::delete_quietly(&*state.mover, &dst_loc).await;

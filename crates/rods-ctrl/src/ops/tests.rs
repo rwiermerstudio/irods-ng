@@ -851,10 +851,28 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
 // metadata::apply
 // ---------------------------------------------------------------------------------------
 
+/// Records the attributes `metadata::apply` reports.
+#[derive(Default)]
+struct Observed(std::sync::Mutex<Vec<String>>);
+
+impl crate::pep::AvuObserver for Observed {
+    fn avus_changed<'a>(
+        &'a self,
+        _pool: &'a PgPool,
+        attributes: &'a [&'a str],
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        self.0.lock().unwrap().extend(attributes.iter().map(|a| a.to_string()));
+        Box::pin(async {})
+    }
+}
+
 #[sqlx::test(migrations = "../../migrations")]
 async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
     use super::metadata::{apply, ApplyReq, AvuOp, AvuTarget};
-    let e = env(pool).await;
+    let observed = std::sync::Arc::new(Observed::default());
+    let mut ext = crate::pep::PepExtensions::default();
+    ext.avu_observers.push(observed.clone());
+    let e = crate::db_tests::env_with(pool, ext).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
@@ -916,12 +934,12 @@ async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
     write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"m").await;
     assert!(matches!(apply(&wire, req(AvuTarget::Object(p(&theirs)), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
 
-    // Every front end keeps the org_lock cache current.
+    // Every front end tells the AVU observers which attributes changed, after the commit.
     let locked = format!("{home}/locked");
     mkdir(&e, &alice, &locked, false).await.unwrap();
     let lock = |ops| req(AvuTarget::Collection(p(&locked)), ops);
     apply(&ctx(&e, &alice, &Profile::HTTP), lock(vec![add("org_lock", &locked, "")])).await.unwrap();
-    assert!(e.state.pep.lock_cache.is_locked(&format!("{locked}/x")));
     apply(&ctx(&e, &alice, &Profile::INTERNAL), lock(vec![rm("org_lock", None, false)])).await.unwrap();
-    assert!(!e.state.pep.lock_cache.is_locked(&locked));
+    let seen = observed.0.lock().unwrap().clone();
+    assert!(seen.ends_with(&[s("org_lock"), s("org_lock")]), "{seen:?}");
 }

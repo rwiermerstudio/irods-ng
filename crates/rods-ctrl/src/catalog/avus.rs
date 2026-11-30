@@ -80,3 +80,11 @@ pub(crate) async fn modify(
     .await?
     .rows_affected())
 }
+
+/// The distinct non-empty values of `attr`, over every target.
+pub(crate) async fn distinct_values(c: &mut PgConnection, attr: &str) -> Result<Vec<String>, OpError> {
+    Ok(sqlx::query_scalar("SELECT DISTINCT value FROM avus WHERE attribute = $1 AND value <> ''")
+        .bind(attr)
+        .fetch_all(c)
+        .await?)
+}

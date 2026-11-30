@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{OpCtx, PhysPath};
+use crate::ctx::OpCtx;
 use crate::error::{code, OpError};
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
@@ -23,7 +23,7 @@ pub(crate) enum Purpose {
     /// A client or a rule sends it.
     Write,
     /// `ops::copy` streams it from another replica with `Mover::copy`, which prepares the
-    /// file itself. A new replica gets `Profile::copy_replica`, and `acPostProcForCopy` fires.
+    /// file itself. `acPostProcForCopy` fires after it.
     Copy,
 }
 
@@ -84,10 +84,10 @@ pub(crate) struct WriteOut {
 ///   `intermediate` and is emptied if `truncate`; its other good replicas are
 ///   `write_locked` until `commit` (then `stale`), `abandon` or `release`.
 /// * A new object (`CreateObject` on the collection): a new object and replica with
-///   `Profile::new_replica` status, whose empty file is created on the mover before any
-///   data is sent (the client's or the rule's).
+///   `intermediate` status, whose empty file is created on the mover before any data is
+///   sent (the client's or the rule's).
 ///
-/// Quota and lock checks per profile.
+/// Locked objects and writes over a logical quota are refused.
 pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle, OpError> {
     let pep = if req.create { PepId::ApiDataObjCreatePre } else { PepId::AcPreprocForDataObjOpen };
     ctx.pre(pep, |p| {
@@ -124,7 +124,7 @@ async fn begin_in_place(
             return Err(OpError::AlreadyExists(format!("data object {} (use -f to overwrite)", req.path)));
         }
         require_permission(ctx, &mut c, TargetKind::Object, t.object_id, PermissionLevel::ModifyObject).await?;
-        if ctx.profile.locks && replicas::is_locked(&mut c, t.object_id).await? {
+        if replicas::is_locked(&mut c, t.object_id).await? {
             return Err(OpError::Locked);
         }
         drop(c);
@@ -173,9 +173,6 @@ async fn begin_in_place(
 /// object if `new_object`, `size_hint` more bytes (0 when the size is not known up front,
 /// as on the wire; the counters still follow the committed size).
 async fn check_quota(ctx: &OpCtx<'_>, coll_path: &LogicalPath, new_object: bool, size_hint: u64) -> Result<(), OpError> {
-    if !ctx.profile.quota {
-        return Ok(());
-    }
     crate::quota::check_logical_quota_for_write(
         &ctx.state.pool,
         coll_path.as_str(),
@@ -198,8 +195,8 @@ async fn pick_leaf(ctx: &OpCtx<'_>, hint: Option<&str>) -> Result<resources::Lea
     Ok(resources::Leaf { resource_id: n.resource_id, name: n.name, mover_url: n.mover_url })
 }
 
-/// One transaction: the new object and its first replica, with the profile's replica
-/// status and physical path, and the collection's ACLs if it has the inheritance flag.
+/// One transaction: the new object and its first `intermediate` replica, and the
+/// collection's ACLs if it has the inheritance flag.
 async fn create_replica(
     ctx: &OpCtx<'_>,
     req: &WriteReq,
@@ -214,11 +211,9 @@ async fn create_replica(
     let (object_id, replica_num) = (Uuid::new_v4(), 0);
     objects::insert(&mut tx, object_id, coll_id, name, ctx.claims.principal_id).await?;
     acls::inherit_from_collection(&mut tx, coll_id, TargetKind::Object, object_id).await?;
-    let status = match req.purpose {
-        Purpose::Write => ctx.profile.new_replica,
-        Purpose::Copy => ctx.profile.copy_replica,
-    };
-    replicas::insert(&mut tx, replica_id, object_id, leaf.resource_id, replica_num, &physical_path, status).await?;
+    // `intermediate` while the data is in flight, as in iRODS.
+    replicas::insert(&mut tx, replica_id, object_id, leaf.resource_id, replica_num, &physical_path, ReplicaStatus::Intermediate)
+        .await?;
     tx.commit().await?;
     Ok(WriteHandle {
         object_id,
@@ -259,7 +254,7 @@ pub(crate) async fn resume(ctx: &OpCtx<'_>, replica_id: Uuid) -> Result<WriteHan
 }
 
 /// Record data the mover has finalized (`written` comes from its signed receipt), then
-/// the profile's side effects: outbox row, quota counters, post-PEPs, replication fan-out.
+/// the side effects: outbox row, quota counters, post-PEPs, replication fan-out.
 /// With `verify` (`iput -K`), a checksum that differs is `ChecksumMismatch`, reported after
 /// the write is committed, as iRODS does.
 pub(crate) async fn commit(
@@ -280,31 +275,27 @@ pub(crate) async fn commit(
         replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, from, ReplicaStatus::Stale).await?;
     }
     objects::touch(&mut tx, h.object_id).await?;
-    if ctx.profile.outbox {
-        let payload = serde_json::json!({
-            "replica_id": h.replica.replica_id,
-            "physical_path": h.replica.physical_path,
-            "bytes_written": written.bytes,
-            "sha256": written.sha256_hex,
-            "actor": ctx.claims.username,
-        });
-        crate::catalog::outbox(&mut tx, "object.put", payload).await?;
-    }
+    let payload = serde_json::json!({
+        "replica_id": h.replica.replica_id,
+        "physical_path": h.replica.physical_path,
+        "bytes_written": written.bytes,
+        "sha256": written.sha256_hex,
+        "actor": ctx.claims.username,
+    });
+    crate::catalog::outbox(&mut tx, "object.put", payload).await?;
     tx.commit().await?;
 
-    if ctx.profile.quota {
-        if let Some(coll) = h.path.parent() {
-            crate::best_effort::log_and_continue(
-                crate::quota::record_logical_quota_delta(
-                    &ctx.state.pool,
-                    coll.as_str(),
-                    i64::from(h.created_object),
-                    written.bytes as i64 - old_size,
-                )
-                .await,
-                "logical quota counter update",
-            );
-        }
+    if let Some(coll) = h.path.parent() {
+        crate::best_effort::log_and_continue(
+            crate::quota::record_logical_quota_delta(
+                &ctx.state.pool,
+                coll.as_str(),
+                i64::from(h.created_object),
+                written.bytes as i64 - old_size,
+            )
+            .await,
+            "logical quota counter update",
+        );
     }
 
     let fill = |p: &mut crate::pep::PepContext| {
@@ -323,11 +314,9 @@ pub(crate) async fn commit(
     }
     ctx.post(PepId::ResourceModifiedPost, fill).await;
 
-    if ctx.profile.fanout {
-        // Synchronous replication when the replica's leaf sits under a `replication` resource.
-        for leaf in crate::resc::find_replication_targets(ctx.state, h.resource_id).await? {
-            super::replica::replicate_to_leaf(ctx.state, h.object_id, &leaf, &ctx.claims.username, false).await?;
-        }
+    // Synchronous replication when the replica's leaf sits under a `replication` resource.
+    for leaf in crate::resc::find_replication_targets(ctx.state, h.resource_id).await? {
+        super::replica::replicate_to_leaf(ctx.state, h.object_id, &leaf, &ctx.claims.username, false).await?;
     }
 
     if let Some(want) = verify.filter(|w| !w.is_empty()) {
@@ -372,7 +361,7 @@ async fn claim(ctx: &OpCtx<'_>, h: &WriteHandle) -> Result<(), OpError> {
     if !objects::lock(&mut tx, h.object_id).await? {
         return Err(OpError::NotFound(format!("data object {}", h.path)));
     }
-    if ctx.profile.locks && replicas::is_locked(&mut tx, h.object_id).await? {
+    if replicas::is_locked(&mut tx, h.object_id).await? {
         return Err(OpError::Locked);
     }
     replicas::set_status(&mut tx, h.replica.replica_id, ReplicaStatus::Intermediate).await?;
@@ -385,13 +374,8 @@ async fn claim(ctx: &OpCtx<'_>, h: &WriteHandle) -> Result<(), OpError> {
 /// The vault-relative path of a new replica.
 fn physical_path(ctx: &OpCtx<'_>, coll: &LogicalPath, name: &str) -> String {
     let coll = coll.as_str();
-    let rel = match ctx.profile.physical_path {
-        PhysPath::WithZone => coll.trim_start_matches('/').to_string(),
-        PhysPath::WithoutZone => coll
-            .trim_start_matches(&format!("/{}/", ctx.state.zone_name))
-            .trim_start_matches('/')
-            .to_string(),
-    };
+    // Without the `/<zone>/` prefix: `home/alice/x`.
+    let rel = coll.trim_start_matches(&format!("/{}/", ctx.state.zone_name)).trim_start_matches('/');
     format!("{rel}/{name}")
 }
 

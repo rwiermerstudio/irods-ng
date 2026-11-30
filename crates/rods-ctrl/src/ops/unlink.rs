@@ -47,10 +47,10 @@ pub(crate) async fn unlink(ctx: &OpCtx<'_>, req: UnlinkReq) -> Result<(), OpErro
         return Err(OpError::irods(crate::error::code::CAT_NO_ROWS_FOUND, format!("no data object {path}")));
     };
     super::require_permission(ctx, &mut c, TargetKind::Object, obj.id, PermissionLevel::DeleteObject).await?;
-    if ctx.profile.locks && replicas::is_locked(&mut c, obj.id).await? {
+    if replicas::is_locked(&mut c, obj.id).await? {
         return Err(OpError::Locked);
     }
-    let size = if ctx.profile.quota { replicas::good_size(&mut c, obj.id).await? } else { 0 };
+    let size = replicas::good_size(&mut c, obj.id).await?;
     drop(c);
 
     let in_trash = is_in_trash(&ctx.state.zone_name, &path);
@@ -63,13 +63,11 @@ pub(crate) async fn unlink(ctx: &OpCtx<'_>, req: UnlinkReq) -> Result<(), OpErro
             tx.commit().await?;
         }
     }
-    if ctx.profile.quota {
-        if let Some(coll) = path.parent() {
-            crate::best_effort::log_and_continue(
-                crate::quota::record_logical_quota_delta(&ctx.state.pool, coll.as_str(), -1, -size).await,
-                "logical quota counter update",
-            );
-        }
+    if let Some(coll) = path.parent() {
+        crate::best_effort::log_and_continue(
+            crate::quota::record_logical_quota_delta(&ctx.state.pool, coll.as_str(), -1, -size).await,
+            "logical quota counter update",
+        );
     }
     Ok(())
 }

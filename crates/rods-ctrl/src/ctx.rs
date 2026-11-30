@@ -1,19 +1,14 @@
-//! `OpCtx`: who an operation runs as, through which front end, and under which
-//! `Profile` of behaviour switches.
+//! `OpCtx`: who an operation runs as and through which front end.
 //!
 //! Every adapter (HTTP, iRODS wire, internal rule-engine RPC) builds one `OpCtx` per
-//! request and passes it to the service layer. The `Profile` makes today's per-front-end
-//! differences explicit so that extracting shared code does not change behaviour; the
-//! convergence PRs then flip one switch at a time (design section 5).
-
-// The service layer is introduced in steps: the first consumers of `OpCtx` and
-// `Profile` arrive with the `ops/` PRs that follow this one.
-#![allow(dead_code)]
+//! request and passes it to the service layer. The ops behave the same for all three, as
+//! the same operation does in iRODS: the per-front-end `Profile` switches that made the
+//! old differences explicit have all converged on the iRODS behaviour (design section 5).
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use rods_core::{ReplicaStatus, SessionClaims};
+use rods_core::SessionClaims;
 
 use crate::error::OpError;
 use crate::pep::{PepContext, PepDecision, PepId};
@@ -24,107 +19,6 @@ pub(crate) enum Frontend {
     Http,
     IrodsWire { native: bool },
     Internal { privileged: bool },
-}
-
-/// Layout of the vault-relative physical path of a new replica.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PhysPath {
-    /// `<zone>/home/alice/x` (the logical path without its leading slash).
-    WithZone,
-    /// `home/alice/x` (the `/<zone>/` prefix stripped).
-    WithoutZone,
-}
-
-/// ACL inheritance for new data objects (collections are `ByFlag` everywhere).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum InheritAcl {
-    /// Copy the collection's ACLs only if it has `coll_inheritance = '1'` (as iRODS).
-    ByFlag,
-    /// Always copy the collection's ACLs.
-    Always,
-}
-
-/// Behaviour switches that differ between the front ends today (design section 5).
-/// Each "today" value was checked against the code when this was written; the
-/// convergence PRs change one field at a time, and the struct goes once all three agree.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Profile {
-    pub name: &'static str,
-    /// Check ACLs at all.
-    pub acl: bool,
-    /// Logical quota check before a write and counter update after it.
-    pub quota: bool,
-    /// Refuse writes to objects with an `intermediate` or `write_locked` replica.
-    pub locks: bool,
-    /// Fire pre-PEPs.
-    pub pre_peps: bool,
-    /// Fire post-PEPs.
-    pub post_peps: bool,
-    /// Replicate to the siblings under a `replication` resource after a write.
-    pub fanout: bool,
-    /// Insert an `outbox_events` row on put.
-    pub outbox: bool,
-    /// Status of a new replica while its data is in flight (write/open).
-    pub new_replica: ReplicaStatus,
-    /// Status of a new replica while a copy into it is in flight.
-    pub copy_replica: ReplicaStatus,
-    pub physical_path: PhysPath,
-    pub inherit_acl: InheritAcl,
-    /// Rename refuses an existing destination before touching the catalog.
-    pub rename_checks_dst: bool,
-}
-
-impl Profile {
-    /// HTTP API (`rods-cli`, Yoda portal via HTTP).
-    pub(crate) const HTTP: Profile = Profile {
-        name: "http",
-        acl: true,
-        quota: true,
-        locks: true,
-        pre_peps: true,
-        post_peps: true,
-        fanout: true,
-        outbox: true,
-        new_replica: ReplicaStatus::Intermediate,
-        copy_replica: ReplicaStatus::Intermediate,
-        physical_path: PhysPath::WithoutZone,
-        inherit_acl: InheritAcl::ByFlag,
-        rename_checks_dst: true,
-    };
-
-    /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
-    pub(crate) const IRODS_WIRE: Profile = Profile {
-        name: "irods_wire",
-        acl: true,
-        quota: true,
-        locks: true,
-        pre_peps: true,
-        post_peps: true,
-        fanout: true,
-        outbox: true,
-        new_replica: ReplicaStatus::Intermediate,
-        copy_replica: ReplicaStatus::Intermediate,
-        physical_path: PhysPath::WithoutZone,
-        inherit_acl: InheritAcl::ByFlag,
-        rename_checks_dst: true,
-    };
-
-    /// Internal rule-engine RPC (microservices called from Python rules).
-    pub(crate) const INTERNAL: Profile = Profile {
-        name: "internal",
-        acl: true,
-        quota: true,
-        locks: true,
-        pre_peps: true,
-        post_peps: true,
-        fanout: true,
-        outbox: true,
-        new_replica: ReplicaStatus::Intermediate,
-        copy_replica: ReplicaStatus::Intermediate,
-        physical_path: PhysPath::WithoutZone,
-        inherit_acl: InheritAcl::ByFlag,
-        rename_checks_dst: true,
-    };
 }
 
 /// What a `PepContext` needs beyond the session claims.
@@ -158,10 +52,13 @@ pub(crate) struct OpCtx<'a> {
     pub state: &'a AppState,
     /// Who the operation runs as.
     pub claims: &'a SessionClaims,
+    /// Which front end called. No op reads it: they behave the same for all three.
+    #[allow(dead_code)]
     pub frontend: Frontend,
-    pub profile: &'static Profile,
     pub pep: PepScope,
-    /// Session ticket (`iget -t`); wire only today.
+    /// Session ticket (`iget -t`); wire only today. No op reads it yet: the wire grants
+    /// ticket access itself after an op says `Denied` (see docs/core-gaps.md).
+    #[allow(dead_code)]
     pub ticket: Option<&'a str>,
     /// Session token for PEP contexts, signed at most once per `OpCtx`.
     session_token: OnceLock<String>,
@@ -172,15 +69,14 @@ impl<'a> OpCtx<'a> {
         state: &'a AppState,
         claims: &'a SessionClaims,
         frontend: Frontend,
-        profile: &'static Profile,
         pep: PepScope,
         ticket: Option<&'a str>,
     ) -> Self {
-        OpCtx { state, claims, frontend, profile, pep, ticket, session_token: OnceLock::new() }
+        OpCtx { state, claims, frontend, pep, ticket, session_token: OnceLock::new() }
     }
 
     pub(crate) fn from_http(state: &'a AppState, claims: &'a SessionClaims) -> Self {
-        Self::new(state, claims, Frontend::Http, &Profile::HTTP, PepScope::for_claims(claims, 0), None)
+        Self::new(state, claims, Frontend::Http, PepScope::for_claims(claims, 0), None)
     }
 
     /// For the internal RPC: rules call back in at the PEP depth the rule engine reports
@@ -191,7 +87,6 @@ impl<'a> OpCtx<'a> {
             state,
             claims,
             Frontend::Internal { privileged },
-            &Profile::INTERNAL,
             PepScope::for_claims(claims, depth.max(1)),
             None,
         )
@@ -205,7 +100,7 @@ impl<'a> OpCtx<'a> {
         pep: PepScope,
         ticket: Option<&'a str>,
     ) -> Self {
-        Self::new(state, claims, Frontend::IrodsWire { native }, &Profile::IRODS_WIRE, pep, ticket)
+        Self::new(state, claims, Frontend::IrodsWire { native }, pep, ticket)
     }
 
     fn session_token(&self) -> String {
@@ -231,12 +126,8 @@ impl<'a> OpCtx<'a> {
         }
     }
 
-    /// Run a pre-PEP. A no-op when the profile has pre-PEPs off, so ops call it
-    /// unconditionally. A deny becomes `OpError::Policy` with the PEP's own code.
+    /// Run a pre-PEP. A deny becomes `OpError::Policy` with the PEP's own code.
     pub(crate) async fn pre(&self, id: PepId, fill: impl FnOnce(&mut PepContext)) -> Result<(), OpError> {
-        if !self.profile.pre_peps {
-            return Ok(());
-        }
         let decision = self
             .state
             .pep
@@ -252,11 +143,8 @@ impl<'a> OpCtx<'a> {
         }
     }
 
-    /// Fire a post-PEP. A no-op when the profile has post-PEPs off.
+    /// Fire a post-PEP.
     pub(crate) async fn post(&self, id: PepId, fill: impl FnOnce(&mut PepContext)) {
-        if !self.profile.post_peps {
-            return;
-        }
         self.state
             .pep
             .fire_post(id, self.pep.depth, || {
@@ -265,30 +153,5 @@ impl<'a> OpCtx<'a> {
                 c
             })
             .await;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn profiles_record_todays_differences() {
-        // A convergence PR changes one of these lines and nothing else.
-        let (h, w, i) = (&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL);
-        assert!(h.acl && w.acl && i.acl);
-        assert!(h.quota && w.quota && i.quota);
-        assert!(h.locks && w.locks && i.locks);
-        assert!(h.pre_peps && w.pre_peps && i.pre_peps);
-        assert!(h.post_peps && w.post_peps && i.post_peps);
-        assert!(h.fanout && w.fanout && i.fanout);
-        assert!(h.outbox && w.outbox && i.outbox);
-        assert!([h, w, i].iter().all(|p| p.new_replica == ReplicaStatus::Intermediate));
-        assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
-        assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
-        assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
-        assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert_ne!(h, w);
-        assert_ne!(w, i);
     }
 }

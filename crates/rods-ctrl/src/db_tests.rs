@@ -104,7 +104,7 @@ pub(crate) async fn env_with(pool: PgPool, pep_ext: pep::PepExtensions) -> Env {
         query_max_limit: 10_000,
         auth: Arc::new(auth::DefaultAuthProvider),
         resc_cache: resc::RescCache::new(),
-        pep: pep::PepDispatcher::new_with_audit(None, false, audit::AuditEmitter::noop(), pep_ext),
+        pep: pep::PepDispatcher::new_with_audit(None, false, audit::AuditEmitter::noop(), pep_ext, Default::default()),
         audit,
         ctrl_sk,
     };

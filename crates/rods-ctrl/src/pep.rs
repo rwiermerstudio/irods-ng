@@ -167,15 +167,31 @@ pub enum PepPostMode {
 }
 
 impl PepPostMode {
-    pub fn from_env() -> Self {
-        match std::env::var("RODS_PEP_POST_MODE")
-            .unwrap_or_else(|_| "async".to_string())
-            .to_lowercase()
-            .as_str()
-        {
-            "sync" => Self::Sync,
-            _ => Self::AsyncQueued,
+    /// `sync` (any case) runs post-PEPs inline; anything else queues them.
+    pub fn parse_lenient(v: &str) -> Self {
+        if v.eq_ignore_ascii_case("sync") {
+            Self::Sync
+        } else {
+            Self::AsyncQueued
         }
+    }
+}
+
+/// How the dispatcher talks to the rule engine (`config::Tuning` fills it in).
+#[derive(Debug, Clone, Copy)]
+pub struct PepSettings {
+    pub post_mode: PepPostMode,
+    /// Re-entrancy limit for nested PEPs.
+    pub max_depth: u8,
+    /// Timeout of one PEP call; 0 means no limit.
+    pub pep_timeout_secs: u64,
+    /// Timeout of a rule execution (`/v1/rules/exec`); 0 means no limit.
+    pub rule_exec_timeout_secs: u64,
+}
+
+impl Default for PepSettings {
+    fn default() -> Self {
+        Self { post_mode: PepPostMode::AsyncQueued, max_depth: 4, pep_timeout_secs: 15, rule_exec_timeout_secs: 0 }
     }
 }
 
@@ -291,13 +307,9 @@ struct PostPepJob {
     ctx: PepContext,
 }
 
-/// A duration in seconds from the environment; 0 means "no limit" (a year, as reqwest has no
-/// way to switch a client-level timeout off for one request).
-fn env_secs(name: &str, default: u64) -> Duration {
-    let secs = std::env::var(name)
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(default);
+/// A timeout in seconds; 0 means "no limit" (a year, as reqwest has no way to switch a
+/// client-level timeout off for one request).
+fn secs_or_unlimited(secs: u64) -> Duration {
     if secs == 0 {
         Duration::from_secs(365 * 24 * 3600)
     } else {
@@ -337,7 +349,7 @@ impl PepDispatcher {
     /// When `RODS_PEPS_ENABLED=0` or `engine_url` is `None`, all PEP checks are no-ops (~1 ns).
     #[allow(dead_code)]
     pub fn new(engine_url: Option<String>, enabled: bool) -> Arc<Self> {
-        Self::new_with_audit(engine_url, enabled, AuditEmitter::noop(), PepExtensions::default())
+        Self::new_with_audit(engine_url, enabled, AuditEmitter::noop(), PepExtensions::default(), PepSettings::default())
     }
 
     pub fn new_with_audit(
@@ -345,15 +357,11 @@ impl PepDispatcher {
         enabled: bool,
         audit: AuditEmitter,
         ext: PepExtensions,
+        settings: PepSettings,
     ) -> Arc<Self> {
-        let post_mode = PepPostMode::from_env();
-        let max_depth = std::env::var("RODS_PEP_MAX_DEPTH")
-            .ok()
-            .and_then(|v| v.parse::<u8>().ok())
-            .unwrap_or(4);
-
-        let pep_timeout = env_secs("RODS_PEP_TIMEOUT_SECS", 15);
-        let rule_exec_timeout = env_secs("RODS_RULE_EXEC_TIMEOUT_SECS", 0);
+        let PepSettings { post_mode, max_depth, .. } = settings;
+        let pep_timeout = secs_or_unlimited(settings.pep_timeout_secs);
+        let rule_exec_timeout = secs_or_unlimited(settings.rule_exec_timeout_secs);
         let (http, engine_base_url, engine_is_uds) = match engine_url {
             Some(ref u) if u.starts_with("unix://") => {
                 let sock = u.trim_start_matches("unix://");

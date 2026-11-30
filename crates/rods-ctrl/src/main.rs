@@ -53,16 +53,15 @@ pub(crate) use state::{authenticate, normalize_path, split_logical_path, ApiErro
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 
 /// For the CLI commands that set passwords: the native-password key, loaded from the ctrl
-/// private key (`RODS_CTRL_PRIVATE_KEY_FILE` or the credentials directory) when
-/// `RODS_NATIVE_PASSWORDS` is on.
-fn native_pw_key_for_cli() -> Result<Option<rods_core::Zeroizing<[u8; 32]>>> {
-    if !native_pw::enabled_from_env() {
+/// private key (`--ctrl-private-key-file` or the credentials directory) when
+/// `--native-passwords` is on.
+fn native_pw_key_for_cli(args: &config::NativePwArgs) -> Result<Option<rods_core::Zeroizing<[u8; 32]>>> {
+    if !args.native_passwords {
         return Ok(None);
     }
-    let file = std::env::var("RODS_CTRL_PRIVATE_KEY_FILE").ok();
     let key = rods_core::require_secret(rods_core::SecretSpec {
         cred_name: "ctrl_private_key",
-        file_path: file.as_deref(),
+        file_path: args.ctrl_private_key_file.as_deref(),
         legacy_env: "RODS_CTRL_PRIVATE_KEY",
     })
     .context("RODS_NATIVE_PASSWORDS needs the ctrl private key to store the password secret")?;
@@ -266,6 +265,7 @@ async fn main() -> Result<()> {
             zone_name,
             user,
             password_file,
+            native_pw,
         } => {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
             if password.is_empty() {
                 anyhow::bail!("refusing to set an empty password");
             }
-            let native_key = native_pw_key_for_cli()?;
+            let native_key = native_pw_key_for_cli(&native_pw)?;
             let pool = connect_db(&database_url, 2, false).await?;
             let pw_hash = hash_password(&password)?;
             let updated: Option<Uuid> = sqlx::query_scalar(
@@ -309,6 +309,7 @@ async fn main() -> Result<()> {
             zone_name,
             admin_user,
             admin_password_file,
+            native_pw,
         } => {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
@@ -320,7 +321,7 @@ async fn main() -> Result<()> {
                 file_path: admin_password_file.as_deref(),
                 legacy_env: "RODS_ADMIN_PASSWORD",
             })?;
-            let native_key = native_pw_key_for_cli()?;
+            let native_key = native_pw_key_for_cli(&native_pw)?;
             let pool = connect_db(&database_url, 5, false).await?;
             run_migrations_and_bootstrap(
                 &pool,
@@ -361,6 +362,7 @@ async fn main() -> Result<()> {
             audit_amqp_exchange,
             audit_reads,
             audit_peps,
+            tuning,
         } => {
             let database_url = rods_core::require_secret(rods_core::SecretSpec {
                 cred_name: "database_url",
@@ -414,7 +416,7 @@ async fn main() -> Result<()> {
                 );
             }
             let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
-            let native_pw_key = native_pw::enabled_from_env().then(|| {
+            let native_pw_key = tuning.native_passwords.then(|| {
                 std::sync::Arc::new(rods_core::Zeroizing::new(native_pw::key_from_signing_key(&ctrl_sk)))
             });
             if native_pw_key.is_some() {
@@ -438,11 +440,9 @@ async fn main() -> Result<()> {
             let ctrl_vk = ctrl_sk.verifying_key();
             let mover_vk = verifying_key_from_b64(&mover_public_key_str)?;
 
-            let peps_enabled = std::env::var("RODS_PEPS_ENABLED")
-                .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-                .unwrap_or(true);
+            let peps_enabled = tuning.peps_enabled;
             let mut pep_ext = pep::PepExtensions::default();
-            if yoda::enabled_from_env() {
+            if tuning.yoda_fast_peps {
                 yoda::install(&mut pep_ext, &pool).await;
             }
             let pep = pep::PepDispatcher::new_with_audit(
@@ -450,6 +450,7 @@ async fn main() -> Result<()> {
                 peps_enabled,
                 audit_emitter.clone(),
                 pep_ext,
+                tuning.pep_settings(),
             );
             if rule_engine_url.is_some() && peps_enabled {
                 match pep.reload_from_engine().await {
@@ -500,9 +501,14 @@ async fn main() -> Result<()> {
                     _ => None,
                 };
                 let proto_state = state.clone();
+                irods::set_server_version(&tuning.irods_version);
+                let listener_opts = irods::ListenerOpts {
+                    max_conns: tuning.irods_max_conns,
+                    idle_timeout: std::time::Duration::from_secs(tuning.irods_idle_timeout_secs),
+                };
                 tokio::spawn(async move {
                     if let Err(e) =
-                        irods::serve_irods_protocol(irods_addr, proto_state, tls_acceptor)
+                        irods::serve_irods_protocol(irods_addr, proto_state, tls_acceptor, listener_opts)
                             .await
                     {
                         tracing::error!(error = %e, "native iRODS protocol listener failed");
@@ -523,10 +529,7 @@ async fn main() -> Result<()> {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
                     let _ = std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600));
                     let self_uid = std::fs::metadata(&uds_path).map(|m| m.uid()).unwrap_or(0);
-                    std::env::var("RODS_RULE_ENGINE_UID")
-                        .ok()
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .unwrap_or(self_uid)
+                    tuning.rule_engine_uid.unwrap_or(self_uid)
                 };
                 let uds_app = http::uds_router(state.clone());
                 info!(uds = %uds_path, allowed_uid, "starting rods-ctrl internal UDS listener (SO_PEERCRED auth)");

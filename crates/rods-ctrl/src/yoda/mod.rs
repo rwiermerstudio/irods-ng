@@ -15,13 +15,6 @@ use rods_core::irods::err;
 
 use crate::pep::{AvuObserver, PepContext, PepExtensions, PepHandler, PepId, PepResolution};
 
-/// Whether Yoda's native policy is enabled (`RODS_YODA_FAST_PEPS`, on by default).
-pub fn enabled_from_env() -> bool {
-    std::env::var("RODS_YODA_FAST_PEPS")
-        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
-        .unwrap_or(true)
-}
-
 /// Register the fast-path handler and the `org_lock` observer, and load the cache.
 pub async fn install(ext: &mut PepExtensions, pool: &sqlx::PgPool) -> Arc<YodaLockCache> {
     let cache = Arc::new(YodaLockCache::new());

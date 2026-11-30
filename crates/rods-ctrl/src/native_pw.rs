@@ -15,14 +15,6 @@ use uuid::Uuid;
 
 const NONCE_LEN: usize = 12;
 
-/// `RODS_NATIVE_PASSWORDS` (`1`/`true`/`yes`): a switch, not a secret.
-pub fn enabled_from_env() -> bool {
-    matches!(
-        std::env::var("RODS_NATIVE_PASSWORDS").unwrap_or_default().trim().to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
-}
-
 pub fn key_from_signing_key(sk: &ed25519_dalek::SigningKey) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(b"irods-ng/native-password-key/v1\0");

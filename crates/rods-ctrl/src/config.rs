@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use crate::pam_temp;
+use crate::pep::{PepPostMode, PepSettings};
 
 #[derive(Parser, Debug)]
 #[command(name = "rods-ctrl", about = "Stateless async iRODS-ng Control Plane")]
@@ -39,6 +40,8 @@ pub(crate) enum Command {
         /// File holding the new password (must be 0600 or stricter)
         #[arg(long)]
         password_file: Option<String>,
+        #[command(flatten)]
+        native_pw: NativePwArgs,
     },
     /// Run PostgreSQL migrations and idempotently bootstrap default zone & admin user
     Migrate {
@@ -50,6 +53,8 @@ pub(crate) enum Command {
         admin_user: String,
         #[arg(long, env = "RODS_ADMIN_PASSWORD_FILE")]
         admin_password_file: Option<String>,
+        #[command(flatten)]
+        native_pw: NativePwArgs,
     },
     /// Run the stateless async Control Plane HTTP/2 API server (+ optional native iRODS port 1247)
     Serve {
@@ -127,5 +132,146 @@ pub(crate) enum Command {
         /// Audit PEP hook evaluations (pre/post, engine, decision, duration)
         #[arg(long, env = "RODS_AUDIT_PEPS", default_value_t = true)]
         audit_peps: bool,
+        #[command(flatten)]
+        tuning: Tuning,
     },
+}
+
+// Settings that used to be read straight from the environment where they were used. They
+// keep their variable names and their lenient reading: a value that does not parse means
+// the default, as before, rather than a startup error.
+
+/// For `set-password` and `migrate`, which store native-auth password secrets.
+#[derive(clap::Args, Debug)]
+pub(crate) struct NativePwArgs {
+    /// Also store an encrypted secret for iRODS native authentication (`1`/`true`/`yes`/`on`)
+    #[arg(long, env = "RODS_NATIVE_PASSWORDS", default_value = "false", action = clap::ArgAction::Set, value_parser = on_if_yes)]
+    pub native_passwords: bool,
+    /// The ctrl private key, from which the native-password key is derived
+    #[arg(long, env = "RODS_CTRL_PRIVATE_KEY_FILE")]
+    pub ctrl_private_key_file: Option<String>,
+}
+
+/// Runtime switches and limits of `serve`.
+#[derive(clap::Args, Debug)]
+pub(crate) struct Tuning {
+    /// Fire policy enforcement points at all (`0`/`false` turns them off)
+    #[arg(long, env = "RODS_PEPS_ENABLED", default_value = "true", action = clap::ArgAction::Set, value_parser = on_unless_off)]
+    pub peps_enabled: bool,
+    /// `sync` runs post-PEPs inline; anything else queues them
+    #[arg(long, env = "RODS_PEP_POST_MODE", default_value = "async", value_parser = post_mode)]
+    pub pep_post_mode: PepPostMode,
+    /// Re-entrancy limit for nested PEPs
+    #[arg(long, env = "RODS_PEP_MAX_DEPTH", default_value = "4", value_parser = lenient_untrimmed::<u8, 4>)]
+    pub pep_max_depth: u8,
+    /// Timeout of one PEP call in seconds (0: none)
+    #[arg(long, env = "RODS_PEP_TIMEOUT_SECS", default_value = "15", value_parser = lenient_trimmed::<15>)]
+    pub pep_timeout_secs: u64,
+    /// Timeout of a rule execution in seconds (0: none)
+    #[arg(long, env = "RODS_RULE_EXEC_TIMEOUT_SECS", default_value = "0", value_parser = lenient_trimmed::<0>)]
+    pub rule_exec_timeout_secs: u64,
+    /// Yoda's native policy: the fast PEP path and the `org_lock` cache (`0`/`false` turns it off)
+    #[arg(long, env = "RODS_YODA_FAST_PEPS", default_value = "true", action = clap::ArgAction::Set, value_parser = on_unless_off)]
+    pub yoda_fast_peps: bool,
+    /// Native iRODS passwords (see `set-password`)
+    #[arg(long, env = "RODS_NATIVE_PASSWORDS", default_value = "false", action = clap::ArgAction::Set, value_parser = on_if_yes)]
+    pub native_passwords: bool,
+    /// UID allowed on the internal UDS (default: the owner of the socket, i.e. this process)
+    #[arg(long, env = "RODS_RULE_ENGINE_UID", default_value = "", value_parser = maybe_u32)]
+    pub rule_engine_uid: ::std::option::Option<u32>,
+    /// Most concurrent native iRODS connections
+    #[arg(long, env = "RODS_IRODS_MAX_CONNS", default_value = "2048", value_parser = lenient_untrimmed::<usize, 2048>)]
+    pub irods_max_conns: usize,
+    /// Idle timeout of a native iRODS connection in seconds
+    #[arg(long, env = "RODS_IRODS_IDLE_TIMEOUT_SECS", default_value = "300", value_parser = lenient_untrimmed::<u64, 300>)]
+    pub irods_idle_timeout_secs: u64,
+    /// iRODS version the native port reports (without `rods`)
+    #[arg(long, env = "RODS_IRODS_VERSION", default_value = "4.3.3", value_parser = irods_version)]
+    pub irods_version: String,
+}
+
+impl Tuning {
+    pub fn pep_settings(&self) -> PepSettings {
+        PepSettings {
+            post_mode: self.pep_post_mode,
+            max_depth: self.pep_max_depth,
+            pep_timeout_secs: self.pep_timeout_secs,
+            rule_exec_timeout_secs: self.rule_exec_timeout_secs,
+        }
+    }
+}
+
+type Never = std::convert::Infallible;
+
+/// On unless `0` or `false` (any case).
+fn on_unless_off(v: &str) -> Result<bool, Never> {
+    Ok(v != "0" && !v.eq_ignore_ascii_case("false"))
+}
+
+/// On for `1`, `true`, `yes` or `on` (any case, surrounding space ignored).
+fn on_if_yes(v: &str) -> Result<bool, Never> {
+    Ok(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+}
+
+fn post_mode(v: &str) -> Result<PepPostMode, Never> {
+    Ok(PepPostMode::parse_lenient(v))
+}
+
+/// A number, or `D` if `v` is not one.
+fn lenient_untrimmed<T: std::str::FromStr + TryFrom<u64>, const D: u64>(v: &str) -> Result<T, Never> {
+    Ok(v.parse().unwrap_or_else(|_| T::try_from(D).unwrap_or_else(|_| unreachable!("default fits"))))
+}
+
+/// A number with surrounding space ignored, or `D` if it is not one.
+fn lenient_trimmed<const D: u64>(v: &str) -> Result<u64, Never> {
+    Ok(v.trim().parse().unwrap_or(D))
+}
+
+fn maybe_u32(v: &str) -> Result<Option<u32>, Never> {
+    Ok(v.parse().ok())
+}
+
+fn irods_version(v: &str) -> Result<String, Never> {
+    let v = v.trim();
+    Ok(if v.is_empty() { "4.3.3" } else { v }.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn tuning(args: &[&str]) -> Tuning {
+        let mut argv = vec!["rods-ctrl", "serve", "--mover-public-key", "k"];
+        argv.extend_from_slice(args);
+        match Cli::try_parse_from(argv).expect("parse").cmd {
+            Command::Serve { tuning, .. } => tuning,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn tuning_defaults_and_lenient_values() {
+        let d = PepSettings::default();
+        let t = tuning(&[]);
+        assert!(t.peps_enabled && t.yoda_fast_peps && !t.native_passwords);
+        assert_eq!(t.pep_post_mode, d.post_mode);
+        assert_eq!((t.pep_max_depth, t.pep_timeout_secs, t.rule_exec_timeout_secs), (d.max_depth, d.pep_timeout_secs, d.rule_exec_timeout_secs));
+        assert_eq!((t.rule_engine_uid, t.irods_max_conns, t.irods_idle_timeout_secs), (None, 2048, 300));
+        assert_eq!(t.irods_version, "4.3.3");
+
+        let t = tuning(&[
+            "--peps-enabled", "FALSE", "--yoda-fast-peps", "0", "--native-passwords", " Yes ",
+            "--pep-post-mode", "SYNC", "--pep-max-depth", "x", "--pep-timeout-secs", " 7 ",
+            "--rule-exec-timeout-secs=-1", "--rule-engine-uid", "1001", "--irods-max-conns", " 9",
+            "--irods-idle-timeout-secs", "60", "--irods-version", " 5.0.1 ",
+        ]);
+        assert!(!t.peps_enabled && !t.yoda_fast_peps && t.native_passwords);
+        assert_eq!(t.pep_post_mode, PepPostMode::Sync);
+        assert_eq!((t.pep_max_depth, t.pep_timeout_secs, t.rule_exec_timeout_secs), (4, 7, 0));
+        assert_eq!((t.rule_engine_uid, t.irods_max_conns, t.irods_idle_timeout_secs), (Some(1001), 2048, 60));
+        assert_eq!(t.irods_version, "5.0.1");
+        assert!(tuning(&["--peps-enabled", "no"]).peps_enabled, "only 0/false turn PEPs off");
+        assert_eq!(tuning(&["--rule-engine-uid", "root"]).rule_engine_uid, None);
+    }
 }

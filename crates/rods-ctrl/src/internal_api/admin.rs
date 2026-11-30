@@ -109,6 +109,7 @@ pub(super) async fn delay_exec(state: &AppState, claims: &SessionClaims, p: Dela
         body: &p.rule_body,
         user: &claims.username,
         frequency: &frequency,
+        priority: "5",
         next_run_at,
         repeat_remaining,
     };

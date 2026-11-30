@@ -62,13 +62,13 @@ pub(crate) async fn find_group_id_any_zone(c: &mut PgConnection, name: &str) -> 
         .await?)
 }
 
-/// Delete every group called `name`.
-pub(crate) async fn remove_group(c: &mut PgConnection, name: &str) -> Result<(), OpError> {
-    sqlx::query("DELETE FROM principals WHERE name = $1 AND kind = 'group'")
+/// Delete every group called `name`; how many there were.
+pub(crate) async fn remove_group(c: &mut PgConnection, name: &str) -> Result<u64, OpError> {
+    Ok(sqlx::query("DELETE FROM principals WHERE name = $1 AND kind = 'group'")
         .bind(name)
         .execute(c)
-        .await?;
-    Ok(())
+        .await?
+        .rows_affected())
 }
 
 /// Delete every non-group principal called `name`; how many there were.
@@ -254,4 +254,53 @@ pub(crate) async fn native_secret(c: &mut PgConnection, id: Uuid) -> Result<Opti
         .fetch_optional(c)
         .await?
         .flatten())
+}
+
+/// The group `name` in `zone`.
+pub(crate) async fn find_group_id(c: &mut PgConnection, name: &str, zone: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT p.principal_id FROM principals p JOIN zones z ON p.zone_id = z.zone_id \
+         WHERE z.name = $1 AND p.name = $2 AND p.kind = 'group'",
+    )
+    .bind(zone)
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The principal's name.
+pub(crate) async fn name_of(c: &mut PgConnection, id: Uuid) -> Result<Option<String>, OpError> {
+    Ok(sqlx::query_scalar("SELECT name FROM principals WHERE principal_id = $1").bind(id).fetch_optional(c).await?)
+}
+
+/// The principal's kind (`user`, `admin`, `groupadmin` or `group`).
+pub(crate) async fn kind_of(c: &mut PgConnection, id: Uuid) -> Result<Option<String>, OpError> {
+    Ok(sqlx::query_scalar("SELECT kind FROM principals WHERE principal_id = $1").bind(id).fetch_optional(c).await?)
+}
+
+/// Every non-group principal, by name.
+pub(crate) async fn list_users(c: &mut PgConnection) -> Result<Vec<UserRow>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.principal_id, p.name, p.kind, z.name AS zone FROM principals p \
+         JOIN zones z ON z.zone_id = p.zone_id WHERE p.kind <> 'group' ORDER BY p.name",
+    )
+    .fetch_all(c)
+    .await?)
+}
+
+/// Every group as `(id, name)`, by name.
+pub(crate) async fn list_groups(c: &mut PgConnection) -> Result<Vec<(Uuid, String)>, OpError> {
+    Ok(sqlx::query_as("SELECT principal_id, name FROM principals WHERE kind = 'group' ORDER BY name")
+        .fetch_all(c)
+        .await?)
+}
+
+/// Every membership as `(group_id, member name)`, by member name.
+pub(crate) async fn all_memberships(c: &mut PgConnection) -> Result<Vec<(Uuid, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT pm.group_id, u.name FROM principal_memberships pm \
+         JOIN principals u ON u.principal_id = pm.member_id ORDER BY u.name",
+    )
+    .fetch_all(c)
+    .await?)
 }

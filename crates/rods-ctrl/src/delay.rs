@@ -16,10 +16,10 @@ use rods_core::{
     ScheduleDelayRuleRequest, SessionClaims, AUDIT_SCHEMA_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::catalog::{principals, rules};
 use crate::{authenticate, ApiError, AppState};
 
 #[derive(Serialize)]
@@ -198,24 +198,20 @@ pub(crate) async fn schedule_delay_rule(
         req.priority.trim().to_string()
     };
 
-    let row = sqlx::query(
-        "INSERT INTO rule_exec \
-         (rule_name, rule_body, user_name, exe_time, exe_frequency, priority, exe_status, next_run_at, repeat_remaining) \
-         VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8) \
-         RETURNING rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, next_run_at, last_exe_time, last_error",
-    )
-    .bind(rule_name)
-    .bind(&req.rule_body)
-    .bind(&claims.username)
-    .bind(next_run_at.timestamp().to_string())
-    .bind(req.frequency.trim())
-    .bind(&priority)
-    .bind(next_run_at)
-    .bind(repeat_remaining)
-    .fetch_one(&state.pool)
-    .await?;
+    let mut c = state.pool.acquire().await?;
+    let rule = rules::DelayedRule {
+        name: rule_name,
+        body: &req.rule_body,
+        user: &claims.username,
+        frequency: req.frequency.trim(),
+        priority: &priority,
+        next_run_at,
+        repeat_remaining,
+    };
+    let id = rules::insert_delayed(&mut c, &rule).await?;
+    let row = rules::get(&mut c, id).await?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
 
-    Ok(Json(row_to_delay_info(&row)))
+    Ok(Json(row_to_delay_info(row)))
 }
 
 /// `GET /v1/rules/delay` — list queued/scheduled delay rules (`iqstat`).
@@ -224,26 +220,10 @@ pub(crate) async fn list_delay_rules(
     headers: HeaderMap,
 ) -> Result<Json<Vec<DelayRuleInfo>>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let rows = if claims.is_admin {
-        sqlx::query(
-            "SELECT rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, \
-                    next_run_at, last_exe_time, last_error \
-             FROM rule_exec ORDER BY next_run_at ASC, rule_exec_id ASC",
-        )
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, \
-                    next_run_at, last_exe_time, last_error \
-             FROM rule_exec WHERE user_name = $1 ORDER BY next_run_at ASC, rule_exec_id ASC",
-        )
-        .bind(&claims.username)
-        .fetch_all(&state.pool)
-        .await?
-    };
+    let user = (!claims.is_admin).then_some(claims.username.as_str());
+    let rows = rules::list(&mut *state.pool.acquire().await?, user).await?;
 
-    Ok(Json(rows.iter().map(row_to_delay_info).collect()))
+    Ok(Json(rows.into_iter().map(row_to_delay_info).collect()))
 }
 
 /// `PATCH /v1/rules/delay/{id}` — modify a scheduled delay rule (`iqmod`).
@@ -254,11 +234,8 @@ pub(crate) async fn modify_delay_rule(
     Json(req): Json<ModifyDelayRuleRequest>,
 ) -> Result<Json<DelayRuleInfo>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let owner: Option<String> =
-        sqlx::query_scalar("SELECT user_name FROM rule_exec WHERE rule_exec_id = $1")
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await?;
+    let mut c = state.pool.acquire().await?;
+    let owner = rules::owner(&mut c, id).await?;
     let Some(owner) = owner else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -270,28 +247,12 @@ pub(crate) async fn modify_delay_rule(
     }
 
     match req.field.trim().to_ascii_lowercase().as_str() {
-        "priority" => {
-            sqlx::query(
-                "UPDATE rule_exec SET priority = $1, modified_at = NOW() WHERE rule_exec_id = $2",
-            )
-            .bind(req.value.trim())
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
-        }
+        "priority" => rules::set_field(&mut c, id, rules::Field::Priority, req.value.trim()).await?,
         "frequency" | "ef" => {
             let parsed =
                 parse_frequency(&req.value).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
             let rem = parsed.as_ref().and_then(|f| f.repeat_remaining);
-            sqlx::query(
-                "UPDATE rule_exec SET exe_frequency = $1, repeat_remaining = $2, modified_at = NOW() \
-                 WHERE rule_exec_id = $3",
-            )
-            .bind(req.value.trim())
-            .bind(rem)
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
+            rules::set_frequency(&mut c, id, req.value.trim(), rem).await?;
         }
         "delay_seconds" | "et" => {
             let secs: i64 = req
@@ -299,35 +260,10 @@ pub(crate) async fn modify_delay_rule(
                 .trim()
                 .parse()
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid delay_seconds".into()))?;
-            let next_run_at = Utc::now() + chrono::Duration::seconds(secs.max(0));
-            sqlx::query(
-                "UPDATE rule_exec SET next_run_at = $1, exe_time = $2, exe_status = 'pending', modified_at = NOW() \
-                 WHERE rule_exec_id = $3",
-            )
-            .bind(next_run_at)
-            .bind(next_run_at.timestamp().to_string())
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
+            rules::reschedule(&mut c, id, Utc::now() + chrono::Duration::seconds(secs.max(0))).await?;
         }
-        "rule_body" => {
-            sqlx::query(
-                "UPDATE rule_exec SET rule_body = $1, modified_at = NOW() WHERE rule_exec_id = $2",
-            )
-            .bind(&req.value)
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
-        }
-        "status" => {
-            sqlx::query(
-                "UPDATE rule_exec SET exe_status = $1, modified_at = NOW() WHERE rule_exec_id = $2",
-            )
-            .bind(req.value.trim())
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
-        }
+        "rule_body" => rules::set_field(&mut c, id, rules::Field::Body, &req.value).await?,
+        "status" => rules::set_field(&mut c, id, rules::Field::Status, req.value.trim()).await?,
         other => {
             return Err(ApiError(
                 StatusCode::BAD_REQUEST,
@@ -336,15 +272,8 @@ pub(crate) async fn modify_delay_rule(
         }
     }
 
-    let row = sqlx::query(
-        "SELECT rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, \
-                next_run_at, last_exe_time, last_error \
-         FROM rule_exec WHERE rule_exec_id = $1",
-    )
-    .bind(id)
-    .fetch_one(&state.pool)
-    .await?;
-    Ok(Json(row_to_delay_info(&row)))
+    let row = rules::get(&mut c, id).await?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
+    Ok(Json(row_to_delay_info(row)))
 }
 
 /// `DELETE /v1/rules/delay/{id}` — remove a scheduled delay rule (`iqdel`).
@@ -354,11 +283,8 @@ pub(crate) async fn delete_delay_rule(
     Path(id): Path<i64>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let owner: Option<String> =
-        sqlx::query_scalar("SELECT user_name FROM rule_exec WHERE rule_exec_id = $1")
-            .bind(id)
-            .fetch_optional(&state.pool)
-            .await?;
+    let mut c = state.pool.acquire().await?;
+    let owner = rules::owner(&mut c, id).await?;
     let Some(owner) = owner else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
@@ -368,24 +294,21 @@ pub(crate) async fn delete_delay_rule(
     if !claims.is_admin && owner != claims.username {
         return Err(ApiError(StatusCode::FORBIDDEN, "permission denied".into()));
     }
-    sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1")
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
+    rules::delete(&mut c, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn row_to_delay_info(r: &sqlx::postgres::PgRow) -> DelayRuleInfo {
+fn row_to_delay_info(r: rules::DelayRow) -> DelayRuleInfo {
     DelayRuleInfo {
-        rule_exec_id: r.get("rule_exec_id"),
-        rule_name: r.get("rule_name"),
-        user_name: r.get("user_name"),
-        exe_frequency: r.get("exe_frequency"),
-        priority: r.get("priority"),
-        exe_status: r.get("exe_status"),
-        next_run_at: r.get("next_run_at"),
-        last_exe_time: r.get("last_exe_time"),
-        last_error: r.get("last_error"),
+        rule_exec_id: r.rule_exec_id,
+        rule_name: r.rule_name,
+        user_name: r.user_name,
+        exe_frequency: r.exe_frequency,
+        priority: r.priority,
+        exe_status: r.exe_status,
+        next_run_at: r.next_run_at,
+        last_exe_time: r.last_exe_time,
+        last_error: r.last_error,
     }
 }
 
@@ -407,48 +330,25 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
     if state.pep.engine_http().1.is_none() {
         return Ok(());
     }
-    let due = sqlx::query(
-        "SELECT rule_exec_id, rule_name, rule_body, user_name, exe_frequency, repeat_remaining \
-         FROM rule_exec \
-         WHERE exe_status IN ('', 'pending') AND next_run_at <= NOW() \
-         ORDER BY priority DESC, next_run_at ASC \
-         LIMIT 16",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let due = rules::due(&mut *state.pool.acquire().await?, 16).await?;
 
     for row in due {
-        let id: i64 = row.get("rule_exec_id");
-        let rule_name: String = row.get("rule_name");
-        let rule_body: String = row.get("rule_body");
-        let user_name: String = row.get("user_name");
-        let freq: String = row.get("exe_frequency");
-        let repeat_remaining: Option<i32> = row.get("repeat_remaining");
+        let id = row.rule_exec_id;
+        let rule_name = row.rule_name;
+        let rule_body = row.rule_body;
+        let user_name = row.user_name;
+        let freq = row.exe_frequency;
+        let repeat_remaining = row.repeat_remaining;
 
         // Atomically claim the job
-        let claimed = sqlx::query(
-            "UPDATE rule_exec SET exe_status = 'running', modified_at = NOW() \
-             WHERE rule_exec_id = $1 AND exe_status IN ('', 'pending')",
-        )
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
-        if claimed.rows_affected() == 0 {
+        let mut c = state.pool.acquire().await?;
+        if !rules::claim(&mut c, id).await? {
             continue;
         }
 
         // Resolve user claims (honoring client username per iRODS 5.1)
-        let principal = sqlx::query(
-            "SELECT principal_id, kind FROM principals WHERE name = $1 AND kind <> 'group' LIMIT 1",
-        )
-        .bind(&user_name)
-        .fetch_optional(&state.pool)
-        .await?;
-        let (principal_id, is_admin) = match principal {
-            Some(p) => {
-                let kind: String = p.get("kind");
-                (p.get::<Uuid, _>("principal_id"), kind == "admin")
-            }
+        let (principal_id, is_admin) = match principals::find_user_any_zone(&mut c, &user_name).await? {
+            Some(p) => (p.principal_id, p.kind == "admin"),
             None => (Uuid::nil(), false),
         };
 
@@ -468,7 +368,10 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
 
         debug!(rule_exec_id = id, rule = %rule_name, user = %user_name, "executing delayed rule");
         let started = Instant::now();
+        // No connection held while the rule runs: it may call back into this server.
+        drop(c);
         let res = invoke_rule_engine(state, &claims, body, Vec::new()).await;
+        let mut c = state.pool.acquire().await?;
         let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
         let now_str = Utc::now().timestamp().to_string();
 
@@ -540,16 +443,7 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                         let next_run: DateTime<Utc> =
                             Utc::now() + chrono::Duration::seconds(f.interval_secs);
                         crate::best_effort::log_and_continue(
-                            sqlx::query(
-                            "UPDATE rule_exec SET exe_status = 'pending', last_exe_time = $1, \
-                             next_run_at = $2, last_error = '', modified_at = NOW() \
-                             WHERE rule_exec_id = $3",
-                        )
-                        .bind(&now_str)
-                        .bind(next_run)
-                        .bind(id)
-                        .execute(&state.pool)
-                        .await,
+                            rules::requeue(&mut c, id, &now_str, next_run, None).await,
                             "delayed rule state update",
                         );
                     }
@@ -558,27 +452,14 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
                         let next_run: DateTime<Utc> =
                             Utc::now() + chrono::Duration::seconds(f.interval_secs);
                         crate::best_effort::log_and_continue(
-                            sqlx::query(
-                            "UPDATE rule_exec SET exe_status = 'pending', last_exe_time = $1, \
-                             next_run_at = $2, repeat_remaining = $3, last_error = '', modified_at = NOW() \
-                             WHERE rule_exec_id = $4",
-                        )
-                        .bind(&now_str)
-                        .bind(next_run)
-                        .bind(rem)
-                        .bind(id)
-                        .execute(&state.pool)
-                        .await,
+                            rules::requeue(&mut c, id, &now_str, next_run, Some(rem)).await,
                             "delayed rule state update",
                         );
                     }
                     _ => {
                         // One-shot completed — remove from queue (matches iRODS delay server)
                         crate::best_effort::log_and_continue(
-                            sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1")
-                            .bind(id)
-                            .execute(&state.pool)
-                            .await,
+                            rules::delete(&mut c, id).await,
                             "delayed rule state update",
                         );
                     }
@@ -587,29 +468,13 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
             Ok(out) => {
                 let err_msg = format!("status={}: {}", out.status, out.stderr.trim());
                 crate::best_effort::log_and_continue(
-                    sqlx::query(
-                    "UPDATE rule_exec SET exe_status = 'failed', last_exe_time = $1, \
-                     last_error = $2, modified_at = NOW() WHERE rule_exec_id = $3",
-                )
-                .bind(&now_str)
-                .bind(&err_msg)
-                .bind(id)
-                .execute(&state.pool)
-                .await,
+                    rules::mark_failed(&mut c, id, &now_str, &err_msg).await,
                     "delayed rule state update",
                 );
             }
             Err(e) => {
                 crate::best_effort::log_and_continue(
-                    sqlx::query(
-                    "UPDATE rule_exec SET exe_status = 'failed', last_exe_time = $1, \
-                     last_error = $2, modified_at = NOW() WHERE rule_exec_id = $3",
-                )
-                .bind(&now_str)
-                .bind(&e.1)
-                .bind(id)
-                .execute(&state.pool)
-                .await,
+                    rules::mark_failed(&mut c, id, &now_str, &e.1).await,
                     "delayed rule state update",
                 );
             }

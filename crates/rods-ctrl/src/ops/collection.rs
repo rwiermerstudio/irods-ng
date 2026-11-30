@@ -49,7 +49,9 @@ pub(crate) async fn create(ctx: &OpCtx<'_>, req: CreateReq) -> Result<uuid::Uuid
         }
     }
     if existing == chain.len() {
-        if !req.parents && ctx.profile.mkdir_existing_is_error {
+        // As in iRODS: CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME without `parents` (imkdir -p,
+        // msiCollCreate with flag 1).
+        if !req.parents {
             return Err(OpError::AlreadyExists(path.to_string()));
         }
         return Ok(parent.expect("chain is not empty"));

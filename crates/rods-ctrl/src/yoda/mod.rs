@@ -22,7 +22,8 @@ pub async fn install(ext: &mut PepExtensions, pool: &sqlx::PgPool) -> Arc<YodaLo
         Ok(locks_loaded) => tracing::info!(locks_loaded, "Hydrated Yoda org_lock fast-path cache"),
         Err(e) => tracing::warn!(error = %format!("{e:#}"), "Yoda org_lock cache not loaded"),
     }
-    ext.handlers.push(Arc::new(YodaFastPepHandler::new(cache.clone())));
+    ext.handlers
+        .push(Arc::new(YodaFastPepHandler::new(cache.clone())));
     ext.avu_observers.push(cache.clone());
     cache
 }
@@ -35,7 +36,10 @@ impl AvuObserver for YodaLockCache {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
             if attributes.contains(&"org_lock") {
-                crate::best_effort::log_and_continue(self.refresh_from_db(pool).await, "org_lock cache refresh");
+                crate::best_effort::log_and_continue(
+                    self.refresh_from_db(pool).await,
+                    "org_lock cache refresh",
+                );
             }
         })
     }
@@ -55,7 +59,8 @@ impl YodaLockCache {
     }
 
     pub async fn refresh_from_db(&self, pool: &sqlx::PgPool) -> anyhow::Result<usize> {
-        let rows = crate::catalog::avus::distinct_values(&mut *pool.acquire().await?, "org_lock").await?;
+        let rows =
+            crate::catalog::avus::distinct_values(&mut *pool.acquire().await?, "org_lock").await?;
         let count = rows.len();
         let mut guard = self.locks.write().unwrap();
         guard.clear();
@@ -87,7 +92,9 @@ impl YodaLockCache {
             return false;
         }
         guard.iter().any(|root| {
-            norm == root || (norm.starts_with(root.as_str()) && norm.as_bytes().get(root.len()) == Some(&b'/'))
+            norm == root
+                || (norm.starts_with(root.as_str())
+                    && norm.as_bytes().get(root.len()) == Some(&b'/'))
         })
     }
 
@@ -100,7 +107,8 @@ impl YodaLockCache {
         }
         guard.iter().any(|root| {
             norm == root
-                || (norm.starts_with(root.as_str()) && norm.as_bytes().get(root.len()) == Some(&b'/'))
+                || (norm.starts_with(root.as_str())
+                    && norm.as_bytes().get(root.len()) == Some(&b'/'))
                 || (root.starts_with(norm) && root.as_bytes().get(norm.len()) == Some(&b'/'))
         })
     }
@@ -371,7 +379,6 @@ impl PepHandler for YodaFastPepHandler {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -395,11 +402,17 @@ mod tests {
         cache.add_lock("/tempZone/home/research-initial/proj");
         assert!(matches!(
             handler.evaluate(PepId::ApiDataObjCreatePre, &ctx).await,
-            PepResolution::Deny { code: err::SYS_INVALID_INPUT_PARAM, .. }
+            PepResolution::Deny {
+                code: err::SYS_INVALID_INPUT_PARAM,
+                ..
+            }
         ));
         assert!(matches!(
             handler.evaluate(PepId::AcDataDeletePolicy, &ctx).await,
-            PepResolution::Deny { code: err::CAT_NO_ACCESS_PERMISSION, .. }
+            PepResolution::Deny {
+                code: err::CAT_NO_ACCESS_PERMISSION,
+                ..
+            }
         ));
         ctx.is_admin = true;
         assert_eq!(
@@ -412,7 +425,10 @@ mod tests {
         ctx.path = "/tempZone/home/research-initial/proj".into();
         assert!(matches!(
             handler.evaluate(PepId::ApiModAccessControlPre, &ctx).await,
-            PepResolution::Deny { code: err::SYS_INVALID_INPUT_PARAM, .. }
+            PepResolution::Deny {
+                code: err::SYS_INVALID_INPUT_PARAM,
+                ..
+            }
         ));
 
         // Intake space -> DeferToEngine

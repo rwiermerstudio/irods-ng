@@ -18,11 +18,11 @@ mod misc;
 mod obf;
 mod packed;
 mod replica;
+mod replica_tokens;
 mod rule;
 mod server;
 mod specific_query;
 mod ticket;
-mod replica_tokens;
 mod transfer;
 
 use std::collections::HashMap;
@@ -44,9 +44,9 @@ pub(super) const MAX_OPEN_FILES: usize = 256;
 pub(super) const MAX_OPEN_COLLS: usize = 64;
 
 use conn::*;
-pub use server::{serve_irods_protocol, set_server_version, ListenerOpts};
 #[cfg(all(test, feature = "db-tests"))]
 pub(crate) use server::handle_connection;
+pub use server::{serve_irods_protocol, set_server_version, ListenerOpts};
 
 async fn write_api_err(
     stream: &mut IrodsStream,
@@ -74,4 +74,3 @@ fn require_auth(conn: &ConnState) -> Result<&SessionClaims, IrodsError> {
         .as_ref()
         .ok_or_else(|| IrodsError::new(CAT_INVALID_AUTHENTICATION, "not authenticated"))
 }
-

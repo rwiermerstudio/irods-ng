@@ -26,8 +26,8 @@ pub struct SecretSpec<'a> {
 /// Read a secret from `path`, enforcing strict Unix permissions (`mode & 0o077 == 0`)
 /// and wiping the buffer on drop via [`Zeroizing`].
 pub fn load_secret_file(path: &Path) -> Result<Zeroizing<String>> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("stat secret file {}", path.display()))?;
+    let meta =
+        std::fs::metadata(path).with_context(|| format!("stat secret file {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

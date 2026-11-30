@@ -1,7 +1,7 @@
 //! Collection create, remove, and directory-stream handlers.
-use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
+use rods_core::TargetKind;
 
 use crate::acl;
 use crate::irods_wire::IrodsStream;
@@ -17,11 +17,15 @@ pub(super) async fn handle_coll_create(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let CollInp { coll_name: raw_path, kvp } = CollInp::decode(conn, xml, raw_bytes)?;
+    let CollInp {
+        coll_name: raw_path,
+        kvp,
+    } = CollInp::decode(conn, xml, raw_bytes)?;
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&raw_path)?;
     let parents = kvp.contains_key("recursiveOpr");
-    crate::ops::collection::create(&ctx, crate::ops::collection::CreateReq { path, parents }).await?;
+    crate::ops::collection::create(&ctx, crate::ops::collection::CreateReq { path, parents })
+        .await?;
     write_api_ok(stream, conn).await?;
     Ok(())
 }
@@ -34,18 +38,34 @@ pub(super) async fn handle_rm_coll(
     raw_bytes: &[u8],
 ) -> Result<()> {
     // CollInp_PI: str collName; int flags; int oprType; struct KeyValPair_PI;
-    let CollInp { coll_name: raw_path, kvp } = CollInp::decode(conn, xml, raw_bytes)?;
+    let CollInp {
+        coll_name: raw_path,
+        kvp,
+    } = CollInp::decode(conn, xml, raw_bytes)?;
     use crate::ops::collection::{remove, RemoveMode, RemoveReq};
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&raw_path)?;
     // irm -f and irmtrash delete for real; otherwise the collection goes to the trash.
-    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"].iter().any(|k| kvp.contains_key(*k));
-    let mode = if purge { RemoveMode::Purge } else { RemoveMode::Trash };
-    remove(&ctx, RemoveReq { path, recursive: kvp.contains_key("recursiveOpr"), mode }).await?;
+    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"]
+        .iter()
+        .any(|k| kvp.contains_key(*k));
+    let mode = if purge {
+        RemoveMode::Purge
+    } else {
+        RemoveMode::Trash
+    };
+    remove(
+        &ctx,
+        RemoveReq {
+            path,
+            recursive: kvp.contains_key("recursiveOpr"),
+            mode,
+        },
+    )
+    .await?;
     write_api_ok(stream, conn).await?;
     Ok(())
 }
-
 
 pub(super) async fn handle_open_collection(
     stream: &mut IrodsStream,
@@ -59,8 +79,8 @@ pub(super) async fn handle_open_collection(
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
 
-    let Some(coll_id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path)
-    .await?
+    let Some(coll_id) =
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, path).await?
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
@@ -77,8 +97,10 @@ pub(super) async fn handle_open_collection(
     let mut entries = std::collections::VecDeque::new();
 
     use crate::catalog::listing;
-    let viewer = (!claims.is_admin)
-        .then(|| listing::Viewer { principal: claims.principal_id, min: PermissionLevel::ReadMetadata.as_i16() });
+    let viewer = (!claims.is_admin).then(|| listing::Viewer {
+        principal: claims.principal_id,
+        min: PermissionLevel::ReadMetadata.as_i16(),
+    });
     let mut c = state.pool.acquire().await?;
     // Subcollections, then data objects with their best replica; ACL-filtered for a non-admin.
     for r in listing::wire_subcollections(&mut c, coll_id, viewer.as_ref()).await? {
@@ -151,4 +173,3 @@ pub(super) async fn handle_close_collection(
     write_api_ok(stream, conn).await?;
     Ok(())
 }
-

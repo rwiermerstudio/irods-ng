@@ -71,18 +71,9 @@ impl S3GlacierClient {
             .unwrap_or_default()
             .trim_matches('/')
             .to_string();
-        let access_key_id = opts
-            .get("access_key_id")
-            .cloned()
-            .unwrap_or_default();
-        let secret_access_key = opts
-            .get("secret_access_key")
-            .cloned()
-            .unwrap_or_default();
-        let session_token = opts
-            .get("session_token")
-            .cloned()
-            .filter(|s| !s.is_empty());
+        let access_key_id = opts.get("access_key_id").cloned().unwrap_or_default();
+        let secret_access_key = opts.get("secret_access_key").cloned().unwrap_or_default();
+        let session_token = opts.get("session_token").cloned().filter(|s| !s.is_empty());
         let default_restore_days = opts
             .get("glacier_restore_days")
             .and_then(|v| v.parse::<u32>().ok())
@@ -335,7 +326,9 @@ pub fn normalize_tier(raw: &str) -> Result<&'static str> {
         "expedited" => Ok("Expedited"),
         "standard" | "" => Ok("Standard"),
         "bulk" => Ok("Bulk"),
-        other => bail!("invalid Glacier restore tier '{other}' (expected Expedited, Standard, or Bulk)"),
+        other => {
+            bail!("invalid Glacier restore tier '{other}' (expected Expedited, Standard, or Bulk)")
+        }
     }
 }
 

@@ -28,7 +28,11 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
     ctx.pre(PepId::AcPreProcForObjRename, |p| {
         p.obj_path = src.to_string();
         p.dst_path = dst.to_string();
-        p.opr_type = if src_coll.is_some() { RENAME_COLL } else { RENAME_DATA_OBJ };
+        p.opr_type = if src_coll.is_some() {
+            RENAME_COLL
+        } else {
+            RENAME_DATA_OBJ
+        };
     })
     .await?;
 
@@ -43,7 +47,9 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
         return Err(OpError::AlreadyExists(dst.to_string()));
     }
     if matches!(target, Target::Collection(_)) && dst.is_under(&src) {
-        return Err(OpError::Invalid("cannot move a collection into itself".into()));
+        return Err(OpError::Invalid(
+            "cannot move a collection into itself".into(),
+        ));
     }
 
     let (kind, id) = match &target {
@@ -51,7 +57,14 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
         Target::Object(o) => (TargetKind::Object, o.id),
     };
     require_permission(ctx, &mut c, kind, id, PermissionLevel::ModifyObject).await?;
-    require_permission(ctx, &mut c, TargetKind::Collection, dst_parent.id, PermissionLevel::CreateObject).await?;
+    require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Collection,
+        dst_parent.id,
+        PermissionLevel::CreateObject,
+    )
+    .await?;
     if kind == TargetKind::Object && replicas::is_locked(&mut c, id).await? {
         return Err(OpError::Locked);
     }
@@ -59,7 +72,9 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
 
     let mut tx = ctx.state.pool.begin().await?;
     match target {
-        Target::Collection(col) => collections::move_subtree(&mut tx, col.id, &src, &dst, dst_parent.id).await?,
+        Target::Collection(col) => {
+            collections::move_subtree(&mut tx, col.id, &src, &dst, dst_parent.id).await?
+        }
         Target::Object(o) => objects::move_to(&mut tx, o.id, dst_parent.id, dst_name).await?,
     }
     tx.commit().await?;

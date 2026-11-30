@@ -61,7 +61,10 @@ impl Written {
 }
 
 pub(crate) fn sha2_irods_from_hex(hex_digest: &str) -> String {
-    format!("sha2:{}", B64.encode(hex::decode(hex_digest).unwrap_or_default()))
+    format!(
+        "sha2:{}",
+        B64.encode(hex::decode(hex_digest).unwrap_or_default())
+    )
 }
 
 /// A catalog checksum (`sha2:<base64>`, or hex from before every front end stored the iRODS
@@ -119,13 +122,24 @@ pub(crate) trait Mover: Send + Sync {
     /// Remove the replica's file. A replica without a mover URL has no file: `Ok`.
     async fn delete(&self, loc: &ReplicaLoc) -> Result<()>;
     /// Start a restore from cold storage.
-    async fn restore(&self, loc: &ReplicaLoc, days: Option<u32>, tier: Option<&str>) -> Result<MoverReply>;
+    async fn restore(
+        &self,
+        loc: &ReplicaLoc,
+        days: Option<u32>,
+        tier: Option<&str>,
+    ) -> Result<MoverReply>;
     /// State of a restore started with [`Mover::restore`].
     async fn restore_status(&self, loc: &ReplicaLoc) -> Result<MoverReply>;
     /// An admin vault request on a physical path; a reply that is not JSON reads as `{}`.
     async fn vault(&self, mover_url: &str, op: VaultOp, path: &str) -> Result<serde_json::Value>;
     /// A ticket for a client that talks to the mover itself (HTTP API transfers).
-    fn client_ticket(&self, loc: &ReplicaLoc, op: TicketOp, max_bytes: u64, ttl_secs: i64) -> Result<String>;
+    fn client_ticket(
+        &self,
+        loc: &ReplicaLoc,
+        op: TicketOp,
+        max_bytes: u64,
+        ttl_secs: i64,
+    ) -> Result<String>;
 }
 
 /// Make sure the replica's file exists without changing its contents (an empty chunk write).
@@ -134,11 +148,17 @@ pub(crate) async fn touch(m: &dyn Mover, loc: &ReplicaLoc) -> Result<()> {
 }
 
 /// Write `data` at `offset`, split into chunks no larger than [`CHUNK_SIZE`].
-pub(crate) async fn put_bytes(m: &dyn Mover, loc: &ReplicaLoc, offset: u64, data: &Bytes) -> Result<()> {
+pub(crate) async fn put_bytes(
+    m: &dyn Mover,
+    loc: &ReplicaLoc,
+    offset: u64,
+    data: &Bytes,
+) -> Result<()> {
     let mut pos = 0usize;
     while pos < data.len() {
         let end = (pos + CHUNK_SIZE).min(data.len());
-        m.put_chunk(loc, offset + pos as u64, data.slice(pos..end)).await?;
+        m.put_chunk(loc, offset + pos as u64, data.slice(pos..end))
+            .await?;
         pos = end;
     }
     Ok(())
@@ -179,7 +199,11 @@ mod tests {
     use super::*;
 
     fn loc() -> ReplicaLoc {
-        ReplicaLoc { replica_id: Uuid::new_v4(), physical_path: "/z/a".into(), mover_url: "fake://m".into() }
+        ReplicaLoc {
+            replica_id: Uuid::new_v4(),
+            physical_path: "/z/a".into(),
+            mover_url: "fake://m".into(),
+        }
     }
 
     #[tokio::test]
@@ -187,7 +211,9 @@ mod tests {
         let m = FakeMover::default();
         let l = loc();
         m.put(&l, b"old contents that are longer");
-        let w = write_all(&m, &l, Bytes::from_static(b"hello")).await.unwrap();
+        let w = write_all(&m, &l, Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
         assert_eq!(w.bytes, 5);
         assert_eq!(w.sha256_hex, hex::encode(Sha256::digest(b"hello")));
         assert_eq!(m.get(&l).unwrap(), b"hello");
@@ -211,7 +237,9 @@ mod tests {
     async fn write_all_fails_when_the_mover_does() {
         let m = FakeMover::default();
         m.fail_next("put_chunk");
-        assert!(write_all(&m, &loc(), Bytes::from_static(b"x")).await.is_err());
+        assert!(write_all(&m, &loc(), Bytes::from_static(b"x"))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -222,7 +250,10 @@ mod tests {
         let w = m.copy(&src, &dst).await.unwrap();
         assert_eq!(w.bytes, 10);
         assert_eq!(m.get(&dst).unwrap(), b"0123456789");
-        assert_eq!(m.read_range(&dst, 8, 5).await.unwrap(), Bytes::from_static(b"89"));
+        assert_eq!(
+            m.read_range(&dst, 8, 5).await.unwrap(),
+            Bytes::from_static(b"89")
+        );
         assert_eq!(m.read_range(&dst, 20, 5).await.unwrap(), Bytes::new());
         assert_eq!(m.checksum(&dst).await.unwrap(), w.irods_checksum());
         m.delete(&dst).await.unwrap();
@@ -237,9 +268,18 @@ mod tests {
     #[test]
     fn irods_checksum_form() {
         let hex = "4c799b92b730ed3f452738b3de3d5120e3eb26174ecd5ced686801a18ed728d7";
-        assert_eq!(sha2_irods_from_hex(hex), "sha2:THmbkrcw7T9FJziz3j1RIOPrJhdOzVztaGgBoY7XKNc=");
-        assert_eq!(sha256_hex_from_catalog(&sha2_irods_from_hex(hex)).as_deref(), Some(hex));
-        assert_eq!(sha256_hex_from_catalog(&hex.to_ascii_uppercase()).as_deref(), Some(hex));
+        assert_eq!(
+            sha2_irods_from_hex(hex),
+            "sha2:THmbkrcw7T9FJziz3j1RIOPrJhdOzVztaGgBoY7XKNc="
+        );
+        assert_eq!(
+            sha256_hex_from_catalog(&sha2_irods_from_hex(hex)).as_deref(),
+            Some(hex)
+        );
+        assert_eq!(
+            sha256_hex_from_catalog(&hex.to_ascii_uppercase()).as_deref(),
+            Some(hex)
+        );
         assert_eq!(sha256_hex_from_catalog("md5:abc"), None);
     }
 }

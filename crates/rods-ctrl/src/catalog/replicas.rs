@@ -35,7 +35,10 @@ pub(crate) async fn files_in_subtree(
 }
 
 /// The files of every replica of the data object `object_id`.
-pub(crate) async fn files_of_object(c: &mut PgConnection, object_id: Uuid) -> Result<Vec<ReplicaFile>, OpError> {
+pub(crate) async fn files_of_object(
+    c: &mut PgConnection,
+    object_id: Uuid,
+) -> Result<Vec<ReplicaFile>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.replica_id, r.physical_path, res.mover_url FROM replicas r \
          JOIN resources res ON res.resource_id = r.resource_id WHERE r.object_id = $1",
@@ -66,7 +69,11 @@ pub(crate) async fn good_size(c: &mut PgConnection, object_id: Uuid) -> Result<i
 }
 
 /// Set a replica's status (and its modification time).
-pub(crate) async fn set_status(c: &mut PgConnection, replica_id: Uuid, status: rods_core::ReplicaStatus) -> Result<(), OpError> {
+pub(crate) async fn set_status(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    status: rods_core::ReplicaStatus,
+) -> Result<(), OpError> {
     sqlx::query("UPDATE replicas SET status = $2, modified_at = NOW() WHERE replica_id = $1")
         .bind(replica_id)
         .bind(status)
@@ -89,7 +96,11 @@ pub(crate) struct WriteTarget {
     pub status: rods_core::ReplicaStatus,
 }
 
-pub(crate) async fn write_target(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<WriteTarget>, OpError> {
+pub(crate) async fn write_target(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    name: &str,
+) -> Result<Option<WriteTarget>, OpError> {
     Ok(sqlx::query_as(
         "SELECT d.object_id, r.replica_id, r.resource_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name, r.status \
          FROM data_objects d \
@@ -130,7 +141,12 @@ pub(crate) async fn insert(
 }
 
 /// Record finished data: size and checksum from the mover's receipt, status `good`.
-pub(crate) async fn commit(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64, checksum: &str) -> Result<(), OpError> {
+pub(crate) async fn commit(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    size_bytes: i64,
+    checksum: &str,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() WHERE replica_id = $3",
     )
@@ -145,15 +161,22 @@ pub(crate) async fn commit(c: &mut PgConnection, replica_id: Uuid, size_bytes: i
 
 /// The next free replica number of an object (0 for its first replica).
 pub(crate) async fn next_num(c: &mut PgConnection, object_id: Uuid) -> Result<i32, OpError> {
-    Ok(sqlx::query_scalar("SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1")
-        .bind(object_id)
-        .fetch_one(c)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(MAX(replica_num) + 1, 0) FROM replicas WHERE object_id = $1",
+    )
+    .bind(object_id)
+    .fetch_one(c)
+    .await?)
 }
 
 /// Like [`commit`], but only for a replica that is still `intermediate`. `false` if there
 /// was none.
-pub(crate) async fn commit_intermediate(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64, checksum: &str) -> Result<bool, OpError> {
+pub(crate) async fn commit_intermediate(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    size_bytes: i64,
+    checksum: &str,
+) -> Result<bool, OpError> {
     use rods_core::ReplicaStatus;
     let r = sqlx::query(
         "UPDATE replicas SET size_bytes = $1, checksum = $2, status = $4, modified_at = NOW() \
@@ -191,7 +214,10 @@ pub(crate) async fn set_siblings_status(
 
 /// Delete one replica row.
 pub(crate) async fn delete(c: &mut PgConnection, replica_id: Uuid) -> Result<(), OpError> {
-    sqlx::query("DELETE FROM replicas WHERE replica_id = $1").bind(replica_id).execute(c).await?;
+    sqlx::query("DELETE FROM replicas WHERE replica_id = $1")
+        .bind(replica_id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -209,7 +235,10 @@ pub(crate) struct InFlight {
     pub fresh: bool,
 }
 
-pub(crate) async fn in_flight(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<InFlight>, OpError> {
+pub(crate) async fn in_flight(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+) -> Result<Option<InFlight>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.object_id, r.resource_id, res.name AS resc_name, r.physical_path, res.mover_url, \
                 c.path AS coll_path, d.name, (r.modified_at = r.created_at) AS fresh \
@@ -241,7 +270,10 @@ const READ_COLS: &str = "r.replica_id, r.physical_path, res.mover_url, r.size_by
 
 /// The object's first replica, a good one if there is one, whatever its resource's status
 /// (what a truncate changes).
-pub(crate) async fn first_for_read(c: &mut PgConnection, object_id: Uuid) -> Result<Option<ReadRow>, OpError> {
+pub(crate) async fn first_for_read(
+    c: &mut PgConnection,
+    object_id: Uuid,
+) -> Result<Option<ReadRow>, OpError> {
     Ok(sqlx::query_as(&format!(
         "SELECT {READ_COLS} FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
          WHERE r.object_id = $1 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1"
@@ -253,7 +285,11 @@ pub(crate) async fn first_for_read(c: &mut PgConnection, object_id: Uuid) -> Res
 
 /// The object's good replicas on `up` resources, by replica number; only those on
 /// `among` if given.
-pub(crate) async fn good_on_up(c: &mut PgConnection, object_id: Uuid, among: Option<&[Uuid]>) -> Result<Vec<ReadRow>, OpError> {
+pub(crate) async fn good_on_up(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    among: Option<&[Uuid]>,
+) -> Result<Vec<ReadRow>, OpError> {
     Ok(sqlx::query_as(&format!(
         "SELECT {READ_COLS} FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
          WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
@@ -276,7 +312,11 @@ pub(crate) async fn touch_access(c: &mut PgConnection, replica_id: Uuid) -> Resu
 }
 
 /// Record a checksum computed over the stored bytes.
-pub(crate) async fn set_checksum(c: &mut PgConnection, replica_id: Uuid, checksum: &str) -> Result<(), OpError> {
+pub(crate) async fn set_checksum(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    checksum: &str,
+) -> Result<(), OpError> {
     sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
         .bind(checksum)
         .bind(replica_id)
@@ -286,7 +326,11 @@ pub(crate) async fn set_checksum(c: &mut PgConnection, replica_id: Uuid, checksu
 }
 
 /// Record a new size after the stored bytes changed in place (truncate).
-pub(crate) async fn set_size(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64) -> Result<(), OpError> {
+pub(crate) async fn set_size(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+    size_bytes: i64,
+) -> Result<(), OpError> {
     sqlx::query("UPDATE replicas SET size_bytes = $1, modified_at = NOW() WHERE replica_id = $2")
         .bind(size_bytes)
         .bind(replica_id)
@@ -317,7 +361,11 @@ pub(crate) async fn claim_stale_on(
 }
 
 /// Whether `resource` holds a good replica of the object.
-pub(crate) async fn has_good_on(c: &mut PgConnection, object_id: Uuid, resource_id: Uuid) -> Result<bool, OpError> {
+pub(crate) async fn has_good_on(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource_id: Uuid,
+) -> Result<bool, OpError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM replicas WHERE object_id = $1 AND resource_id = $2 AND status = 'good')",
     )
@@ -328,11 +376,16 @@ pub(crate) async fn has_good_on(c: &mut PgConnection, object_id: Uuid, resource_
 }
 
 /// The resources holding a good replica of the object.
-pub(crate) async fn good_resource_ids(c: &mut PgConnection, object_id: Uuid) -> Result<Vec<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT resource_id FROM replicas WHERE object_id = $1 AND status = 'good'")
-        .bind(object_id)
-        .fetch_all(c)
-        .await?)
+pub(crate) async fn good_resource_ids(
+    c: &mut PgConnection,
+    object_id: Uuid,
+) -> Result<Vec<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT resource_id FROM replicas WHERE object_id = $1 AND status = 'good'",
+    )
+    .bind(object_id)
+    .fetch_all(c)
+    .await?)
 }
 
 /// The replica a replication copies from.
@@ -346,7 +399,10 @@ pub(crate) struct Source {
 }
 
 /// The lowest-numbered good replica on an `up` resource.
-pub(crate) async fn replication_source(c: &mut PgConnection, object_id: Uuid) -> Result<Option<Source>, OpError> {
+pub(crate) async fn replication_source(
+    c: &mut PgConnection,
+    object_id: Uuid,
+) -> Result<Option<Source>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
          FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
@@ -360,7 +416,12 @@ pub(crate) async fn replication_source(c: &mut PgConnection, object_id: Uuid) ->
 
 /// Whether a replica of the object already lives in the file `physical_path` on the mover
 /// at `mover_url` (replicas keep their physical path on every resource).
-pub(crate) async fn shares_file(c: &mut PgConnection, object_id: Uuid, physical_path: &str, mover_url: &str) -> Result<bool, OpError> {
+pub(crate) async fn shares_file(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    physical_path: &str,
+    mover_url: &str,
+) -> Result<bool, OpError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
          WHERE r.object_id = $1 AND r.physical_path = $2 AND rtrim(res.mover_url, '/') = rtrim($3, '/'))",
@@ -373,7 +434,10 @@ pub(crate) async fn shares_file(c: &mut PgConnection, object_id: Uuid, physical_
 }
 
 /// Delete a replica row that is still `intermediate`.
-pub(crate) async fn delete_intermediate(c: &mut PgConnection, replica_id: Uuid) -> Result<(), OpError> {
+pub(crate) async fn delete_intermediate(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+) -> Result<(), OpError> {
     sqlx::query("DELETE FROM replicas WHERE replica_id = $1 AND status = $2")
         .bind(replica_id)
         .bind(rods_core::ReplicaStatus::Intermediate)
@@ -394,7 +458,10 @@ pub(crate) struct TrimCandidate {
 }
 
 /// The good replicas of an object, highest replica number first.
-pub(crate) async fn trim_candidates(c: &mut PgConnection, object_id: Uuid) -> Result<Vec<TrimCandidate>, OpError> {
+pub(crate) async fn trim_candidates(
+    c: &mut PgConnection,
+    object_id: Uuid,
+) -> Result<Vec<TrimCandidate>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.replica_id, r.replica_num, r.resource_id, r.physical_path, res.mover_url, res.name AS resource_name \
          FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
@@ -407,15 +474,20 @@ pub(crate) async fn trim_candidates(c: &mut PgConnection, object_id: Uuid) -> Re
 
 /// The size the catalog records for one replica (0 if it is gone).
 pub(crate) async fn size_of(c: &mut PgConnection, replica_id: Uuid) -> Result<i64, OpError> {
-    Ok(sqlx::query_scalar::<_, i64>("SELECT size_bytes FROM replicas WHERE replica_id = $1")
-        .bind(replica_id)
-        .fetch_optional(c)
-        .await?
-        .unwrap_or(0))
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT size_bytes FROM replicas WHERE replica_id = $1")
+            .bind(replica_id)
+            .fetch_optional(c)
+            .await?
+            .unwrap_or(0),
+    )
 }
 
 /// (replica number, resource name) of the good replicas of the object at `path`, by number.
-pub(crate) async fn good_on_path(c: &mut PgConnection, path: &str) -> Result<Vec<(i32, String)>, OpError> {
+pub(crate) async fn good_on_path(
+    c: &mut PgConnection,
+    path: &str,
+) -> Result<Vec<(i32, String)>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.replica_num, res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
          JOIN data_objects d ON d.object_id = r.object_id JOIN collections c ON c.collection_id = d.collection_id \
@@ -427,7 +499,10 @@ pub(crate) async fn good_on_path(c: &mut PgConnection, path: &str) -> Result<Vec
 }
 
 /// (replica number, resource name, the object's legacy data id or 0) of a replica.
-pub(crate) async fn number_resource_data_id(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<(i32, String, i64)>, OpError> {
+pub(crate) async fn number_resource_data_id(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+) -> Result<Option<(i32, String, i64)>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.replica_num, res.name, COALESCE(d.legacy_id, 0)::bigint \
          FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
@@ -439,12 +514,17 @@ pub(crate) async fn number_resource_data_id(c: &mut PgConnection, replica_id: Uu
 }
 
 /// A replica's checksum in iRODS form (`sha2:<base64>`), if it has one.
-pub(crate) async fn irods_checksum(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<String>, OpError> {
-    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT irods_checksum(checksum) FROM replicas WHERE replica_id = $1")
-        .bind(replica_id)
-        .fetch_optional(c)
-        .await?
-        .flatten())
+pub(crate) async fn irods_checksum(
+    c: &mut PgConnection,
+    replica_id: Uuid,
+) -> Result<Option<String>, OpError> {
+    Ok(sqlx::query_scalar::<_, Option<String>>(
+        "SELECT irods_checksum(checksum) FROM replicas WHERE replica_id = $1",
+    )
+    .bind(replica_id)
+    .fetch_optional(c)
+    .await?
+    .flatten())
 }
 
 /// The replica a wire open uses.

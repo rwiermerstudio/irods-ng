@@ -587,4 +587,3 @@ mod tests {
         assert_eq!(parse_resc_location("", ""), (String::new(), String::new()));
     }
 }
-

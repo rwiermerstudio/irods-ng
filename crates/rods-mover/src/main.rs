@@ -47,7 +47,11 @@ struct Args {
     vault_root: PathBuf,
 
     /// Local staging directory for arbitrary-offset parallel chunk uploads on object/remote backends
-    #[arg(long, env = "RODS_STAGING_DIR", default_value = "/tmp/rods-mover-stage")]
+    #[arg(
+        long,
+        env = "RODS_STAGING_DIR",
+        default_value = "/tmp/rods-mover-stage"
+    )]
     staging_dir: PathBuf,
 
     /// Base64url-encoded Ed25519 public key of rods-ctrl (for local ticket verification)
@@ -293,7 +297,12 @@ fn extract_and_verify_ticket(
     let raw = headers
         .get("x-rods-ticket")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing X-Rods-Ticket header".into()))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                "missing X-Rods-Ticket header".into(),
+            )
+        })?;
 
     let ticket = verify_ticket(raw, vk)
         .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, format!("invalid ticket: {e}")))?;
@@ -388,9 +397,7 @@ async fn get_object(
     let ticket =
         extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Download)?;
 
-    let range_hdr = headers
-        .get(header::RANGE)
-        .and_then(|v| v.to_str().ok());
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
 
     match state
         .storage
@@ -476,8 +483,7 @@ async fn delete_object(
     AxumPath(replica_id): AxumPath<Uuid>,
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
-    let ticket =
-        extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Delete)?;
+    let ticket = extract_and_verify_ticket(&headers, &state.ctrl_vk, replica_id, TicketOp::Delete)?;
 
     state
         .storage
@@ -503,7 +509,10 @@ async fn truncate_object(
     if q.size > ticket.max_bytes {
         return Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,
-            format!("truncate size exceeds ticket max_bytes ({})", ticket.max_bytes),
+            format!(
+                "truncate size exceeds ticket max_bytes ({})",
+                ticket.max_bytes
+            ),
         ));
     }
 
@@ -516,15 +525,26 @@ async fn truncate_object(
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn verify_vault_ticket(headers: &HeaderMap, vk: &VerifyingKey) -> Result<CapabilityTicket, ApiError> {
+fn verify_vault_ticket(
+    headers: &HeaderMap,
+    vk: &VerifyingKey,
+) -> Result<CapabilityTicket, ApiError> {
     let raw = headers
         .get("x-rods-ticket")
         .and_then(|v| v.to_str().ok())
-        .ok_or_else(|| ApiError(StatusCode::UNAUTHORIZED, "missing X-Rods-Ticket header".into()))?;
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::UNAUTHORIZED,
+                "missing X-Rods-Ticket header".into(),
+            )
+        })?;
     let ticket = verify_ticket(raw, vk)
         .map_err(|e| ApiError(StatusCode::UNAUTHORIZED, format!("invalid ticket: {e}")))?;
     if ticket.op != TicketOp::Vault {
-        return Err(ApiError(StatusCode::FORBIDDEN, "expected vault ticket".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "expected vault ticket".into(),
+        ));
     }
     Ok(ticket)
 }
@@ -616,7 +636,10 @@ async fn main() -> Result<()> {
         .route("/v1/backend", get(backend_info))
         .route("/v1/chunks/:replica_id", put(put_chunk))
         .route("/v1/uploads/:replica_id/finalize", post(finalize_upload))
-        .route("/v1/objects/:replica_id", get(get_object).delete(delete_object))
+        .route(
+            "/v1/objects/:replica_id",
+            get(get_object).delete(delete_object),
+        )
         .route(
             "/v1/objects/:replica_id/restore",
             post(restore_object_handler).get(get_restore_status_handler),
@@ -665,15 +688,30 @@ mod tests {
     fn storage_errors_map_to_statuses() {
         let fallback = StatusCode::NOT_FOUND;
         let cases = [
-            (StorageError::InvalidPath("empty object key".into()), StatusCode::BAD_REQUEST),
-            (StorageError::RangeNotSatisfiable("range out of bounds".into()), StatusCode::RANGE_NOT_SATISFIABLE),
-            (StorageError::Archived(anyhow::anyhow!("InvalidObjectState")), StatusCode::CONFLICT),
-            (StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")), fallback),
+            (
+                StorageError::InvalidPath("empty object key".into()),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                StorageError::RangeNotSatisfiable("range out of bounds".into()),
+                StatusCode::RANGE_NOT_SATISFIABLE,
+            ),
+            (
+                StorageError::Archived(anyhow::anyhow!("InvalidObjectState")),
+                StatusCode::CONFLICT,
+            ),
+            (
+                StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")),
+                fallback,
+            ),
         ];
         for (err, status) in cases {
             assert_eq!(map_storage_err(err, fallback).0, status);
         }
-        let ApiError(_, msg) = map_storage_err(StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")), fallback);
+        let ApiError(_, msg) = map_storage_err(
+            StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")),
+            fallback,
+        );
         assert_eq!(msg, "stat 'k': gone");
     }
 
@@ -702,7 +740,10 @@ mod tests {
         let mut wrong_headers = HeaderMap::new();
         wrong_headers.insert(
             "x-rods-ticket",
-            sign_payload(&wrong_ticket, &ctrl_sk).unwrap().parse().unwrap(),
+            sign_payload(&wrong_ticket, &ctrl_sk)
+                .unwrap()
+                .parse()
+                .unwrap(),
         );
         let err = delete_object(State(state.clone()), AxumPath(replica_id), wrong_headers)
             .await
@@ -751,10 +792,13 @@ mod tests {
                 .parse()
                 .unwrap(),
         );
-        let err_traversal =
-            delete_object(State(state.clone()), AxumPath(replica_id), traversal_headers)
-                .await
-                .unwrap_err();
+        let err_traversal = delete_object(
+            State(state.clone()),
+            AxumPath(replica_id),
+            traversal_headers,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err_traversal.0, StatusCode::BAD_REQUEST);
         assert!(file_path.exists());
 
@@ -806,17 +850,30 @@ mod tests {
                 exp: Utc::now().timestamp() + 300,
             };
             let mut h = HeaderMap::new();
-            h.insert("x-rods-ticket", sign_payload(&t, &ctrl_sk).unwrap().parse().unwrap());
+            h.insert(
+                "x-rods-ticket",
+                sign_payload(&t, &ctrl_sk).unwrap().parse().unwrap(),
+            );
             h
         };
-        let err = truncate_object(State(state.clone()), AxumPath(replica_id), Query(TruncateQuery { size: 1 << 40 }), headers(3))
-            .await
-            .unwrap_err();
+        let err = truncate_object(
+            State(state.clone()),
+            AxumPath(replica_id),
+            Query(TruncateQuery { size: 1 << 40 }),
+            headers(3),
+        )
+        .await
+        .unwrap_err();
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(fs::metadata(&file_path).unwrap().len(), 5);
-        truncate_object(State(state), AxumPath(replica_id), Query(TruncateQuery { size: 3 }), headers(3))
-            .await
-            .unwrap();
+        truncate_object(
+            State(state),
+            AxumPath(replica_id),
+            Query(TruncateQuery { size: 3 }),
+            headers(3),
+        )
+        .await
+        .unwrap();
         assert_eq!(fs::read(&file_path).unwrap(), b"hel");
         let _ = fs::remove_dir_all(vault_root);
     }

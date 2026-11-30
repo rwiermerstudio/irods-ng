@@ -10,9 +10,7 @@ use sqlx::PgPool;
 use crate::catalog::{acls, principals};
 use uuid::Uuid;
 
-use crate::{
-    authenticate, normalize_path, ApiError, AppState, PathQuery,
-};
+use crate::{authenticate, normalize_path, ApiError, AppState, PathQuery};
 
 /// Compute the caller's effective 10-level permission on a collection or data object
 /// using an existing PostgreSQL connection or transaction.
@@ -103,7 +101,9 @@ pub(crate) async fn resolve_target_path(
                 crate::catalog::resolve::Target::Collection(_) => TargetKind::Collection,
                 crate::catalog::resolve::Target::Object(_) => TargetKind::Object,
             };
-            let owner = principals::name_of(&mut c, t.owner_id()).await?.unwrap_or_default();
+            let owner = principals::name_of(&mut c, t.owner_id())
+                .await?
+                .unwrap_or_default();
             return Ok((kind, t.id(), owner));
         }
     }
@@ -125,13 +125,13 @@ pub(crate) async fn resolve_principal(
         _ => (spec.trim(), default_zone),
     };
     principals::find_id(&mut *pool.acquire().await?, name, zone)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("principal not found: {name}#{zone}"),
-        )
-    })
+        .await?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("principal not found: {name}#{zone}"),
+            )
+        })
 }
 
 /// `POST /v1/acls` — grant, update, or revoke an ACL on a collection or data object, or
@@ -149,11 +149,21 @@ pub(crate) async fn set_acl(
         "noinherit" => AclChange::Inherit(false),
         _ => AclChange::Level {
             principal: req.principal.clone(),
-            level: PermissionLevel::parse(&req.permission).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
+            level: PermissionLevel::parse(&req.permission)
+                .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
         },
     };
     let path = crate::path::LogicalPath::parse(&req.path)?;
-    crate::ops::acl::set(&ctx, SetAclReq { path, change, recursive: req.recursive, access_level: req.permission }).await?;
+    crate::ops::acl::set(
+        &ctx,
+        SetAclReq {
+            path,
+            change,
+            recursive: req.recursive,
+            access_level: req.permission,
+        },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -180,7 +190,9 @@ pub(crate) async fn list_acls(
     let acls = rows
         .into_iter()
         .map(|r| {
-            let name = permission_from_i16_floor(r.permission_level).canonical_name().to_string();
+            let name = permission_from_i16_floor(r.permission_level)
+                .canonical_name()
+                .to_string();
             AclEntry {
                 principal_name: r.principal_name,
                 principal_kind: r.principal_kind,
@@ -221,8 +233,14 @@ pub(crate) async fn create_group(
     }
     let mut c = state.pool.acquire().await?;
     let zone_id = principals::zone_id(&mut c, &claims.zone_name).await?;
-    if principals::insert(&mut c, zone_id, group_name, "group").await?.is_none() {
-        return Err(ApiError(StatusCode::CONFLICT, format!("principal already exists: {group_name}")));
+    if principals::insert(&mut c, zone_id, group_name, "group")
+        .await?
+        .is_none()
+    {
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("principal already exists: {group_name}"),
+        ));
     }
     Ok(StatusCode::CREATED)
 }
@@ -233,14 +251,15 @@ async fn resolve_group_and_member(
     group_name: &str,
     username: &str,
 ) -> Result<(Uuid, Uuid), ApiError> {
-    let group_id = principals::find_group_id(&mut *pool.acquire().await?, group_name.trim(), zone_name)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("group not found: {group_name}"),
-        )
-    })?;
+    let group_id =
+        principals::find_group_id(&mut *pool.acquire().await?, group_name.trim(), zone_name)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("group not found: {group_name}"),
+                )
+            })?;
 
     let member_id = resolve_principal(pool, username, zone_name).await?;
     Ok((group_id, member_id))
@@ -259,9 +278,13 @@ pub(crate) async fn add_group_member(
             "admin or groupadmin required".into(),
         ));
     }
-    let (group_id, member_id) =
-        resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
-            .await?;
+    let (group_id, member_id) = resolve_group_and_member(
+        &state.pool,
+        &claims.zone_name,
+        &req.group_name,
+        &req.username,
+    )
+    .await?;
 
     principals::add_member(&mut *state.pool.acquire().await?, group_id, member_id).await?;
 
@@ -281,9 +304,13 @@ pub(crate) async fn remove_group_member(
             "admin or groupadmin required".into(),
         ));
     }
-    let (group_id, member_id) =
-        resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
-            .await?;
+    let (group_id, member_id) = resolve_group_and_member(
+        &state.pool,
+        &claims.zone_name,
+        &req.group_name,
+        &req.username,
+    )
+    .await?;
 
     principals::remove_member(&mut *state.pool.acquire().await?, group_id, member_id).await?;
 
@@ -299,7 +326,8 @@ pub(crate) async fn inherit_parent_acls(
     target_id: Uuid,
 ) -> Result<(), crate::error::OpError> {
     let mut c = pool.acquire().await?;
-    crate::catalog::acls::inherit_from_collection(&mut c, parent_coll_id, target_kind, target_id).await
+    crate::catalog::acls::inherit_from_collection(&mut c, parent_coll_id, target_kind, target_id)
+        .await
 }
 
 /// Returns true if the caller is an admin or has the `groupadmin` role.
@@ -308,7 +336,10 @@ pub(crate) async fn is_groupadmin_or_admin(pool: &PgPool, claims: &SessionClaims
         return true;
     }
     let kind = match pool.acquire().await {
-        Ok(mut c) => principals::kind_of(&mut c, claims.principal_id).await.ok().flatten(),
+        Ok(mut c) => principals::kind_of(&mut c, claims.principal_id)
+            .await
+            .ok()
+            .flatten(),
         Err(_) => None,
     };
     kind.as_deref() == Some("groupadmin")
@@ -326,7 +357,8 @@ pub(crate) async fn ensure_home_collection(
     let mut c = pool.acquire().await?;
     let homes = LogicalPath::root().join(zone_name).join("home");
     if let Some(pid) = collections::find_id(&mut c, &homes).await? {
-        collections::insert_if_absent(&mut c, &homes.join(username), Some(pid), principal_id).await?;
+        collections::insert_if_absent(&mut c, &homes.join(username), Some(pid), principal_id)
+            .await?;
     }
     Ok(())
 }
@@ -340,7 +372,12 @@ pub(crate) async fn list_users(
     let rows = principals::list_users(&mut *state.pool.acquire().await?).await?;
     let users = rows
         .into_iter()
-        .map(|r| UserInfo { principal_id: r.principal_id, name: r.name, kind: r.kind, zone: r.zone })
+        .map(|r| UserInfo {
+            principal_id: r.principal_id,
+            name: r.name,
+            kind: r.kind,
+            zone: r.zone,
+        })
         .collect();
     Ok(Json(users))
 }
@@ -359,7 +396,13 @@ pub(crate) async fn modify_user(
     if !claims.is_admin && !is_self_password {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let updated = crate::ops::user::modify(&crate::ctx::OpCtx::from_http(&state, &claims), &name, &req.field, &req.value).await?;
+    let updated = crate::ops::user::modify(
+        &crate::ctx::OpCtx::from_http(&state, &claims),
+        &name,
+        &req.field,
+        &req.value,
+    )
+    .await?;
     Ok(Json(updated))
 }
 
@@ -444,8 +487,14 @@ mod tests {
     #[test]
     fn permission_floor_maps_exact_and_intermediate_values() {
         assert_eq!(permission_from_i16_floor(0), PermissionLevel::Null);
-        assert_eq!(permission_from_i16_floor(1020), PermissionLevel::ReadMetadata);
-        assert_eq!(permission_from_i16_floor(1040), PermissionLevel::ReadMetadata);
+        assert_eq!(
+            permission_from_i16_floor(1020),
+            PermissionLevel::ReadMetadata
+        );
+        assert_eq!(
+            permission_from_i16_floor(1040),
+            PermissionLevel::ReadMetadata
+        );
         assert_eq!(permission_from_i16_floor(1050), PermissionLevel::ReadObject);
         assert_eq!(permission_from_i16_floor(1200), PermissionLevel::Own);
         assert_eq!(permission_from_i16_floor(9999), PermissionLevel::Own);

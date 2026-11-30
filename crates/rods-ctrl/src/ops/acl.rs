@@ -11,7 +11,10 @@ use crate::pep::PepId;
 
 pub(crate) enum AclChange {
     /// Grant `level` to the principal `name` or `name#zone`; `Null` revokes.
-    Level { principal: String, level: PermissionLevel },
+    Level {
+        principal: String,
+        level: PermissionLevel,
+    },
     /// Set (`inherit`) or clear (`noinherit`) a collection's inheritance flag.
     Inherit(bool),
 }
@@ -56,7 +59,9 @@ pub(crate) async fn set(ctx: &OpCtx<'_>, req: SetAclReq) -> Result<(), OpError> 
     match req.change {
         AclChange::Inherit(on) => {
             if kind != TargetKind::Collection {
-                return Err(OpError::Invalid("inherit/noinherit can only be applied to collections".into()));
+                return Err(OpError::Invalid(
+                    "inherit/noinherit can only be applied to collections".into(),
+                ));
             }
             require_permission(ctx, &mut c, kind, target.id(), PermissionLevel::Own).await?;
             // As in iRODS, `own` on the top collection is enough for a recursive change.
@@ -71,13 +76,26 @@ pub(crate) async fn set(ctx: &OpCtx<'_>, req: SetAclReq) -> Result<(), OpError> 
             };
             let pid = principals::find_id(&mut c, name, zone)
                 .await?
-                .ok_or_else(|| OpError::irods(code::CAT_INVALID_USER, format!("principal not found: {principal}")))?;
+                .ok_or_else(|| {
+                    OpError::irods(
+                        code::CAT_INVALID_USER,
+                        format!("principal not found: {principal}"),
+                    )
+                })?;
             if subtree && !ctx.claims.is_admin {
                 for id in collections::descendant_ids(&mut c, &req.path).await? {
-                    require_permission(ctx, &mut c, TargetKind::Collection, id, PermissionLevel::Own).await?;
+                    require_permission(
+                        ctx,
+                        &mut c,
+                        TargetKind::Collection,
+                        id,
+                        PermissionLevel::Own,
+                    )
+                    .await?;
                 }
                 for id in acls::subtree_object_ids(&mut c, &req.path).await? {
-                    require_permission(ctx, &mut c, TargetKind::Object, id, PermissionLevel::Own).await?;
+                    require_permission(ctx, &mut c, TargetKind::Object, id, PermissionLevel::Own)
+                        .await?;
                 }
             }
             if subtree {

@@ -9,7 +9,10 @@ use uuid::Uuid;
 use crate::catalog::resources::{self as cat, Field, ResourceRow};
 use crate::ctx::OpCtx;
 use crate::error::OpError;
-use crate::resc::{collect_descendant_leaves, is_coordinating_kind, is_leaf_kind, load_all_resources, would_create_cycle};
+use crate::resc::{
+    collect_descendant_leaves, is_coordinating_kind, is_leaf_kind, load_all_resources,
+    would_create_cycle,
+};
 
 fn require_admin(ctx: &OpCtx<'_>) -> Result<(), OpError> {
     if ctx.claims.is_admin {
@@ -58,12 +61,17 @@ pub(crate) async fn create(ctx: &OpCtx<'_>, req: CreateReq<'_>) -> Result<Resour
     }
     let kind = req.kind.trim().to_ascii_lowercase();
     if !is_leaf_kind(&kind) && !is_coordinating_kind(&kind) {
-        return Err(OpError::Invalid(format!("unsupported resource kind '{kind}'")));
+        return Err(OpError::Invalid(format!(
+            "unsupported resource kind '{kind}'"
+        )));
     }
     let (mover_url, vault_path) = if is_coordinating_kind(&kind) {
         (String::new(), String::new())
     } else {
-        (normalize_mover_url(req.mover_url), req.vault_path.trim().to_string())
+        (
+            normalize_mover_url(req.mover_url),
+            req.vault_path.trim().to_string(),
+        )
     };
     let mut c = ctx.state.pool.acquire().await?;
     if cat::find_id(&mut c, name).await?.is_some() {
@@ -86,17 +94,26 @@ pub(crate) async fn create(ctx: &OpCtx<'_>, req: CreateReq<'_>) -> Result<Resour
 
 /// Change one property (`iadmin modresc NAME FIELD VALUE`). `rebalance` rebalances the
 /// resource as `rods`, as it always has.
-pub(crate) async fn modify(ctx: &OpCtx<'_>, name: &str, field: &str, value: &str) -> Result<ResourceInfo, OpError> {
+pub(crate) async fn modify(
+    ctx: &OpCtx<'_>,
+    name: &str,
+    field: &str,
+    value: &str,
+) -> Result<ResourceInfo, OpError> {
     require_admin(ctx)?;
     let name = name.trim();
     let mut c = ctx.state.pool.acquire().await?;
-    let mut r = cat::find(&mut c, name).await?.ok_or_else(|| not_found("resource", name))?;
+    let mut r = cat::find(&mut c, name)
+        .await?
+        .ok_or_else(|| not_found("resource", name))?;
     let id = r.resource_id;
     match field.trim().to_ascii_lowercase().as_str() {
         "status" => {
             let st = value.trim().to_ascii_lowercase();
             if st != "up" && st != "down" {
-                return Err(OpError::Invalid(format!("invalid resource status '{st}' (expected 'up' or 'down')")));
+                return Err(OpError::Invalid(format!(
+                    "invalid resource status '{st}' (expected 'up' or 'down')"
+                )));
             }
             cat::set(&mut c, id, Field::Status, &st).await?;
             r.status = st;
@@ -122,7 +139,9 @@ pub(crate) async fn modify(ctx: &OpCtx<'_>, name: &str, field: &str, value: &str
         "name" => {
             let candidate = value.trim();
             if candidate.is_empty() {
-                return Err(OpError::Invalid("new resource name must not be empty".into()));
+                return Err(OpError::Invalid(
+                    "new resource name must not be empty".into(),
+                ));
             }
             if cat::name_taken(&mut c, candidate, id).await? {
                 return Err(OpError::AlreadyExists(format!("resource '{candidate}'")));
@@ -158,19 +177,32 @@ pub(crate) async fn modify(ctx: &OpCtx<'_>, name: &str, field: &str, value: &str
 
 /// iRODS 5.1 rebalance: every object with a good replica under `name` is replicated to each
 /// active descendant leaf that lacks one. Failures are counted and reported, not fatal.
-pub(crate) async fn rebalance(ctx: &OpCtx<'_>, name: &str, actor: &str) -> Result<RebalanceResponse, OpError> {
+pub(crate) async fn rebalance(
+    ctx: &OpCtx<'_>,
+    name: &str,
+    actor: &str,
+) -> Result<RebalanceResponse, OpError> {
     require_admin(ctx)?;
     let state = ctx.state;
     let nodes = load_all_resources(&state.pool).await?;
-    let root = nodes.values().find(|n| n.name == name).ok_or_else(|| not_found("resource", name))?;
+    let root = nodes
+        .values()
+        .find(|n| n.name == name)
+        .ok_or_else(|| not_found("resource", name))?;
     let mut leaves = Vec::new();
     collect_descendant_leaves(&nodes, root.resource_id, &mut HashSet::new(), &mut leaves);
-    let mut summary = RebalanceResponse { resource_name: root.name.clone(), replicated: 0, failed: 0, errors: Vec::new() };
+    let mut summary = RebalanceResponse {
+        resource_name: root.name.clone(),
+        replicated: 0,
+        failed: 0,
+        errors: Vec::new(),
+    };
     if leaves.len() < 2 {
         return Ok(summary);
     }
     let leaf_ids: Vec<Uuid> = leaves.iter().map(|l| l.resource_id).collect();
-    let objects = cat::objects_with_good_replicas(&mut *state.pool.acquire().await?, &leaf_ids).await?;
+    let objects =
+        cat::objects_with_good_replicas(&mut *state.pool.acquire().await?, &leaf_ids).await?;
     for oid in objects {
         for leaf in &leaves {
             match super::replica::replicate_to_leaf(state, oid, leaf, actor, false).await {
@@ -191,14 +223,20 @@ pub(crate) async fn delete(ctx: &OpCtx<'_>, name: &str) -> Result<(), OpError> {
     require_admin(ctx)?;
     let name = name.trim();
     let mut c = ctx.state.pool.acquire().await?;
-    let id = cat::find_id(&mut c, name).await?.ok_or_else(|| not_found("resource", name))?;
+    let id = cat::find_id(&mut c, name)
+        .await?
+        .ok_or_else(|| not_found("resource", name))?;
     let children = cat::child_count(&mut c, id).await?;
     if children > 0 {
-        return Err(OpError::Conflict(format!("resource '{name}' still has {children} child resource(s)")));
+        return Err(OpError::Conflict(format!(
+            "resource '{name}' still has {children} child resource(s)"
+        )));
     }
     let replicas = cat::replica_count(&mut c, id).await?;
     if replicas > 0 {
-        return Err(OpError::Conflict(format!("resource '{name}' is not empty ({replicas} replica(s) remain)")));
+        return Err(OpError::Conflict(format!(
+            "resource '{name}' is not empty ({replicas} replica(s) remain)"
+        )));
     }
     cat::delete(&mut c, id).await?;
     ctx.state.resc_cache.invalidate().await;
@@ -209,10 +247,18 @@ pub(crate) async fn delete(ctx: &OpCtx<'_>, name: &str) -> Result<(), OpError> {
 pub(crate) async fn add_child(ctx: &OpCtx<'_>, parent: &str, child: &str) -> Result<(), OpError> {
     require_admin(ctx)?;
     let nodes = load_all_resources(&ctx.state.pool).await?;
-    let p = nodes.values().find(|n| n.name == parent).ok_or_else(|| not_found("parent resource", parent))?;
-    let ch = nodes.values().find(|n| n.name == child).ok_or_else(|| not_found("child resource", child))?;
+    let p = nodes
+        .values()
+        .find(|n| n.name == parent)
+        .ok_or_else(|| not_found("parent resource", parent))?;
+    let ch = nodes
+        .values()
+        .find(|n| n.name == child)
+        .ok_or_else(|| not_found("child resource", child))?;
     if p.resource_id == ch.resource_id {
-        return Err(OpError::Invalid("a resource cannot be its own parent".into()));
+        return Err(OpError::Invalid(
+            "a resource cannot be its own parent".into(),
+        ));
     }
     if !is_coordinating_kind(&p.kind) {
         return Err(OpError::Invalid(format!(
@@ -221,27 +267,53 @@ pub(crate) async fn add_child(ctx: &OpCtx<'_>, parent: &str, child: &str) -> Res
         )));
     }
     if ch.parent_id.is_some() {
-        return Err(OpError::Conflict(format!("child resource '{}' already has a parent", ch.name)));
+        return Err(OpError::Conflict(format!(
+            "child resource '{}' already has a parent",
+            ch.name
+        )));
     }
     if p.kind == "passthru" && nodes.values().any(|n| n.parent_id == Some(p.resource_id)) {
-        return Err(OpError::Conflict(format!("passthru resource '{}' can have at most one child", p.name)));
+        return Err(OpError::Conflict(format!(
+            "passthru resource '{}' can have at most one child",
+            p.name
+        )));
     }
     if would_create_cycle(&nodes, p.resource_id, ch.resource_id) {
-        return Err(OpError::Invalid("adding this child would create a cycle in the resource hierarchy".into()));
+        return Err(OpError::Invalid(
+            "adding this child would create a cycle in the resource hierarchy".into(),
+        ));
     }
-    cat::set_parent(&mut *ctx.state.pool.acquire().await?, ch.resource_id, Some(p.resource_id)).await?;
+    cat::set_parent(
+        &mut *ctx.state.pool.acquire().await?,
+        ch.resource_id,
+        Some(p.resource_id),
+    )
+    .await?;
     ctx.state.resc_cache.invalidate().await;
     Ok(())
 }
 
 /// Detach `child` from its direct parent `parent`.
-pub(crate) async fn remove_child(ctx: &OpCtx<'_>, parent: &str, child: &str) -> Result<(), OpError> {
+pub(crate) async fn remove_child(
+    ctx: &OpCtx<'_>,
+    parent: &str,
+    child: &str,
+) -> Result<(), OpError> {
     require_admin(ctx)?;
     let nodes = load_all_resources(&ctx.state.pool).await?;
-    let p = nodes.values().find(|n| n.name == parent).ok_or_else(|| not_found("parent resource", parent))?;
-    let ch = nodes.values().find(|n| n.name == child).ok_or_else(|| not_found("child resource", child))?;
+    let p = nodes
+        .values()
+        .find(|n| n.name == parent)
+        .ok_or_else(|| not_found("parent resource", parent))?;
+    let ch = nodes
+        .values()
+        .find(|n| n.name == child)
+        .ok_or_else(|| not_found("child resource", child))?;
     if ch.parent_id != Some(p.resource_id) {
-        return Err(OpError::Invalid(format!("resource '{}' is not a direct child of '{}'", ch.name, p.name)));
+        return Err(OpError::Invalid(format!(
+            "resource '{}' is not a direct child of '{}'",
+            ch.name, p.name
+        )));
     }
     cat::set_parent(&mut *ctx.state.pool.acquire().await?, ch.resource_id, None).await?;
     ctx.state.resc_cache.invalidate().await;

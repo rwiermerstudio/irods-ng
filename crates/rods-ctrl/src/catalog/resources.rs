@@ -15,10 +15,12 @@ pub(crate) struct Leaf {
 
 /// The resource called `name`.
 pub(crate) async fn find_id(c: &mut PgConnection, name: &str) -> Result<Option<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
-        .bind(name)
-        .fetch_optional(c)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+            .bind(name)
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 /// The mover URL of the first resource (by name) that is up and has one.
@@ -43,18 +45,24 @@ pub(crate) struct ResourceRow {
     pub parent_name: Option<String>,
 }
 
-const RESOURCE_ROW: &str = "SELECT r.resource_id, r.name, r.kind, r.mover_url, r.vault_path, r.status, \
+const RESOURCE_ROW: &str =
+    "SELECT r.resource_id, r.name, r.kind, r.mover_url, r.vault_path, r.status, \
      r.parent_id, p.name AS parent_name \
      FROM resources r LEFT JOIN resources p ON r.parent_id = p.resource_id";
 
 /// Every resource, by name.
 pub(crate) async fn list(c: &mut PgConnection) -> Result<Vec<ResourceRow>, OpError> {
-    Ok(sqlx::query_as(&format!("{RESOURCE_ROW} ORDER BY r.name")).fetch_all(c).await?)
+    Ok(sqlx::query_as(&format!("{RESOURCE_ROW} ORDER BY r.name"))
+        .fetch_all(c)
+        .await?)
 }
 
 /// The resource called `name`.
 pub(crate) async fn find(c: &mut PgConnection, name: &str) -> Result<Option<ResourceRow>, OpError> {
-    Ok(sqlx::query_as(&format!("{RESOURCE_ROW} WHERE r.name = $1")).bind(name).fetch_optional(c).await?)
+    Ok(sqlx::query_as(&format!("{RESOURCE_ROW} WHERE r.name = $1"))
+        .bind(name)
+        .fetch_optional(c)
+        .await?)
 }
 
 /// The hierarchy as the placement code reads it (`resc::RescNode`).
@@ -69,9 +77,11 @@ pub(crate) struct NodeRow {
 }
 
 pub(crate) async fn all_nodes(c: &mut PgConnection) -> Result<Vec<NodeRow>, OpError> {
-    Ok(sqlx::query_as("SELECT resource_id, name, kind, parent_id, mover_url, status FROM resources")
-        .fetch_all(c)
-        .await?)
+    Ok(sqlx::query_as(
+        "SELECT resource_id, name, kind, parent_id, mover_url, status FROM resources",
+    )
+    .fetch_all(c)
+    .await?)
 }
 
 /// Add an `up` resource with no parent.
@@ -108,7 +118,12 @@ pub(crate) enum Field {
 }
 
 /// Set one column of resource `id`.
-pub(crate) async fn set(c: &mut PgConnection, id: Uuid, field: Field, value: &str) -> Result<(), OpError> {
+pub(crate) async fn set(
+    c: &mut PgConnection,
+    id: Uuid,
+    field: Field,
+    value: &str,
+) -> Result<(), OpError> {
     let sql = match field {
         Field::Name => "UPDATE resources SET name = $1 WHERE resource_id = $2",
         Field::Kind => "UPDATE resources SET kind = $1 WHERE resource_id = $2",
@@ -121,30 +136,53 @@ pub(crate) async fn set(c: &mut PgConnection, id: Uuid, field: Field, value: &st
 }
 
 /// Whether another resource than `except` is called `name`.
-pub(crate) async fn name_taken(c: &mut PgConnection, name: &str, except: Uuid) -> Result<bool, OpError> {
-    Ok(sqlx::query_scalar::<_, Uuid>("SELECT resource_id FROM resources WHERE name = $1 AND resource_id <> $2")
-        .bind(name)
-        .bind(except)
-        .fetch_optional(c)
-        .await?
-        .is_some())
+pub(crate) async fn name_taken(
+    c: &mut PgConnection,
+    name: &str,
+    except: Uuid,
+) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar::<_, Uuid>(
+        "SELECT resource_id FROM resources WHERE name = $1 AND resource_id <> $2",
+    )
+    .bind(name)
+    .bind(except)
+    .fetch_optional(c)
+    .await?
+    .is_some())
 }
 
 pub(crate) async fn child_count(c: &mut PgConnection, id: Uuid) -> Result<i64, OpError> {
-    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE parent_id = $1").bind(id).fetch_one(c).await?)
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM resources WHERE parent_id = $1")
+            .bind(id)
+            .fetch_one(c)
+            .await?,
+    )
 }
 
 pub(crate) async fn replica_count(c: &mut PgConnection, id: Uuid) -> Result<i64, OpError> {
-    Ok(sqlx::query_scalar("SELECT COUNT(*) FROM replicas WHERE resource_id = $1").bind(id).fetch_one(c).await?)
+    Ok(
+        sqlx::query_scalar("SELECT COUNT(*) FROM replicas WHERE resource_id = $1")
+            .bind(id)
+            .fetch_one(c)
+            .await?,
+    )
 }
 
 pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
-    sqlx::query("DELETE FROM resources WHERE resource_id = $1").bind(id).execute(c).await?;
+    sqlx::query("DELETE FROM resources WHERE resource_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
 /// Attach `child` to `parent`, or detach it with `None`.
-pub(crate) async fn set_parent(c: &mut PgConnection, child: Uuid, parent: Option<Uuid>) -> Result<(), OpError> {
+pub(crate) async fn set_parent(
+    c: &mut PgConnection,
+    child: Uuid,
+    parent: Option<Uuid>,
+) -> Result<(), OpError> {
     sqlx::query("UPDATE resources SET parent_id = $1 WHERE resource_id = $2")
         .bind(parent)
         .bind(child)
@@ -154,9 +192,14 @@ pub(crate) async fn set_parent(c: &mut PgConnection, child: Uuid, parent: Option
 }
 
 /// The objects with a good replica on any of `leaves`.
-pub(crate) async fn objects_with_good_replicas(c: &mut PgConnection, leaves: &[Uuid]) -> Result<Vec<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT DISTINCT object_id FROM replicas WHERE resource_id = ANY($1) AND status = 'good'")
-        .bind(leaves)
-        .fetch_all(c)
-        .await?)
+pub(crate) async fn objects_with_good_replicas(
+    c: &mut PgConnection,
+    leaves: &[Uuid],
+) -> Result<Vec<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT DISTINCT object_id FROM replicas WHERE resource_id = ANY($1) AND status = 'good'",
+    )
+    .bind(leaves)
+    .fetch_all(c)
+    .await?)
 }

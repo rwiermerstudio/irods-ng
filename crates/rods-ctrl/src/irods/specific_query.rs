@@ -9,7 +9,6 @@ use crate::AppState;
 use super::packed::{write_reply, Decode, GenQueryOut, SpecificQueryInp};
 use super::*;
 
-
 /// The built-in specific queries: alias and the iRODS SQL they stand for (shown by `ls`).
 const BUILTIN: &[(&str, &str)] = &[
     ("ls", "select alias, sqlStr from R_SPECIFIC_QUERY"),
@@ -36,19 +35,33 @@ fn like(pattern: &str, s: &str) -> bool {
             Some((c, rest)) => s.first() == Some(c) && m(rest, &s[1..]),
         }
     }
-    m(&pattern.chars().collect::<Vec<_>>(), &s.chars().collect::<Vec<_>>())
+    m(
+        &pattern.chars().collect::<Vec<_>>(),
+        &s.chars().collect::<Vec<_>>(),
+    )
 }
 
-async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -> Result<Option<Vec<Vec<String>>>> {
+async fn run(
+    state: &AppState,
+    conn: &ConnState,
+    alias: &str,
+    args: &[String],
+) -> Result<Option<Vec<Vec<String>>>> {
     let pairs = |f: &dyn Fn(&str) -> bool| -> Vec<Vec<String>> {
-        BUILTIN.iter().filter(|(a, _)| f(a)).map(|(a, q)| vec![a.to_string(), q.to_string()]).collect()
+        BUILTIN
+            .iter()
+            .filter(|(a, _)| f(a))
+            .map(|(a, q)| vec![a.to_string(), q.to_string()])
+            .collect()
     };
     Ok(Some(match alias {
         "ls" => pairs(&|_| true),
         "lsl" | "listQueryByAliasLike" => pairs(&|a| like(&args[0], a)),
         "findQueryByAlias" => pairs(&|a| a == args[0]),
         "ShowCollAcls" => {
-            let Some(claims) = conn.claims.as_ref() else { return Ok(Some(Vec::new())) };
+            let Some(claims) = conn.claims.as_ref() else {
+                return Ok(Some(Vec::new()));
+            };
             let rows = crate::catalog::acls::collection_entries(
                 &mut *state.pool.acquire().await?,
                 &args[0],
@@ -74,12 +87,21 @@ async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -
     }))
 }
 
-async fn write_rows(stream: &mut IrodsStream, conn: &ConnState, rows: &[Vec<String>]) -> Result<()> {
+async fn write_rows(
+    stream: &mut IrodsStream,
+    conn: &ConnState,
+    rows: &[Vec<String>],
+) -> Result<()> {
     if rows.is_empty() {
         return super::genquery::write_genquery_no_rows(stream, conn).await;
     }
     let cols: Vec<i32> = (0..rows[0].len() as i32).collect();
-    let out = GenQueryOut { cols: &cols, rows, continue_inx: 0, total_row_count: rows.len() as i32 };
+    let out = GenQueryOut {
+        cols: &cols,
+        rows,
+        continue_inx: 0,
+        total_row_count: rows.len() as i32,
+    };
     write_reply(stream, conn, 0, &out).await
 }
 

@@ -79,7 +79,15 @@ async fn tree(c: &mut PgConnection) -> Tree {
     coll(c, "/tempZone/home/runX1/sub", Some(run_x1), owner).await;
     let file = obj(c, uml, "größe.txt", owner).await;
     obj(c, home, "top.dat", owner).await;
-    Tree { owner, home, run_1, run_x1, pct, uml, file }
+    Tree {
+        owner,
+        home,
+        run_1,
+        run_x1,
+        pct,
+        uml,
+        file,
+    }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -87,23 +95,47 @@ async fn collections_find_and_require(pool: PgPool) {
     let mut c = pool.acquire().await.unwrap();
     let t = tree(&mut c).await;
 
-    let home = collections::require(&mut c, &p("/tempZone/home")).await.unwrap();
+    let home = collections::require(&mut c, &p("/tempZone/home"))
+        .await
+        .unwrap();
     assert_eq!(home.id, t.home);
     assert_eq!(home.path.as_str(), "/tempZone/home");
     assert_eq!(home.owner_id, t.owner);
-    assert!(home.legacy_id.is_some(), "legacy_id comes from the sequence");
+    assert!(
+        home.legacy_id.is_some(),
+        "legacy_id comes from the sequence"
+    );
     assert!(!home.inherit);
 
-    assert_eq!(collections::find_id(&mut c, &p("/tempZone/home/ü")).await.unwrap(), Some(t.uml));
-    assert_eq!(collections::find_id_raw(&mut c, "/tempZone/home/50%").await.unwrap(), Some(t.pct));
-    assert!(collections::find(&mut c, &p("/tempZone/nope")).await.unwrap().is_none());
+    assert_eq!(
+        collections::find_id(&mut c, &p("/tempZone/home/ü"))
+            .await
+            .unwrap(),
+        Some(t.uml)
+    );
+    assert_eq!(
+        collections::find_id_raw(&mut c, "/tempZone/home/50%")
+            .await
+            .unwrap(),
+        Some(t.pct)
+    );
+    assert!(collections::find(&mut c, &p("/tempZone/nope"))
+        .await
+        .unwrap()
+        .is_none());
     assert!(matches!(
         collections::require(&mut c, &p("/tempZone/nope")).await,
         Err(crate::error::OpError::NotFound(_))
     ));
     let by_id = collections::by_id(&mut c, t.run_1).await.unwrap().unwrap();
     assert_eq!(by_id.parent_id, Some(t.home));
-    assert_eq!(collections::require(&mut c, &LogicalPath::root()).await.unwrap().parent_id, None);
+    assert_eq!(
+        collections::require(&mut c, &LogicalPath::root())
+            .await
+            .unwrap()
+            .parent_id,
+        None
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -115,7 +147,13 @@ async fn inherit_flag(pool: PgPool) {
         .execute(&mut *c)
         .await
         .unwrap();
-    assert!(collections::by_id(&mut c, t.run_1).await.unwrap().unwrap().inherit);
+    assert!(
+        collections::by_id(&mut c, t.run_1)
+            .await
+            .unwrap()
+            .unwrap()
+            .inherit
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -124,15 +162,30 @@ async fn descendants_use_an_escaped_prefix(pool: PgPool) {
     let t = tree(&mut c).await;
 
     // An unescaped `run_1/%` would also match `runX1/sub`.
-    let below_run_1 = collections::descendant_ids(&mut c, &p("/tempZone/home/run_1")).await.unwrap();
-    assert_eq!(below_run_1.len(), 1);
-    let sub: Uuid = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = '/tempZone/home/run_1/sub'")
-        .fetch_one(&mut *c)
+    let below_run_1 = collections::descendant_ids(&mut c, &p("/tempZone/home/run_1"))
         .await
         .unwrap();
+    assert_eq!(below_run_1.len(), 1);
+    let sub: Uuid = sqlx::query_scalar(
+        "SELECT collection_id FROM collections WHERE path = '/tempZone/home/run_1/sub'",
+    )
+    .fetch_one(&mut *c)
+    .await
+    .unwrap();
     assert_eq!(below_run_1, [sub]);
-    assert!(collections::descendant_ids(&mut c, &p("/tempZone/home/50%")).await.unwrap().is_empty());
-    assert_eq!(collections::descendant_ids(&mut c, &p("/tempZone/home/runX1")).await.unwrap().len(), 1);
+    assert!(
+        collections::descendant_ids(&mut c, &p("/tempZone/home/50%"))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        collections::descendant_ids(&mut c, &p("/tempZone/home/runX1"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
     let _ = (t.run_x1, t.pct);
 }
 
@@ -141,7 +194,10 @@ async fn has_children(pool: PgPool) {
     let mut c = pool.acquire().await.unwrap();
     let t = tree(&mut c).await;
     assert!(collections::has_children(&mut c, t.home).await.unwrap());
-    assert!(collections::has_children(&mut c, t.uml).await.unwrap(), "holds an object only");
+    assert!(
+        collections::has_children(&mut c, t.uml).await.unwrap(),
+        "holds an object only"
+    );
     assert!(!collections::has_children(&mut c, t.pct).await.unwrap());
 }
 
@@ -150,17 +206,40 @@ async fn objects_find(pool: PgPool) {
     let mut c = pool.acquire().await.unwrap();
     let t = tree(&mut c).await;
 
-    let o = objects::find(&mut c, t.uml, "größe.txt").await.unwrap().unwrap();
-    assert_eq!((o.id, o.coll_id, o.name.as_str()), (t.file, t.uml, "größe.txt"));
+    let o = objects::find(&mut c, t.uml, "größe.txt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (o.id, o.coll_id, o.name.as_str()),
+        (t.file, t.uml, "größe.txt")
+    );
     assert_eq!(o.data_type_name, "generic");
-    assert_eq!(objects::find_id(&mut c, t.uml, "größe.txt").await.unwrap(), Some(t.file));
-    assert!(objects::find(&mut c, t.uml, "nope").await.unwrap().is_none());
+    assert_eq!(
+        objects::find_id(&mut c, t.uml, "größe.txt").await.unwrap(),
+        Some(t.file)
+    );
+    assert!(objects::find(&mut c, t.uml, "nope")
+        .await
+        .unwrap()
+        .is_none());
 
-    let o = objects::require_by_path(&mut c, &p("/tempZone/home/ü/größe.txt")).await.unwrap();
+    let o = objects::require_by_path(&mut c, &p("/tempZone/home/ü/größe.txt"))
+        .await
+        .unwrap();
     assert_eq!(o.id, t.file);
-    assert!(objects::find_by_path(&mut c, &p("/tempZone/home/ü/nope")).await.unwrap().is_none());
-    assert!(objects::find_by_path(&mut c, &LogicalPath::root()).await.unwrap().is_none());
-    assert_eq!(objects::by_id(&mut c, t.file).await.unwrap().unwrap().name, "größe.txt");
+    assert!(objects::find_by_path(&mut c, &p("/tempZone/home/ü/nope"))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(objects::find_by_path(&mut c, &LogicalPath::root())
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        objects::by_id(&mut c, t.file).await.unwrap().unwrap().name,
+        "größe.txt"
+    );
 }
 
 #[sqlx::test(migrations = "../../migrations")]
@@ -172,7 +251,10 @@ async fn resolve_prefers_collections(pool: PgPool) {
         Some(Target::Collection(r)) => assert_eq!(r.id, t.home),
         other => panic!("{other:?}"),
     }
-    match resolve(&mut c, &p("/tempZone/home/ü/größe.txt")).await.unwrap() {
+    match resolve(&mut c, &p("/tempZone/home/ü/größe.txt"))
+        .await
+        .unwrap()
+    {
         Some(t2 @ Target::Object(_)) => {
             assert_eq!(t2.id(), t.file);
             assert_eq!(t2.kind_str(), "object");
@@ -180,7 +262,10 @@ async fn resolve_prefers_collections(pool: PgPool) {
         }
         other => panic!("{other:?}"),
     }
-    assert!(resolve(&mut c, &p("/tempZone/home/missing")).await.unwrap().is_none());
+    assert!(resolve(&mut c, &p("/tempZone/home/missing"))
+        .await
+        .unwrap()
+        .is_none());
 
     // A collection and an object with the same path: the collection wins.
     obj(&mut c, t.home, "run_1", t.owner).await;
@@ -203,9 +288,16 @@ async fn prune_outbox_drops_old_rows_only(pool: PgPool) {
         .unwrap();
     }
     let week = 7 * 24 * 3600;
-    assert_eq!(super::prune_outbox(&mut c, week, 1).await.unwrap(), 1, "batch of one");
+    assert_eq!(
+        super::prune_outbox(&mut c, week, 1).await.unwrap(),
+        1,
+        "batch of one"
+    );
     assert_eq!(super::prune_outbox(&mut c, week, 10).await.unwrap(), 1);
     assert_eq!(super::prune_outbox(&mut c, week, 10).await.unwrap(), 0);
-    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events").fetch_one(&mut *c).await.unwrap();
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events")
+        .fetch_one(&mut *c)
+        .await
+        .unwrap();
     assert_eq!(left, 1);
 }

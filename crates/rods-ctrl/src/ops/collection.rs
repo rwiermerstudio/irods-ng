@@ -60,9 +60,21 @@ pub(crate) async fn create(ctx: &OpCtx<'_>, req: CreateReq) -> Result<uuid::Uuid
         return Err(OpError::NotFound(chain[existing].to_string()));
     }
     match parent {
-        Some(pid) => require_permission(ctx, &mut tx, TargetKind::Collection, pid, PermissionLevel::CreateObject).await?,
+        Some(pid) => {
+            require_permission(
+                ctx,
+                &mut tx,
+                TargetKind::Collection,
+                pid,
+                PermissionLevel::CreateObject,
+            )
+            .await?
+        }
         None if !ctx.claims.is_admin => {
-            return Err(OpError::Denied(format!("only an admin can create {}", chain[0])));
+            return Err(OpError::Denied(format!(
+                "only an admin can create {}",
+                chain[0]
+            )));
         }
         None => {}
     }
@@ -108,12 +120,24 @@ pub(crate) async fn remove(ctx: &OpCtx<'_>, req: RemoveReq) -> Result<(), OpErro
 
     let mut c = ctx.state.pool.acquire().await?;
     let coll = collections::require(&mut c, &path).await?;
-    require_permission(ctx, &mut c, TargetKind::Collection, coll.id, PermissionLevel::DeleteObject).await?;
+    require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Collection,
+        coll.id,
+        PermissionLevel::DeleteObject,
+    )
+    .await?;
 
     let zone = &ctx.state.zone_name;
     let zone_root = LogicalPath::root().join(zone);
     let trash_root = unlink::trash_root(zone);
-    let protected = [zone_root.join("home"), zone_root, trash_root.join("home"), trash_root];
+    let protected = [
+        zone_root.join("home"),
+        zone_root,
+        trash_root.join("home"),
+        trash_root,
+    ];
     if protected.contains(&path) {
         return Err(OpError::Denied("cannot remove a zone collection".into()));
     }

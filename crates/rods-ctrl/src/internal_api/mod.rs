@@ -269,7 +269,11 @@ impl Msi {
     /// The typed call for `op`, or `None` for an op this server does not know. Params
     /// that are not a JSON object read as `{}`.
     pub(crate) fn parse(op: &str, params: serde_json::Value) -> Option<Msi> {
-        let params = if params.is_object() { params } else { serde_json::json!({}) };
+        let params = if params.is_object() {
+            params
+        } else {
+            serde_json::json!({})
+        };
         match serde_json::from_value(serde_json::json!({ "op": op, "params": params })) {
             Ok(m) => Some(m),
             Err(e) => {
@@ -312,7 +316,10 @@ pub async fn internal_msi(
     let Some(msi) = Msi::parse(&req.op, req.params) else {
         // A typo in the rule engine must not look like success.
         tracing::warn!(op = %req.op, "unknown internal msi op");
-        return reply(err::SYS_NOT_SUPPORTED, serde_json::json!({ "error": format!("unknown op: {:?}", req.op) }));
+        return reply(
+            err::SYS_NOT_SUPPORTED,
+            serde_json::json!({ "error": format!("unknown op: {:?}", req.op) }),
+        );
     };
     // The PEP depth of the rule that calls back (the rule engine sends it once nested).
     let depth = headers
@@ -323,7 +330,10 @@ pub async fn internal_msi(
     // Every operation below acts as `claims` (the rule's client user unless elevated) and
     // checks its permissions; a denial is err::CAT_NO_ACCESS_PERMISSION, as on iRODS.
     match PEP_DEPTH.scope(depth, dispatch(&state, &claims, msi)).await {
-        Err(ApiError(StatusCode::FORBIDDEN, msg)) => reply(err::CAT_NO_ACCESS_PERMISSION, serde_json::json!({ "error": msg })),
+        Err(ApiError(StatusCode::FORBIDDEN, msg)) => reply(
+            err::CAT_NO_ACCESS_PERMISSION,
+            serde_json::json!({ "error": msg }),
+        ),
         other => other,
     }
 }
@@ -364,11 +374,30 @@ mod tests {
     use serde_json::json;
 
     const OPS: &[&str] = &[
-        "get_obj_type", "obj_stat", "check_access", "set_acl", "mod_avu", "atomic_apply_metadata",
-        "coll_create", "rm_coll", "read_object", "write_object", "copy_object", "chksum_object",
-        "unlink_object", "rename", "sudo_group_add", "sudo_group_remove", "sudo_group_member_add",
-        "sudo_group_member_remove", "sudo_user_add", "sudo_user_remove", "vault_stat",
-        "vault_checksum", "vault_dir_list", "delay_exec",
+        "get_obj_type",
+        "obj_stat",
+        "check_access",
+        "set_acl",
+        "mod_avu",
+        "atomic_apply_metadata",
+        "coll_create",
+        "rm_coll",
+        "read_object",
+        "write_object",
+        "copy_object",
+        "chksum_object",
+        "unlink_object",
+        "rename",
+        "sudo_group_add",
+        "sudo_group_remove",
+        "sudo_group_member_add",
+        "sudo_group_member_remove",
+        "sudo_user_add",
+        "sudo_user_remove",
+        "vault_stat",
+        "vault_checksum",
+        "vault_dir_list",
+        "delay_exec",
     ];
 
     #[test]
@@ -379,26 +408,55 @@ mod tests {
         });
         for op in OPS {
             for params in [json!(null), json!({}), json!("text"), junk.clone()] {
-                assert!(Msi::parse(op, params.clone()).is_some(), "{op} with {params}");
+                assert!(
+                    Msi::parse(op, params.clone()).is_some(),
+                    "{op} with {params}"
+                );
             }
         }
         assert!(Msi::parse("no_such_op", json!({})).is_none());
-        assert!(Msi::parse("GetObjType", json!({})).is_none(), "op names are snake_case");
+        assert!(
+            Msi::parse("GetObjType", json!({})).is_none(),
+            "op names are snake_case"
+        );
     }
 
     #[test]
     fn params_take_their_defaults() {
-        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "path": "/z/a" })) else { panic!() };
+        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "path": "/z/a" })) else {
+            panic!()
+        };
         assert_eq!((p.path.as_str(), p.recursive), ("/z/a", true));
-        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "recursive": "no" })) else { panic!() };
+        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "recursive": "no" }))
+        else {
+            panic!()
+        };
         assert_eq!((p.path.as_str(), p.recursive), ("", true));
-        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "recursive": false })) else { panic!() };
+        let Some(Msi::CollCreate(p)) = Msi::parse("coll_create", json!({ "recursive": false }))
+        else {
+            panic!()
+        };
         assert!(!p.recursive);
-        let Some(Msi::ReadObject(p)) = Msi::parse("read_object", json!({ "offset": 5, "length": 9 })) else { panic!() };
+        let Some(Msi::ReadObject(p)) =
+            Msi::parse("read_object", json!({ "offset": 5, "length": 9 }))
+        else {
+            panic!()
+        };
         assert_eq!((p.offset, p.length), (5, Some(9)));
-        let Some(Msi::SetAcl(p)) = Msi::parse("set_acl", json!({ "permission": "own", "recursive": true })) else { panic!() };
-        assert_eq!((p.permission.as_str(), p.principal.as_str(), p.recursive), ("own", "", true));
-        let Some(Msi::AtomicApplyMetadata(p)) = Msi::parse("atomic_apply_metadata", json!({ "operations": [{}, 3] })) else { panic!() };
+        let Some(Msi::SetAcl(p)) =
+            Msi::parse("set_acl", json!({ "permission": "own", "recursive": true }))
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (p.permission.as_str(), p.principal.as_str(), p.recursive),
+            ("own", "", true)
+        );
+        let Some(Msi::AtomicApplyMetadata(p)) =
+            Msi::parse("atomic_apply_metadata", json!({ "operations": [{}, 3] }))
+        else {
+            panic!()
+        };
         assert_eq!(p.operations.len(), 2);
     }
 }

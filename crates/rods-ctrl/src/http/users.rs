@@ -1,9 +1,9 @@
 //! `/v1/auth/login` and `POST /v1/users`.
 
 use anyhow::Result;
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
 use chrono::Utc;
 use rods_core::{sign_payload, CreateUserRequest, LoginRequest, LoginResponse, SessionClaims};
 use uuid::Uuid;
@@ -64,8 +64,22 @@ pub(crate) async fn create_user(
     let pw_hash = crate::hash_password(&req.password)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let uid = Uuid::new_v4();
-    catalog::principals::insert_with_password(&mut c, uid, zone_id, &req.username, &req.kind, &pw_hash).await?;
-    native_pw::store(&mut c, state.native_pw_key.as_deref().map(|k| &**k), uid, &req.password).await?;
+    catalog::principals::insert_with_password(
+        &mut c,
+        uid,
+        zone_id,
+        &req.username,
+        &req.kind,
+        &pw_hash,
+    )
+    .await?;
+    native_pw::store(
+        &mut c,
+        state.native_pw_key.as_deref().map(|k| &**k),
+        uid,
+        &req.password,
+    )
+    .await?;
     drop(c);
 
     // Create home collection

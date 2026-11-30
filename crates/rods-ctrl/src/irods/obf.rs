@@ -56,7 +56,10 @@ fn strip_padding(pw: String) -> String {
     let len = pw.len();
     for i in 0..len {
         let pad = len - i;
-        if MAX_PASSWORD_LEN - 10 - i > 15 && pad == MAX_PASSWORD_LEN - 10 - i && PADDING.starts_with(&pw[i..]) {
+        if MAX_PASSWORD_LEN - 10 - i > 15
+            && pad == MAX_PASSWORD_LEN - 10 - i
+            && PADDING.starts_with(&pw[i..])
+        {
             return pw[..i].to_string();
         }
     }
@@ -84,7 +87,10 @@ pub fn decode_new_password_v2(obf: &str, auth_password: &str, signature: &str) -
 pub fn decode_new_password_v1(obf: &str, auth_password: &str) -> Option<String> {
     let key: Vec<u8> = auth_password.as_bytes().iter().take(100).copied().collect();
     let plain = unscramble(obf.as_bytes(), &key, false);
-    String::from_utf8(plain).ok().map(strip_padding).filter(|p| !p.is_empty())
+    String::from_utf8(plain)
+        .ok()
+        .map(strip_padding)
+        .filter(|p| !p.is_empty())
 }
 
 #[cfg(test)]

@@ -32,7 +32,10 @@ enum StreamIo {
 
 impl IrodsStream {
     pub fn plain(tcp: TcpStream) -> Self {
-        Self { io: StreamIo::Plain(tcp), last_reply: None }
+        Self {
+            io: StreamIo::Plain(tcp),
+            last_reply: None,
+        }
     }
 
     pub async fn upgrade_tls(self, acceptor: &TlsAcceptor) -> Result<Self> {
@@ -43,7 +46,10 @@ impl IrodsStream {
             }
             tls @ StreamIo::Tls(_) => tls,
         };
-        Ok(Self { io, last_reply: self.last_reply })
+        Ok(Self {
+            io,
+            last_reply: self.last_reply,
+        })
     }
 
     pub async fn downgrade_tls(self) -> Result<Self> {
@@ -60,7 +66,10 @@ impl IrodsStream {
             }
             plain @ StreamIo::Plain(_) => plain,
         };
-        Ok(Self { io, last_reply: self.last_reply })
+        Ok(Self {
+            io,
+            last_reply: self.last_reply,
+        })
     }
 
     /// Status (`intInfo`) of the last `RODS_API_REPLY` written since the previous call.
@@ -91,7 +100,8 @@ impl FrameSink for IrodsStream {
 async fn discard_tls_close_notify(tcp: &mut TcpStream) {
     loop {
         let mut hdr = [0u8; 5];
-        let peeked = tokio::time::timeout(std::time::Duration::from_millis(500), tcp.peek(&mut hdr)).await;
+        let peeked =
+            tokio::time::timeout(std::time::Duration::from_millis(500), tcp.peek(&mut hdr)).await;
         let Ok(Ok(n)) = peeked else { return };
         if n < 3 || !matches!(hdr[0], 0x15 | 0x17) || hdr[1] != 0x03 {
             return;
@@ -99,7 +109,13 @@ async fn discard_tls_close_notify(tcp: &mut TcpStream) {
         if n < 5 {
             // Header split across segments: wait for the rest.
             let mut full = [0u8; 5];
-            if tokio::time::timeout(std::time::Duration::from_millis(500), tcp.read_exact(&mut full)).await.is_err() {
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                tcp.read_exact(&mut full),
+            )
+            .await
+            .is_err()
+            {
                 return;
             }
             hdr = full;
@@ -274,7 +290,15 @@ pub async fn write_msg<S: FrameSink>(
     error_msg: &str,
     bs: &[u8],
 ) -> Result<()> {
-    write_msg_bytes(stream, msg_type, int_info, main_msg.as_bytes(), error_msg.as_bytes(), bs).await
+    write_msg_bytes(
+        stream,
+        msg_type,
+        int_info,
+        main_msg.as_bytes(),
+        error_msg.as_bytes(),
+        bs,
+    )
+    .await
 }
 
 pub async fn write_msg_bytes<S: FrameSink>(
@@ -403,12 +427,19 @@ impl XmlDoc {
                 Ok(Event::Empty(e)) => {
                     let parent = parent_of(&mut open);
                     seen += 1;
-                    leaves.push(XmlLeaf { tag: e.name().as_ref().to_string(), text: String::new(), parent });
+                    leaves.push(XmlLeaf {
+                        tag: e.name().as_ref().to_string(),
+                        text: String::new(),
+                        parent,
+                    });
                 }
                 Ok(Event::End(_)) => {
                     if let Some((tag, _, has_children, text)) = open.pop() {
                         if !has_children {
-                            let parent = open.last().map(|p| (p.0.clone(), p.1)).unwrap_or((String::new(), usize::MAX));
+                            let parent = open
+                                .last()
+                                .map(|p| (p.0.clone(), p.1))
+                                .unwrap_or((String::new(), usize::MAX));
                             leaves.push(XmlLeaf { tag, text, parent });
                         }
                     }
@@ -438,17 +469,26 @@ impl XmlDoc {
 
     /// The text of the first `<tag>`.
     pub fn tag(&self, tag: &str) -> Option<&str> {
-        self.leaves.iter().find(|l| l.tag == tag).map(|l| l.text.as_str())
+        self.leaves
+            .iter()
+            .find(|l| l.tag == tag)
+            .map(|l| l.text.as_str())
     }
 
     /// The text of every `<tag>`, in order.
     pub fn all(&self, tag: &str) -> Vec<&str> {
-        self.leaves.iter().filter(|l| l.tag == tag).map(|l| l.text.as_str()).collect()
+        self.leaves
+            .iter()
+            .filter(|l| l.tag == tag)
+            .map(|l| l.text.as_str())
+            .collect()
     }
 
     /// Every leaf as `(tag, text)`, in document order.
     pub fn leaves(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.leaves.iter().map(|l| (l.tag.as_str(), l.text.as_str()))
+        self.leaves
+            .iter()
+            .map(|l| (l.tag.as_str(), l.text.as_str()))
     }
 
     /// The first `<tag>` as a number (surrounding whitespace allowed).
@@ -475,7 +515,9 @@ impl XmlDoc {
             .map(|g| {
                 let keys = g.iter().filter(|l| l.tag == "keyWord");
                 let vals = g.iter().filter(|l| l.tag == "svalue");
-                keys.zip(vals).map(|(k, v)| (k.text.clone(), v.text.clone())).collect()
+                keys.zip(vals)
+                    .map(|(k, v)| (k.text.clone(), v.text.clone()))
+                    .collect()
             })
             .collect()
     }
@@ -487,17 +529,33 @@ impl XmlDoc {
 
     /// The first `<InxIvalPair_PI>`.
     pub fn inx_ival_pairs(&self) -> Option<Vec<(i32, i32)>> {
-        let Some(g) = self.groups("InxIvalPair_PI").into_iter().next() else { return Some(Vec::new()) };
-        let inx = g.iter().filter(|l| l.tag == "inx").map(|l| l.text.trim().parse().ok());
-        let val = g.iter().filter(|l| l.tag == "ivalue").map(|l| l.text.trim().parse().ok());
+        let Some(g) = self.groups("InxIvalPair_PI").into_iter().next() else {
+            return Some(Vec::new());
+        };
+        let inx = g
+            .iter()
+            .filter(|l| l.tag == "inx")
+            .map(|l| l.text.trim().parse().ok());
+        let val = g
+            .iter()
+            .filter(|l| l.tag == "ivalue")
+            .map(|l| l.text.trim().parse().ok());
         inx.zip(val).map(|(i, v)| Some((i?, v?))).collect()
     }
 
     /// The first `<InxValPair_PI>`.
     pub fn inx_val_pairs(&self) -> Option<Vec<(i32, String)>> {
-        let Some(g) = self.groups("InxValPair_PI").into_iter().next() else { return Some(Vec::new()) };
-        let inx = g.iter().filter(|l| l.tag == "inx").map(|l| l.text.trim().parse().ok());
-        let val = g.iter().filter(|l| l.tag == "svalue").map(|l| l.text.clone());
+        let Some(g) = self.groups("InxValPair_PI").into_iter().next() else {
+            return Some(Vec::new());
+        };
+        let inx = g
+            .iter()
+            .filter(|l| l.tag == "inx")
+            .map(|l| l.text.trim().parse().ok());
+        let val = g
+            .iter()
+            .filter(|l| l.tag == "svalue")
+            .map(|l| l.text.clone());
         inx.zip(val).map(|(i, v)| Some((i?, v))).collect()
     }
 }
@@ -588,7 +646,9 @@ mod tls_preamble_tests {
     #[tokio::test]
     async fn accepts_a_client_preamble() {
         let mut input = frame(b"<MsgHeader_PI><type>AES-256-CBC</type></MsgHeader_PI>");
-        input.extend(frame(b"<MsgHeader_PI><type>SHARED_SECRET</type><msgLen>32</msgLen></MsgHeader_PI>"));
+        input.extend(frame(
+            b"<MsgHeader_PI><type>SHARED_SECRET</type><msgLen>32</msgLen></MsgHeader_PI>",
+        ));
         input.extend([7u8; 32]);
         let mut rd = &input[..];
         read_tls_preamble(&mut rd).await.unwrap();
@@ -602,7 +662,11 @@ mod tls_preamble_tests {
         let cases: Vec<Vec<u8>> = vec![
             huge.to_vec(),
             [frame(b"<x/>"), huge.to_vec()].concat(),
-            [frame(b"<x/>"), frame(b"<MsgHeader_PI><msgLen>4294967280</msgLen></MsgHeader_PI>")].concat(),
+            [
+                frame(b"<x/>"),
+                frame(b"<MsgHeader_PI><msgLen>4294967280</msgLen></MsgHeader_PI>"),
+            ]
+            .concat(),
         ];
         for input in cases {
             let mut rd = &input[..];
@@ -629,7 +693,10 @@ mod xml_ref_tests {
     fn xml_tag_does_not_double_unescape() {
         let xml = "<a><b>&amp;lt;literal&amp;gt;</b></a>";
         assert_eq!(xml_tag(xml, "b").as_deref(), Some("&lt;literal&gt;"));
-        assert_eq!(XmlDoc::parse("<a><b>x &gt; y</b><b>&#10;</b></a>").all("b"), vec!["x > y", "\n"]);
+        assert_eq!(
+            XmlDoc::parse("<a><b>x &gt; y</b><b>&#10;</b></a>").all("b"),
+            vec!["x > y", "\n"]
+        );
     }
 }
 
@@ -640,7 +707,10 @@ mod xml_genquery_cond_tests {
     #[test]
     fn escaped_genquery_operators_survive() {
         let xml = "<InxValPair_PI><iiLen>1</iiLen><inx>203</inx><svalue>&lt;&gt; 'rodsgroup'</svalue></InxValPair_PI>";
-        assert_eq!(XmlDoc::parse(xml).inx_val_pairs(), Some(vec![(203, "<> 'rodsgroup'".to_string())]));
+        assert_eq!(
+            XmlDoc::parse(xml).inx_val_pairs(),
+            Some(vec![(203, "<> 'rodsgroup'".to_string())])
+        );
     }
 }
 
@@ -658,7 +728,11 @@ mod framing_tests {
     }
 
     impl AsyncWrite for CountingWriter {
-        fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, b: &[u8]) -> Poll<io::Result<usize>> {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            b: &[u8],
+        ) -> Poll<io::Result<usize>> {
             let me = self.get_mut();
             me.writes += 1;
             me.buf.extend_from_slice(b);
@@ -677,9 +751,16 @@ mod framing_tests {
     async fn roundtrip(bs_len: usize) -> (IrodsMsg, usize, Vec<u8>) {
         let bs: Vec<u8> = (0..bs_len).map(|i| (i % 251) as u8).collect();
         let mut w = CountingWriter::default();
-        write_msg(&mut w, "RODS_API_REPLY", bs_len as i32, "<a>1</a>", "<e/>", &bs)
-            .await
-            .unwrap();
+        write_msg(
+            &mut w,
+            "RODS_API_REPLY",
+            bs_len as i32,
+            "<a>1</a>",
+            "<e/>",
+            &bs,
+        )
+        .await
+        .unwrap();
         let mut r = &w.buf[..];
         let msg = read_msg(&mut r).await.unwrap().unwrap();
         assert!(r.is_empty(), "trailing bytes after frame");

@@ -52,13 +52,18 @@ pub(crate) enum OpError {
 
 impl OpError {
     pub(crate) fn irods(code: i32, msg: impl Into<String>) -> Self {
-        OpError::Irods { code, msg: msg.into() }
+        OpError::Irods {
+            code,
+            msg: msg.into(),
+        }
     }
 
     pub(crate) fn http_status(&self) -> StatusCode {
         match self {
             OpError::NotFound(_) => StatusCode::NOT_FOUND,
-            OpError::AlreadyExists(_) | OpError::NotEmpty | OpError::Conflict(_) => StatusCode::CONFLICT,
+            OpError::AlreadyExists(_) | OpError::NotEmpty | OpError::Conflict(_) => {
+                StatusCode::CONFLICT
+            }
             OpError::Denied(_) | OpError::Policy { .. } => StatusCode::FORBIDDEN,
             OpError::Unauthenticated => StatusCode::UNAUTHORIZED,
             OpError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -75,7 +80,9 @@ impl OpError {
         use code::*;
         match self {
             OpError::NotFound(_) => USER_FILE_DOES_NOT_EXIST,
-            OpError::AlreadyExists(_) | OpError::Conflict(_) => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
+            OpError::AlreadyExists(_) | OpError::Conflict(_) => {
+                CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
+            }
             OpError::Denied(_) => CAT_NO_ACCESS_PERMISSION,
             OpError::Unauthenticated => CAT_INVALID_AUTHENTICATION,
             OpError::Invalid(_) => CAT_INVALID_ARGUMENT,
@@ -116,13 +123,14 @@ impl OpError {
 fn status_for_irods_code(c: i32) -> StatusCode {
     use code::*;
     match c {
-        USER_FILE_DOES_NOT_EXIST | CAT_NO_ROWS_FOUND | CAT_INVALID_USER | SYS_RESC_DOES_NOT_EXIST => {
-            StatusCode::NOT_FOUND
-        }
+        USER_FILE_DOES_NOT_EXIST
+        | CAT_NO_ROWS_FOUND
+        | CAT_INVALID_USER
+        | SYS_RESC_DOES_NOT_EXIST => StatusCode::NOT_FOUND,
         CAT_NO_ACCESS_PERMISSION => StatusCode::FORBIDDEN,
-        CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME | OVERWRITE_WITHOUT_FORCE_FLAG | CAT_COLLECTION_NOT_EMPTY => {
-            StatusCode::CONFLICT
-        }
+        CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME
+        | OVERWRITE_WITHOUT_FORCE_FLAG
+        | CAT_COLLECTION_NOT_EMPTY => StatusCode::CONFLICT,
         CAT_INVALID_AUTHENTICATION => StatusCode::UNAUTHORIZED,
         SYS_INTERNAL_ERR => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
@@ -151,7 +159,11 @@ impl IntoResponse for OpError {
     fn into_response(self) -> Response {
         self.log_if_server_side();
         let status = self.http_status();
-        (status, Json(serde_json::json!({ "error": self.public_message() }))).into_response()
+        (
+            status,
+            Json(serde_json::json!({ "error": self.public_message() })),
+        )
+            .into_response()
     }
 }
 
@@ -161,7 +173,9 @@ impl From<ApiError> for OpError {
         match e.0 {
             StatusCode::NOT_FOUND => OpError::NotFound(e.1),
             StatusCode::CONFLICT => OpError::AlreadyExists(e.1),
-            StatusCode::FORBIDDEN => OpError::Denied(e.1.trim_start_matches("permission denied: ").to_string()),
+            StatusCode::FORBIDDEN => {
+                OpError::Denied(e.1.trim_start_matches("permission denied: ").to_string())
+            }
             StatusCode::UNAUTHORIZED => OpError::Unauthenticated,
             StatusCode::BAD_REQUEST => OpError::Invalid(e.1),
             StatusCode::PAYLOAD_TOO_LARGE => OpError::Quota(e.1),
@@ -194,11 +208,26 @@ mod tests {
             (OpError::Locked, 423, -406_000),
             (OpError::Quota("x".into()), 413, -110_000),
             (OpError::ChecksumMismatch, 422, -314_000),
-            (OpError::Policy { code: -1_234_000, reason: "no".into() }, 403, -1_234_000),
+            (
+                OpError::Policy {
+                    code: -1_234_000,
+                    reason: "no".into(),
+                },
+                403,
+                -1_234_000,
+            ),
             (OpError::Mover(anyhow::anyhow!("down")), 502, -154_000),
-            (OpError::irods(code::CAT_NO_ROWS_FOUND, "gone"), 404, -808_000),
+            (
+                OpError::irods(code::CAT_NO_ROWS_FOUND, "gone"),
+                404,
+                -808_000,
+            ),
             (OpError::irods(code::CAT_INVALID_USER, "who"), 404, -827_000),
-            (OpError::irods(code::OVERWRITE_WITHOUT_FORCE_FLAG, "exists"), 409, -312_000),
+            (
+                OpError::irods(code::OVERWRITE_WITHOUT_FORCE_FLAG, "exists"),
+                409,
+                -312_000,
+            ),
             (OpError::irods(-999_000, "other"), 400, -999_000),
             (OpError::Internal(anyhow::anyhow!("boom")), 500, -154_000),
             (OpError::from(sqlx::Error::PoolTimedOut), 500, -806_000),

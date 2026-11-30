@@ -8,7 +8,9 @@ use super::*;
 
 /// Map an iRODS API number to `(category, action, api_name, is_read)`.
 /// Returns `None` for low-level transport/chunk/handshake frames that should not flood audit logs.
-pub(super) fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'static str, bool)> {
+pub(super) fn classify_irods_api(
+    api_num: i32,
+) -> Option<(&'static str, &'static str, &'static str, bool)> {
     match api_num {
         AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
             Some(("auth", "auth.pam", "PAM_AUTH_REQUEST_AN", false))
@@ -22,7 +24,12 @@ pub(super) fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static
         DATA_OBJ_CLOSE_AN => Some(("data", "data.close", "DATA_OBJ_CLOSE_AN", false)),
         REPLICA_OPEN_APN => Some(("data", "data.open", "REPLICA_OPEN_APN", true)),
         TOUCH_APN => Some(("data", "data.touch", "TOUCH_APN", false)),
-        DATA_OBJECT_MODIFY_INFO_APN => Some(("data", "data.modify_info", "DATA_OBJECT_MODIFY_INFO_APN", false)),
+        DATA_OBJECT_MODIFY_INFO_APN => Some((
+            "data",
+            "data.modify_info",
+            "DATA_OBJECT_MODIFY_INFO_APN",
+            false,
+        )),
         GENQUERY2_AN => Some(("query", "query.genquery2", "GENQUERY2_AN", true)),
         SPECIFIC_QUERY_AN => Some(("query", "query.specific", "SPECIFIC_QUERY_AN", true)),
         TICKET_ADMIN_AN => Some(("ticket", "ticket.admin", "TICKET_ADMIN_AN", false)),
@@ -53,10 +60,16 @@ pub(super) fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static
 pub(super) fn extract_irods_target_hint(api_num: i32, xml: &str) -> AuditTarget {
     let d = XmlDoc::parse(xml);
     let field = |tag: &str| d.tag(tag).filter(|s| !s.is_empty()).map(str::to_string);
-    let mut target =
-        AuditTarget { logical_path: field("objPath").or_else(|| field("collName")), ..Default::default() };
+    let mut target = AuditTarget {
+        logical_path: field("objPath").or_else(|| field("collName")),
+        ..Default::default()
+    };
     let details: &[(&str, &str)] = match api_num {
-        GENERAL_ADMIN_AN => &[("arg0", "op"), ("arg1", "target_kind"), ("arg2", "target_name")],
+        GENERAL_ADMIN_AN => &[
+            ("arg0", "op"),
+            ("arg1", "target_kind"),
+            ("arg2", "target_name"),
+        ],
         MOD_AVU_METADATA_AN => {
             if let Some(p) = field("arg2") {
                 target.logical_path = Some(p);

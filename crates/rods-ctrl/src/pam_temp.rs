@@ -127,9 +127,13 @@ pub async fn verify(
     if response.len() != RESPONSE_LEN || principal.password_hash.is_none() {
         return Ok(None);
     }
-    let nonces = temp_passwords::live_nonces(&mut *pool.acquire().await?, principal.principal_id, MAX_CANDIDATES)
-        .await
-        .context("load PAM temporary passwords")?;
+    let nonces = temp_passwords::live_nonces(
+        &mut *pool.acquire().await?,
+        principal.principal_id,
+        MAX_CANDIDATES,
+    )
+    .await
+    .context("load PAM temporary passwords")?;
     // Returns the matching temporary password: it is the key the client uses to
     // obfuscate passwords it sends later in the session (iadmin moduser password).
     let mut matched = None;

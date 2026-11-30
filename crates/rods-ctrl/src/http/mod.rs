@@ -11,10 +11,13 @@ pub(crate) mod users;
 
 use avus::{add_avu, delete_avu, list_avus};
 use collections::{create_collection, list_collection};
-use objects::{delete_object, get_sysmeta, modify_sysmeta, move_path, register_object, restore_object_endpoint, restore_status_endpoint};
+use objects::{
+    delete_object, get_sysmeta, modify_sysmeta, move_path, register_object,
+    restore_object_endpoint, restore_status_endpoint,
+};
 use resources::{
-    add_child_to_resource, create_resource, delete_resource, list_resources, modify_resource, rebalance_resource,
-    remove_child_from_resource,
+    add_child_to_resource, create_resource, delete_resource, list_resources, modify_resource,
+    rebalance_resource, remove_child_from_resource,
 };
 use transfers::{complete_upload, copy_object_endpoint, initiate_download, initiate_upload};
 use users::{create_user, login};
@@ -29,7 +32,10 @@ use axum::response::Response;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use chrono::Utc;
-use rods_core::{AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget, ServerVersionInfo, AUDIT_SCHEMA_VERSION};
+use rods_core::{
+    AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
+    ServerVersionInfo, AUDIT_SCHEMA_VERSION,
+};
 use serde::Deserialize;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
@@ -43,9 +49,20 @@ pub(crate) async fn healthz() -> &'static str {
 }
 
 pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
-    let not_ready = |e: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("db not ready: {e}"));
-    let mut c = state.pool.acquire().await.map_err(|e| not_ready(e.to_string()))?;
-    crate::catalog::ping(&mut c).await.map_err(|e| not_ready(e.to_string()))?;
+    let not_ready = |e: String| {
+        ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("db not ready: {e}"),
+        )
+    };
+    let mut c = state
+        .pool
+        .acquire()
+        .await
+        .map_err(|e| not_ready(e.to_string()))?;
+    crate::catalog::ping(&mut c)
+        .await
+        .map_err(|e| not_ready(e.to_string()))?;
     Ok("ready")
 }
 
@@ -257,10 +274,7 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/resources/:name",
             patch(modify_resource).delete(delete_resource),
         )
-        .route(
-            "/v1/resources/:name/rebalance",
-            post(rebalance_resource),
-        )
+        .route("/v1/resources/:name/rebalance", post(rebalance_resource))
         .route("/v1/collections", post(create_collection))
         .route("/v1/collections/list", get(list_collection))
         .route("/v1/objects", delete(delete_object))
@@ -307,11 +321,15 @@ pub(crate) fn router(state: AppState) -> Router {
             patch(tickets::modify_ticket).delete(tickets::delete_ticket),
         )
         .route("/v1/admin/reload_peps", post(reload_peps_endpoint))
-        .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
+        .route(
+            "/v1/internal/genquery1",
+            post(internal_api::internal_genquery1),
+        )
         // msiDataObjCopy/msiDataObjWrite carry whole objects (base64) in the body.
         .route(
             "/v1/internal/msi",
-            post(internal_api::internal_msi).layer(axum::extract::DefaultBodyLimit::max(MSI_BODY_LIMIT)),
+            post(internal_api::internal_msi)
+                .layer(axum::extract::DefaultBodyLimit::max(MSI_BODY_LIMIT)),
         )
         // Object data goes to the mover, so no other public request carries more than
         // metadata, a query or a rule.
@@ -330,7 +348,10 @@ pub(crate) fn uds_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/v1/query", post(query::execute_query))
-        .route("/v1/internal/genquery1", post(internal_api::internal_genquery1))
+        .route(
+            "/v1/internal/genquery1",
+            post(internal_api::internal_genquery1),
+        )
         .route("/v1/internal/msi", post(internal_api::internal_msi))
         // msiDataObjCopy/msiDataObjWrite carry whole objects (base64) in
         // the body; axum's 2 MiB default would reject anything larger.

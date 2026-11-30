@@ -18,12 +18,12 @@ use opendal::{ErrorKind, Operator};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+#[cfg(test)]
+use super::parse_range_header;
 use super::{
     normalize_rel_key, BackendInfo, ObjectStream, ResponseRange, StorageBackend, StorageError,
     StorageResult, VaultStat, SUPPORTED_BACKENDS,
 };
-#[cfg(test)]
-use super::parse_range_header;
 use crate::glacier::{GlacierRestoreResult, GlacierStatus, S3GlacierClient};
 
 /// `with_context` for OpenDAL results that keeps an archived-object error recognisable.
@@ -60,7 +60,13 @@ impl OpenDalBackend {
         staging_dir: PathBuf,
         glacier: Option<Box<S3GlacierClient>>,
     ) -> Self {
-        OpenDalBackend { kind, root_display, op, staging_dir, glacier }
+        OpenDalBackend {
+            kind,
+            root_display,
+            op,
+            staging_dir,
+            glacier,
+        }
     }
 
     fn stage_path(&self, replica_id: Uuid) -> PathBuf {
@@ -81,7 +87,9 @@ impl StorageBackend for OpenDalBackend {
     }
 
     fn auto_restore_on_read(&self) -> bool {
-        self.glacier.as_ref().is_some_and(|g| g.auto_restore_on_read)
+        self.glacier
+            .as_ref()
+            .is_some_and(|g| g.auto_restore_on_read)
     }
 
     async fn restore_object(
@@ -199,7 +207,10 @@ impl StorageBackend for OpenDalBackend {
         const CHUNK: u64 = 256 * 1024;
         let op = &self.op;
         let key = normalize_rel_key(None, physical_path)?;
-        let meta = op.stat(&key).await.dal_context(|| format!("stat '{key}'"))?;
+        let meta = op
+            .stat(&key)
+            .await
+            .dal_context(|| format!("stat '{key}'"))?;
         let file_len = meta.content_length();
         if file_len == 0 {
             return Ok(ObjectStream::empty());
@@ -258,7 +269,10 @@ impl StorageBackend for OpenDalBackend {
     ) -> StorageResult<(StatusCode, Vec<u8>, Option<String>)> {
         let op = &self.op;
         let key = normalize_rel_key(None, physical_path)?;
-        let meta = op.stat(&key).await.dal_context(|| format!("stat '{key}'"))?;
+        let meta = op
+            .stat(&key)
+            .await
+            .dal_context(|| format!("stat '{key}'"))?;
         let file_len = meta.content_length();
         if file_len == 0 {
             return Ok((StatusCode::OK, Vec::new(), None));
@@ -273,7 +287,10 @@ impl StorageBackend for OpenDalBackend {
             let cr = format!("bytes {start}-{end}/{file_len}");
             Ok((StatusCode::PARTIAL_CONTENT, data.to_vec(), Some(cr)))
         } else {
-            let data = op.read(&key).await.dal_context(|| format!("read '{key}'"))?;
+            let data = op
+                .read(&key)
+                .await
+                .dal_context(|| format!("read '{key}'"))?;
             Ok((StatusCode::OK, data.to_vec(), None))
         }
     }

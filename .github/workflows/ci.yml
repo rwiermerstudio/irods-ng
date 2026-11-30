@@ -17,7 +17,7 @@ env:
 
 jobs:
   lint:
-    name: Lint (Rust clippy + Python syntax)
+    name: Lint (Rust fmt + clippy, Python syntax)
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
@@ -29,6 +29,9 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (run cargo fmt --all to fix)
+        run: cargo fmt --all --check
 
       - name: Run cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

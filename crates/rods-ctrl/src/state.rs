@@ -2,9 +2,9 @@
 //! handlers share.
 
 use anyhow::Result;
-use axum::Json;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use ed25519_dalek::{SigningKey, VerifyingKey};
 use rods_core::{verify_session, SessionClaims};
 use sqlx::PgPool;
@@ -69,9 +69,12 @@ pub(crate) fn normalize_path(path: &str) -> Result<String, ApiError> {
 
 pub(crate) fn split_logical_path(path: &str) -> Result<(String, String), ApiError> {
     let norm = normalize_path(path)?;
-    let (coll, name) = norm
-        .rsplit_once('/')
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "path must include collection".into()))?;
+    let (coll, name) = norm.rsplit_once('/').ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "path must include collection".into(),
+        )
+    })?;
     if coll.is_empty() || name.is_empty() {
         return Err(ApiError(
             StatusCode::BAD_REQUEST,

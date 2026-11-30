@@ -183,12 +183,16 @@ pub(crate) async fn schedule_delay_rule(
             "rule_body must not be empty".into(),
         ));
     }
-    let parsed_freq = parse_frequency(&req.frequency)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
+    let parsed_freq =
+        parse_frequency(&req.frequency).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
     let repeat_remaining = parsed_freq.as_ref().and_then(|f| f.repeat_remaining);
     let next_run_at = Utc::now() + chrono::Duration::seconds(req.delay_seconds.max(0));
     let rule_name = if req.rule_name.trim().is_empty() {
-        req.rule_body.lines().next().unwrap_or("delayed_rule").trim()
+        req.rule_body
+            .lines()
+            .next()
+            .unwrap_or("delayed_rule")
+            .trim()
     } else {
         req.rule_name.trim()
     };
@@ -209,7 +213,9 @@ pub(crate) async fn schedule_delay_rule(
         repeat_remaining,
     };
     let id = rules::insert_delayed(&mut c, &rule).await?;
-    let row = rules::get(&mut c, id).await?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
+    let row = rules::get(&mut c, id)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
 
     Ok(Json(row_to_delay_info(row)))
 }
@@ -247,7 +253,9 @@ pub(crate) async fn modify_delay_rule(
     }
 
     match req.field.trim().to_ascii_lowercase().as_str() {
-        "priority" => rules::set_field(&mut c, id, rules::Field::Priority, req.value.trim()).await?,
+        "priority" => {
+            rules::set_field(&mut c, id, rules::Field::Priority, req.value.trim()).await?
+        }
         "frequency" | "ef" => {
             let parsed =
                 parse_frequency(&req.value).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
@@ -255,12 +263,16 @@ pub(crate) async fn modify_delay_rule(
             rules::set_frequency(&mut c, id, req.value.trim(), rem).await?;
         }
         "delay_seconds" | "et" => {
-            let secs: i64 = req
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid delay_seconds".into()))?;
-            rules::reschedule(&mut c, id, Utc::now() + chrono::Duration::seconds(secs.max(0))).await?;
+            let secs: i64 =
+                req.value.trim().parse().map_err(|_| {
+                    ApiError(StatusCode::BAD_REQUEST, "invalid delay_seconds".into())
+                })?;
+            rules::reschedule(
+                &mut c,
+                id,
+                Utc::now() + chrono::Duration::seconds(secs.max(0)),
+            )
+            .await?;
         }
         "rule_body" => rules::set_field(&mut c, id, rules::Field::Body, &req.value).await?,
         "status" => rules::set_field(&mut c, id, rules::Field::Status, req.value.trim()).await?,
@@ -272,7 +284,9 @@ pub(crate) async fn modify_delay_rule(
         }
     }
 
-    let row = rules::get(&mut c, id).await?.ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
+    let row = rules::get(&mut c, id)
+        .await?
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("delay rule {id} not found")))?;
     Ok(Json(row_to_delay_info(row)))
 }
 
@@ -347,10 +361,11 @@ async fn process_due_rules(state: &AppState) -> anyhow::Result<()> {
         }
 
         // Resolve user claims (honoring client username per iRODS 5.1)
-        let (principal_id, is_admin) = match principals::find_user_any_zone(&mut c, &user_name).await? {
-            Some(p) => (p.principal_id, p.kind == "admin"),
-            None => (Uuid::nil(), false),
-        };
+        let (principal_id, is_admin) =
+            match principals::find_user_any_zone(&mut c, &user_name).await? {
+                Some(p) => (p.principal_id, p.kind == "admin"),
+                None => (Uuid::nil(), false),
+            };
 
         let now = Utc::now();
         let claims = SessionClaims {

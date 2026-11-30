@@ -143,7 +143,10 @@ mod tests {
             assert_eq!(level.canonical_name(), name);
             assert_eq!(level.to_string(), name);
             assert_eq!(PermissionLevel::parse(name), Ok(level));
-            assert_eq!(PermissionLevel::parse(&name.to_ascii_uppercase()), Ok(level));
+            assert_eq!(
+                PermissionLevel::parse(&name.to_ascii_uppercase()),
+                Ok(level)
+            );
         }
 
         assert_eq!(PermissionLevel::from_i16(999), None);
@@ -154,10 +157,22 @@ mod tests {
     fn aliases_and_invalid_names() {
         assert_eq!(PermissionLevel::parse("none"), Ok(PermissionLevel::Null));
         assert_eq!(PermissionLevel::parse("NONE"), Ok(PermissionLevel::Null));
-        assert_eq!(PermissionLevel::parse("read"), Ok(PermissionLevel::ReadObject));
-        assert_eq!(PermissionLevel::parse(" Read "), Ok(PermissionLevel::ReadObject));
-        assert_eq!(PermissionLevel::parse("write"), Ok(PermissionLevel::ModifyObject));
-        assert_eq!(PermissionLevel::parse("WRITE"), Ok(PermissionLevel::ModifyObject));
+        assert_eq!(
+            PermissionLevel::parse("read"),
+            Ok(PermissionLevel::ReadObject)
+        );
+        assert_eq!(
+            PermissionLevel::parse(" Read "),
+            Ok(PermissionLevel::ReadObject)
+        );
+        assert_eq!(
+            PermissionLevel::parse("write"),
+            Ok(PermissionLevel::ModifyObject)
+        );
+        assert_eq!(
+            PermissionLevel::parse("WRITE"),
+            Ok(PermissionLevel::ModifyObject)
+        );
         assert!(PermissionLevel::parse("superadmin").is_err());
         assert!(PermissionLevel::parse("").is_err());
     }

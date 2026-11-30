@@ -20,7 +20,9 @@ impl LogicalPath {
     /// and a trailing slash is dropped, as the wire handlers do today.
     pub(crate) fn parse(raw: &str) -> Result<Self, OpError> {
         if !raw.starts_with('/') {
-            return Err(OpError::Invalid(format!("logical path must be absolute: {raw:?}")));
+            return Err(OpError::Invalid(format!(
+                "logical path must be absolute: {raw:?}"
+            )));
         }
         if raw.contains('\0') {
             return Err(OpError::Invalid("logical path contains a NUL byte".into()));
@@ -28,7 +30,9 @@ impl LogicalPath {
         let mut out = String::with_capacity(raw.len());
         for seg in raw.split('/').filter(|s| !s.is_empty()) {
             if seg == "." || seg == ".." {
-                return Err(OpError::Invalid(format!("logical path contains {seg:?}: {raw:?}")));
+                return Err(OpError::Invalid(format!(
+                    "logical path contains {seg:?}: {raw:?}"
+                )));
             }
             out.push('/');
             out.push_str(seg);
@@ -160,7 +164,9 @@ impl std::str::FromStr for LogicalPath {
 /// Escape `\`, `%` and `_` so `s` matches only itself in a SQL `LIKE` pattern (the
 /// default escape character is the backslash). Collection names may contain `_` and `%`.
 pub(crate) fn like_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+    s.replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
 }
 
 #[cfg(test)]
@@ -210,9 +216,16 @@ mod tests {
     fn join_and_segments() {
         assert_eq!(LogicalPath::root().join("z").as_str(), "/z");
         assert_eq!(p("/z").join("home").as_str(), "/z/home");
-        assert_eq!(p("/z/home/x").segments().collect::<Vec<_>>(), ["z", "home", "x"]);
+        assert_eq!(
+            p("/z/home/x").segments().collect::<Vec<_>>(),
+            ["z", "home", "x"]
+        );
         assert_eq!(LogicalPath::root().segments().count(), 0);
-        let chain: Vec<String> = p("/a/b/c").ancestors_and_self().into_iter().map(|p| p.into_string()).collect();
+        let chain: Vec<String> = p("/a/b/c")
+            .ancestors_and_self()
+            .into_iter()
+            .map(|p| p.into_string())
+            .collect();
         assert_eq!(chain, ["/a", "/a/b", "/a/b/c"]);
     }
 

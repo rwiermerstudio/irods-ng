@@ -538,11 +538,8 @@ impl Compiler {
                     }
                     (_, ValueExpr::Literal(lit)) if left_ty.is_some() => {
                         let l = self.emit_value_expr(left, None)?;
-                        let r = self.emit_typed_literal(
-                            lit,
-                            left_ty.unwrap(),
-                            &value_expr_name(left),
-                        )?;
+                        let r =
+                            self.emit_typed_literal(lit, left_ty.unwrap(), &value_expr_name(left))?;
                         (l, r)
                     }
                     _ => (
@@ -774,13 +771,14 @@ impl Compiler {
                     }
                     Literal::Int(v) => *v as f64,
                     Literal::String(s) => {
-                        let parsed = s.trim().parse::<f64>().map_err(|_| {
-                            GenQueryError::InvalidLiteral {
-                                column: column_name.to_string(),
-                                expected: "double precision",
-                                value: s.clone(),
-                            }
-                        })?;
+                        let parsed =
+                            s.trim()
+                                .parse::<f64>()
+                                .map_err(|_| GenQueryError::InvalidLiteral {
+                                    column: column_name.to_string(),
+                                    expected: "double precision",
+                                    value: s.clone(),
+                                })?;
                         if !parsed.is_finite() {
                             return Err(GenQueryError::InvalidLiteral {
                                 column: column_name.to_string(),

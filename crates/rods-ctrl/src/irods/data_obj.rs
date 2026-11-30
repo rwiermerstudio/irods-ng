@@ -1,7 +1,7 @@
 //! Data object stat, streaming open/read/write/lseek/close, unlink, rename, truncate, chksum, copy.
-use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
+use rods_core::TargetKind;
 
 use crate::acl;
 use crate::irods_wire::{write_msg, IrodsStream};
@@ -9,7 +9,10 @@ use crate::mover;
 use crate::ops;
 use crate::AppState;
 
-use super::packed::{write_reply, DataObjCopyInp, DataObjInp, Decode, FileLseekOut, OpenedDataObjInp, RodsObjStat, StrOut};
+use super::packed::{
+    write_reply, DataObjCopyInp, DataObjInp, Decode, FileLseekOut, OpenedDataObjInp, RodsObjStat,
+    StrOut,
+};
 use super::replica_tokens;
 use super::*;
 
@@ -23,7 +26,11 @@ pub(super) async fn handle_obj_stat(
     use crate::error::OpError;
     let ctx = conn.op_ctx(state)?;
     let raw = DataObjInp::decode(conn, xml, raw_bytes)?.obj_path;
-    let raw = if raw.trim_end_matches('/').is_empty() { "/" } else { raw.as_str() };
+    let raw = if raw.trim_end_matches('/').is_empty() {
+        "/"
+    } else {
+        raw.as_str()
+    };
     let Ok(path) = crate::path::LogicalPath::parse(raw) else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
@@ -52,7 +59,11 @@ pub(super) async fn handle_obj_stat(
         },
         Err(e) => return Err(e.into()),
     };
-    let obj_type = if s.kind == TargetKind::Collection { COLL_OBJ_T } else { DATA_OBJ_T };
+    let obj_type = if s.kind == TargetKind::Collection {
+        COLL_OBJ_T
+    } else {
+        DATA_OBJ_T
+    };
     let r = &s.row;
     let stat = RodsObjStat {
         size: r.size,
@@ -65,8 +76,7 @@ pub(super) async fn handle_obj_stat(
         mtime: r.mtime,
     };
     // Like rsObjStat, the status is the object type (itrim relies on it).
-    write_reply(stream, conn, obj_type, &stat)
-        .await
+    write_reply(stream, conn, obj_type, &stat).await
 }
 
 pub(super) async fn handle_data_obj_open(
@@ -78,7 +88,15 @@ pub(super) async fn handle_data_obj_open(
     raw_bytes: &[u8],
 ) -> Result<()> {
     let inp = DataObjInp::decode(conn, xml, raw_bytes)?;
-    let fd = open_data_obj(state, conn, is_create, &inp.obj_path, inp.open_flags, &inp.kvp).await?;
+    let fd = open_data_obj(
+        state,
+        conn,
+        is_create,
+        &inp.obj_path,
+        inp.open_flags,
+        &inp.kvp,
+    )
+    .await?;
     write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await
 }
 
@@ -100,7 +118,10 @@ pub(super) async fn open_data_obj(
         Err(e) => return Err(e.into()),
     };
     let path = path.to_string();
-    let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
+    let resc_hint = kvp
+        .get("destRescName")
+        .or_else(|| kvp.get("rescName"))
+        .map(|s| s.as_str());
     let writable = is_create || (open_flags & O_ACCMODE) != 0 || (open_flags & O_CREAT) != 0;
     let is_creating = is_create || (open_flags & O_CREAT) != 0;
 
@@ -113,7 +134,13 @@ pub(super) async fn open_data_obj(
     let token_replica = match token_replica {
         None => None,
         Some(Ok(rid)) => Some(rid),
-        Some(Err(())) => return Err(IrodsError::new(SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token").into()),
+        Some(Err(())) => {
+            return Err(IrodsError::new(
+                SYS_REPLICA_ACCESS_TOKEN_INVALID,
+                "unknown or expired replica token",
+            )
+            .into())
+        }
     };
     let secondary = token_replica.is_some();
 
@@ -127,7 +154,13 @@ pub(super) async fn open_data_obj(
         let mut scope = conn.pep_scope();
         scope.cond_input = kvp.clone();
         let ticket = conn.ticket.clone();
-        let ctx = crate::ctx::OpCtx::from_wire(state, &claims, conn.native_prot, scope, ticket.as_deref());
+        let ctx = crate::ctx::OpCtx::from_wire(
+            state,
+            &claims,
+            conn.native_prot,
+            scope,
+            ticket.as_deref(),
+        );
         let req = ops::write::WriteReq {
             path: lpath,
             purpose: ops::write::Purpose::Write,
@@ -174,7 +207,11 @@ pub(super) async fn open_data_obj(
         if let crate::pep::PepDecision::Deny { code, reason } = state
             .pep
             .check_pre(
-                if is_creating { crate::pep::PepId::ApiDataObjCreatePre } else { crate::pep::PepId::AcPreprocForDataObjOpen },
+                if is_creating {
+                    crate::pep::PepId::ApiDataObjCreatePre
+                } else {
+                    crate::pep::PepId::AcPreprocForDataObjOpen
+                },
                 0,
                 || {
                     let mut ctx = conn.base_pep_ctx(state);
@@ -196,17 +233,27 @@ pub(super) async fn open_data_obj(
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
-    let Some(coll_id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, coll_path)
-    .await?
+    let Some(coll_id) =
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, coll_path)
+            .await?
     else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
-    let existing =
-        crate::catalog::replicas::open_target(&mut *state.pool.acquire().await?, coll_id, obj_name, token_replica).await?;
+    let existing = crate::catalog::replicas::open_target(
+        &mut *state.pool.acquire().await?,
+        coll_id,
+        obj_name,
+        token_replica,
+    )
+    .await?;
     let Some(row) = existing else {
         if secondary {
-            return Err(IrodsError::new(SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object").into());
+            return Err(IrodsError::new(
+                SYS_REPLICA_ACCESS_TOKEN_INVALID,
+                "replica token does not match this object",
+            )
+            .into());
         }
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
@@ -215,8 +262,18 @@ pub(super) async fn open_data_obj(
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
 
-    let crate::catalog::replicas::OpenTarget { object_id, replica_id, physical_path, mover_url, size_bytes: existing_size } = row;
-    let req_perm = if writable { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
+    let crate::catalog::replicas::OpenTarget {
+        object_id,
+        replica_id,
+        physical_path,
+        mover_url,
+        size_bytes: existing_size,
+    } = row;
+    let req_perm = if writable {
+        PermissionLevel::ModifyObject
+    } else {
+        PermissionLevel::ReadObject
+    };
     if !claims.is_admin
         && acl::effective_permission(&state.pool, &claims, TargetKind::Object, object_id)
             .await
@@ -327,7 +384,11 @@ pub(super) async fn read_fd(
     };
     let slice = match prefetched {
         Some(r) => r,
-        None => state.mover.read_range(&loc, f.offset, want).await.map_err(|e| format!("{e:#}")),
+        None => state
+            .mover
+            .read_range(&loc, f.offset, want)
+            .await
+            .map_err(|e| format!("{e:#}")),
     };
     let slice = match slice {
         Ok(b) => b,
@@ -340,7 +401,12 @@ pub(super) async fn read_fd(
     // Writable descriptors can change under a prefetch; only read-only ones read ahead.
     if !f.writable && slice.len() as u64 == want && f.offset < f.size {
         let next = (len as u64).min(f.size - f.offset);
-        f.read_ahead = Some(fd_io::ReadAhead::start(state.mover.clone(), loc, f.offset, next));
+        f.read_ahead = Some(fd_io::ReadAhead::start(
+            state.mover.clone(),
+            loc,
+            f.offset,
+            next,
+        ));
     }
     Ok(slice)
 }
@@ -363,7 +429,12 @@ pub(super) async fn handle_data_obj_write(
 
 /// Write `bs` at the descriptor's offset. Returns the byte count or an iRODS error code.
 /// The chunk is queued for the mover (see `fd_io`); a failure shows up on a later call.
-pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs: bytes::Bytes) -> Result<i32> {
+pub(super) async fn write_fd(
+    state: &AppState,
+    conn: &mut ConnState,
+    fd: i32,
+    bs: bytes::Bytes,
+) -> Result<i32> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
         return Ok(SYS_INTERNAL_ERR);
     };
@@ -376,7 +447,9 @@ pub(super) async fn write_fd(state: &AppState, conn: &mut ConnState, fd: i32, bs
     if !bs.is_empty() {
         let n = bs.len() as u64;
         let loc = f.loc();
-        let wb = f.write_behind.get_or_insert_with(|| fd_io::WriteBehind::new(state.mover.clone(), loc));
+        let wb = f
+            .write_behind
+            .get_or_insert_with(|| fd_io::WriteBehind::new(state.mover.clone(), loc));
         if wb.queue(f.offset, bs).await.is_err() {
             crate::best_effort::log_and_continue(flush_writes(f).await, "flush after failed write");
             return Ok(SYS_INTERNAL_ERR);
@@ -474,7 +547,13 @@ pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i
     };
     let claims = require_auth(conn)?.clone();
     let ticket = conn.ticket.clone();
-    let ctx = crate::ctx::OpCtx::from_wire(state, &claims, conn.native_prot, conn.pep_scope(), ticket.as_deref());
+    let ctx = crate::ctx::OpCtx::from_wire(
+        state,
+        &claims,
+        conn.native_prot,
+        conn.pep_scope(),
+        ticket.as_deref(),
+    );
     match ops::write::commit(&ctx, h, &written, f.verify_chksum.as_deref()).await {
         Ok(_) => Ok(0),
         Err(crate::error::OpError::ChecksumMismatch) => Ok(USER_CHKSUM_MISMATCH),
@@ -489,13 +568,23 @@ pub(super) async fn handle_data_obj_unlink(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let DataObjInp { obj_path: path, kvp, .. } = DataObjInp::decode(conn, xml, raw_bytes)?;
+    let DataObjInp {
+        obj_path: path,
+        kvp,
+        ..
+    } = DataObjInp::decode(conn, xml, raw_bytes)?;
     use crate::ops::unlink::{unlink, UnlinkMode, UnlinkReq};
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&path)?;
     // Without -f the object goes to the trash; in the trash (irmtrash) it is deleted.
-    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"].iter().any(|k| kvp.contains_key(*k));
-    let mode = if purge { UnlinkMode::Purge } else { UnlinkMode::Trash };
+    let purge = ["forceFlag", "irodsRmTrash", "irodsAdminRmTrash"]
+        .iter()
+        .any(|k| kvp.contains_key(*k));
+    let mode = if purge {
+        UnlinkMode::Purge
+    } else {
+        UnlinkMode::Trash
+    };
     unlink(&ctx, UnlinkReq { path, mode }).await?;
     write_api_ok(stream, conn).await?;
     Ok(())
@@ -508,7 +597,10 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let DataObjCopyInp { src: src_owned, dst: dst_owned } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
+    let DataObjCopyInp {
+        src: src_owned,
+        dst: dst_owned,
+    } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
     let ctx = conn.op_ctx(state)?;
     let src = crate::path::LogicalPath::parse(&src_owned)?;
     let dst = crate::path::LogicalPath::parse(&dst_owned)?;
@@ -543,7 +635,11 @@ pub(super) async fn handle_data_obj_chksum(
     raw: &[u8],
 ) -> Result<()> {
     let ctx = conn.op_ctx(state)?;
-    let DataObjInp { obj_path: path, kvp, .. } = DataObjInp::decode(conn, xml, raw)?;
+    let DataObjInp {
+        obj_path: path,
+        kvp,
+        ..
+    } = DataObjInp::decode(conn, xml, raw)?;
     let Ok(path) = crate::path::LogicalPath::parse(&path) else {
         return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
@@ -565,18 +661,29 @@ pub(super) async fn handle_data_obj_copy(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let DataObjCopyInp { src: src_owned, dst: dst_owned } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
+    let DataObjCopyInp {
+        src: src_owned,
+        dst: dst_owned,
+    } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
     if src_owned.is_empty() || dst_owned.is_empty() {
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
-    let (Ok(src), Ok(dst)) = (crate::path::LogicalPath::parse(&src_owned), crate::path::LogicalPath::parse(&dst_owned))
-    else {
+    let (Ok(src), Ok(dst)) = (
+        crate::path::LogicalPath::parse(&src_owned),
+        crate::path::LogicalPath::parse(&dst_owned),
+    ) else {
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let ctx = conn.op_ctx(state)?;
     // DATA_OBJ_COPY has always ignored `destRescName`: a new destination goes to the
     // default resource.
-    let req = ops::copy::CopyReq { src, dst, resource: None, force: true, parents: false };
+    let req = ops::copy::CopyReq {
+        src,
+        dst,
+        resource: None,
+        force: true,
+        parents: false,
+    };
     ops::copy::copy(&ctx, req).await?;
     write_api_ok(stream, conn).await?;
     Ok(())

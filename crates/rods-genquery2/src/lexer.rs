@@ -240,51 +240,87 @@ pub fn tokenize(input: &str) -> Result<Vec<Token>, GenQueryError> {
         match b {
             b'(' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::LParen, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::LParen,
+                    pos: start,
+                });
             }
             b')' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::RParen, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::RParen,
+                    pos: start,
+                });
             }
             b',' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::Comma, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::Comma,
+                    pos: start,
+                });
             }
             b'*' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::Star, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::Star,
+                    pos: start,
+                });
             }
             b'-' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::Minus, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::Minus,
+                    pos: start,
+                });
             }
             b'=' => {
                 i += 1;
-                tokens.push(Token { kind: TokenKind::Eq, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::Eq,
+                    pos: start,
+                });
             }
             b'!' if i + 1 < len && bytes[i + 1] == b'=' => {
                 i += 2;
-                tokens.push(Token { kind: TokenKind::Ne, pos: start });
+                tokens.push(Token {
+                    kind: TokenKind::Ne,
+                    pos: start,
+                });
             }
             b'<' => {
                 if i + 1 < len && bytes[i + 1] == b'=' {
                     i += 2;
-                    tokens.push(Token { kind: TokenKind::Le, pos: start });
+                    tokens.push(Token {
+                        kind: TokenKind::Le,
+                        pos: start,
+                    });
                 } else if i + 1 < len && bytes[i + 1] == b'>' {
                     i += 2;
-                    tokens.push(Token { kind: TokenKind::Ne, pos: start });
+                    tokens.push(Token {
+                        kind: TokenKind::Ne,
+                        pos: start,
+                    });
                 } else {
                     i += 1;
-                    tokens.push(Token { kind: TokenKind::Lt, pos: start });
+                    tokens.push(Token {
+                        kind: TokenKind::Lt,
+                        pos: start,
+                    });
                 }
             }
             b'>' => {
                 if i + 1 < len && bytes[i + 1] == b'=' {
                     i += 2;
-                    tokens.push(Token { kind: TokenKind::Ge, pos: start });
+                    tokens.push(Token {
+                        kind: TokenKind::Ge,
+                        pos: start,
+                    });
                 } else {
                     i += 1;
-                    tokens.push(Token { kind: TokenKind::Gt, pos: start });
+                    tokens.push(Token {
+                        kind: TokenKind::Gt,
+                        pos: start,
+                    });
                 }
             }
             _ => {

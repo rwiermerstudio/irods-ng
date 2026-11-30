@@ -40,13 +40,24 @@ pub(crate) struct UnlinkReq {
 /// portal check for it.
 pub(crate) async fn unlink(ctx: &OpCtx<'_>, req: UnlinkReq) -> Result<(), OpError> {
     let path = req.path;
-    ctx.pre(PepId::AcDataDeletePolicy, |p| p.obj_path = path.to_string()).await?;
+    ctx.pre(PepId::AcDataDeletePolicy, |p| p.obj_path = path.to_string())
+        .await?;
 
     let mut c = ctx.state.pool.acquire().await?;
     let Some(obj) = objects::find_by_path(&mut c, &path).await? else {
-        return Err(OpError::irods(crate::error::code::CAT_NO_ROWS_FOUND, format!("no data object {path}")));
+        return Err(OpError::irods(
+            crate::error::code::CAT_NO_ROWS_FOUND,
+            format!("no data object {path}"),
+        ));
     };
-    super::require_permission(ctx, &mut c, TargetKind::Object, obj.id, PermissionLevel::DeleteObject).await?;
+    super::require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Object,
+        obj.id,
+        PermissionLevel::DeleteObject,
+    )
+    .await?;
     if replicas::is_locked(&mut c, obj.id).await? {
         return Err(OpError::Locked);
     }
@@ -65,7 +76,8 @@ pub(crate) async fn unlink(ctx: &OpCtx<'_>, req: UnlinkReq) -> Result<(), OpErro
     }
     if let Some(coll) = path.parent() {
         crate::best_effort::log_and_continue(
-            crate::quota::record_logical_quota_delta(&ctx.state.pool, coll.as_str(), -1, -size).await,
+            crate::quota::record_logical_quota_delta(&ctx.state.pool, coll.as_str(), -1, -size)
+                .await,
             "logical quota counter update",
         );
     }
@@ -119,7 +131,9 @@ async fn trash_destination(
     let zone = &ctx.state.zone_name;
     let user = &ctx.claims.username;
     let dst = trash_path(zone, user, path);
-    let (dst_parent, dst_name) = dst.split().ok_or_else(|| OpError::Invalid("cannot trash /".into()))?;
+    let (dst_parent, dst_name) = dst
+        .split()
+        .ok_or_else(|| OpError::Invalid("cannot trash /".into()))?;
     let pid = collections::ensure_chain(c, &dst_parent, ctx.claims.principal_id).await?;
     let parent = collections::by_id(c, pid)
         .await?
@@ -134,7 +148,11 @@ async fn trash_destination(
 }
 
 /// Move a data object into the caller's trash.
-pub(crate) async fn trash_object(ctx: &OpCtx<'_>, object_id: Uuid, path: &LogicalPath) -> Result<(), OpError> {
+pub(crate) async fn trash_object(
+    ctx: &OpCtx<'_>,
+    object_id: Uuid,
+    path: &LogicalPath,
+) -> Result<(), OpError> {
     let mut tx = ctx.state.pool.begin().await?;
     let (parent, name) = trash_destination(ctx, &mut tx, path).await?;
     objects::move_to(&mut tx, object_id, parent.id, &name).await?;
@@ -146,7 +164,14 @@ pub(crate) async fn trash_object(ctx: &OpCtx<'_>, object_id: Uuid, path: &Logica
 pub(crate) async fn trash_collection(ctx: &OpCtx<'_>, coll: &CollRow) -> Result<(), OpError> {
     let mut tx = ctx.state.pool.begin().await?;
     let (parent, name) = trash_destination(ctx, &mut tx, &coll.path).await?;
-    collections::move_subtree(&mut tx, coll.id, &coll.path, &parent.path.join(&name), parent.id).await?;
+    collections::move_subtree(
+        &mut tx,
+        coll.id,
+        &coll.path,
+        &parent.path.join(&name),
+        parent.id,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -155,14 +180,22 @@ pub(crate) async fn trash_collection(ctx: &OpCtx<'_>, coll: &CollRow) -> Result<
 /// behind is an orphan, not an error).
 async fn delete_files(ctx: &OpCtx<'_>, files: Vec<ReplicaFile>) {
     for f in files {
-        let loc = ReplicaLoc { replica_id: f.replica_id, physical_path: f.physical_path, mover_url: f.mover_url };
+        let loc = ReplicaLoc {
+            replica_id: f.replica_id,
+            physical_path: f.physical_path,
+            mover_url: f.mover_url,
+        };
         mover::delete_quietly(&*ctx.state.mover, &loc).await;
     }
 }
 
 /// Permanently delete a collection subtree: data objects, collections, then the replica
 /// files. With `keep_root` the collection itself stays (`irmtrash` on the trash home).
-pub(crate) async fn purge_collection(ctx: &OpCtx<'_>, coll: &CollRow, keep_root: bool) -> Result<(), OpError> {
+pub(crate) async fn purge_collection(
+    ctx: &OpCtx<'_>,
+    coll: &CollRow,
+    keep_root: bool,
+) -> Result<(), OpError> {
     let mut tx = ctx.state.pool.begin().await?;
     let files = replicas::files_in_subtree(&mut tx, coll.id, &coll.path).await?;
     collections::delete_subtree(&mut tx, coll.id, &coll.path, keep_root).await?;
@@ -191,11 +224,26 @@ mod tests {
 
     #[test]
     fn trash_paths_follow_irods() {
-        assert_eq!(trash_path("z", "u", &p("/z/home/u/a/b.txt")), p("/z/trash/home/u/a/b.txt"));
-        assert_eq!(trash_path("z", "u", &p("/z/home/grp/x")), p("/z/trash/home/u/grp/x"));
-        assert_eq!(trash_path("z", "u", &p("/z/home/u")), p("/z/trash/home/u/u"));
-        assert_eq!(trash_path("z", "u", &p("/z/other/x")), p("/z/trash/home/u/other/x"));
-        assert_eq!(trash_path("z", "u", &p("/z/home/uu/x")), p("/z/trash/home/u/uu/x"));
+        assert_eq!(
+            trash_path("z", "u", &p("/z/home/u/a/b.txt")),
+            p("/z/trash/home/u/a/b.txt")
+        );
+        assert_eq!(
+            trash_path("z", "u", &p("/z/home/grp/x")),
+            p("/z/trash/home/u/grp/x")
+        );
+        assert_eq!(
+            trash_path("z", "u", &p("/z/home/u")),
+            p("/z/trash/home/u/u")
+        );
+        assert_eq!(
+            trash_path("z", "u", &p("/z/other/x")),
+            p("/z/trash/home/u/other/x")
+        );
+        assert_eq!(
+            trash_path("z", "u", &p("/z/home/uu/x")),
+            p("/z/trash/home/u/uu/x")
+        );
         assert!(is_in_trash("z", &p("/z/trash/home/u/a")));
         assert!(!is_in_trash("z", &p("/z/trash")));
         assert!(!is_in_trash("z", &p("/z/trashcan/a")));

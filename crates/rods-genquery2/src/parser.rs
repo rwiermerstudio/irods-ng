@@ -236,7 +236,10 @@ impl<'a> Parser<'a> {
         self.parse_select_expr_inner(true)
     }
 
-    fn parse_select_expr_inner(&mut self, allow_aggregate: bool) -> Result<SelectExpr, GenQueryError> {
+    fn parse_select_expr_inner(
+        &mut self,
+        allow_aggregate: bool,
+    ) -> Result<SelectExpr, GenQueryError> {
         match &self.peek().kind {
             TokenKind::Count
             | TokenKind::Sum
@@ -278,7 +281,10 @@ impl<'a> Parser<'a> {
             }
             _ => Err(GenQueryError::ParseError {
                 pos: self.peek().pos,
-                message: format!("unexpected token in SELECT expression: {:?}", self.peek().kind),
+                message: format!(
+                    "unexpected token in SELECT expression: {:?}",
+                    self.peek().kind
+                ),
             }),
         }
     }
@@ -582,7 +588,10 @@ impl<'a> Parser<'a> {
             | TokenKind::False => Ok(ValueExpr::Literal(self.parse_literal()?)),
             _ => Err(GenQueryError::ParseError {
                 pos: self.peek().pos,
-                message: format!("expected column, literal, or CAST, found {:?}", self.peek().kind),
+                message: format!(
+                    "expected column, literal, or CAST, found {:?}",
+                    self.peek().kind
+                ),
             }),
         }
     }

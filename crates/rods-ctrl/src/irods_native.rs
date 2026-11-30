@@ -17,7 +17,9 @@ pub struct NativeBuf {
 
 impl NativeBuf {
     pub fn new() -> Self {
-        Self { data: Vec::with_capacity(256) }
+        Self {
+            data: Vec::with_capacity(256),
+        }
     }
 
     pub fn put_i32(&mut self, v: i32) {
@@ -143,7 +145,11 @@ impl<'a> NativeReader<'a> {
 
     pub fn skip_opt_spec_coll(&mut self) {
         let null_bytes = NULL_PTR_PACK_STR.as_bytes();
-        if self.data.get(self.pos..).is_some_and(|rest| rest.starts_with(null_bytes)) {
+        if self
+            .data
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(null_bytes))
+        {
             let _ = self.get_cstr();
             return;
         }
@@ -159,7 +165,11 @@ impl<'a> NativeReader<'a> {
 
     pub fn skip_null_ptr_if_present(&mut self) -> bool {
         let null_bytes = NULL_PTR_PACK_STR.as_bytes();
-        if self.data.get(self.pos..).is_some_and(|rest| rest.starts_with(null_bytes)) {
+        if self
+            .data
+            .get(self.pos..)
+            .is_some_and(|rest| rest.starts_with(null_bytes))
+        {
             let _ = self.get_cstr();
             return true;
         }
@@ -270,4 +280,3 @@ pub struct OpenedDataObjInp {
     pub offset: i64,
     pub bytes_written: i64,
 }
-

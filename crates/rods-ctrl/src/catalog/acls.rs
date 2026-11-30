@@ -53,12 +53,14 @@ pub(crate) async fn set(
     level: PermissionLevel,
 ) -> Result<(), OpError> {
     if level == PermissionLevel::Null {
-        sqlx::query("DELETE FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3")
-            .bind(kind)
-            .bind(target)
-            .bind(principal)
-            .execute(c)
-            .await?;
+        sqlx::query(
+            "DELETE FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3",
+        )
+        .bind(kind)
+        .bind(target)
+        .bind(principal)
+        .execute(c)
+        .await?;
     } else {
         sqlx::query(
             "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ($1, $2, $3, $4) \
@@ -113,7 +115,10 @@ pub(crate) async fn set_subtree(
 }
 
 /// Ids of the data objects in the collection at `root` and in every collection below it.
-pub(crate) async fn subtree_object_ids(c: &mut PgConnection, root: &LogicalPath) -> Result<Vec<Uuid>, OpError> {
+pub(crate) async fn subtree_object_ids(
+    c: &mut PgConnection,
+    root: &LogicalPath,
+) -> Result<Vec<Uuid>, OpError> {
     Ok(sqlx::query_scalar(
         "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
          WHERE c.path = $1 OR c.path LIKE $2",
@@ -148,7 +153,11 @@ pub(crate) async fn collection_entries(
 }
 
 /// The owner of the collection or data object `id`.
-pub(crate) async fn owner_of(c: &mut PgConnection, kind: TargetKind, id: Uuid) -> Result<Option<Uuid>, OpError> {
+pub(crate) async fn owner_of(
+    c: &mut PgConnection,
+    kind: TargetKind,
+    id: Uuid,
+) -> Result<Option<Uuid>, OpError> {
     let sql = match kind {
         TargetKind::Collection => "SELECT owner_id FROM collections WHERE collection_id = $1",
         TargetKind::Object => "SELECT owner_id FROM data_objects WHERE object_id = $1",
@@ -158,7 +167,12 @@ pub(crate) async fn owner_of(c: &mut PgConnection, kind: TargetKind, id: Uuid) -
 
 /// The highest level granted on the target to `principal` directly or through a group (0
 /// for none).
-pub(crate) async fn max_level(c: &mut PgConnection, kind: TargetKind, id: Uuid, principal: Uuid) -> Result<i16, OpError> {
+pub(crate) async fn max_level(
+    c: &mut PgConnection,
+    kind: TargetKind,
+    id: Uuid,
+    principal: Uuid,
+) -> Result<i16, OpError> {
     Ok(sqlx::query_scalar(
         "SELECT COALESCE(MAX(permission_level), 0)::smallint \
          FROM acls \
@@ -183,7 +197,11 @@ pub(crate) struct EntryRow {
 }
 
 /// The target's explicit ACL entries, by principal name.
-pub(crate) async fn entries(c: &mut PgConnection, kind: TargetKind, id: Uuid) -> Result<Vec<EntryRow>, OpError> {
+pub(crate) async fn entries(
+    c: &mut PgConnection,
+    kind: TargetKind,
+    id: Uuid,
+) -> Result<Vec<EntryRow>, OpError> {
     Ok(sqlx::query_as(
         "SELECT p.name AS principal_name, p.kind AS principal_kind, \
                 z.name AS zone_name, a.permission_level \

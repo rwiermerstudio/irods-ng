@@ -7,7 +7,10 @@ use std::time::Instant;
 
 use anyhow::{anyhow, Result};
 use chrono::Utc;
-use rods_core::{AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget, AUDIT_SCHEMA_VERSION};
+use rods_core::{
+    AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
+    AUDIT_SCHEMA_VERSION,
+};
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, info, warn};
@@ -31,7 +34,10 @@ pub async fn serve_irods_protocol(
     tls_acceptor: Option<TlsAcceptor>,
     opts: ListenerOpts,
 ) -> Result<()> {
-    let ListenerOpts { max_conns, idle_timeout } = opts;
+    let ListenerOpts {
+        max_conns,
+        idle_timeout,
+    } = opts;
     let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
     let listener = TcpListener::bind(bind).await?;
     info!(
@@ -87,7 +93,12 @@ pub(crate) async fn handle_connection(
     }
 
     let startup = XmlDoc::parse(&msg.main_msg);
-    let field = |tag: &str| startup.tag(tag).filter(|s| !s.is_empty()).map(str::to_string);
+    let field = |tag: &str| {
+        startup
+            .tag(tag)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    };
     conn.native_prot = startup.tag("irodsProt").is_some_and(|s| s.trim() == "0");
     conn.proxy_user = field("proxyUser").unwrap_or_default();
     conn.proxy_zone = field("proxyRcatZone").unwrap_or_else(|| state.zone_name.clone());
@@ -164,7 +175,11 @@ pub(crate) async fn handle_connection(
         }
 
         if conn.native_prot {
-            debug!(api_num = req.int_info, len = req.main_bytes.len(), "NATIVE_PROT API req");
+            debug!(
+                api_num = req.int_info,
+                len = req.main_bytes.len(),
+                "NATIVE_PROT API req"
+            );
         }
         let api_started = Instant::now();
         let api_num = req.int_info;
@@ -181,7 +196,8 @@ pub(crate) async fn handle_connection(
                     write_msg(&mut stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
                     stream = stream.upgrade_tls(acc).await?;
                 } else {
-                    write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, "TLS not configured").await?;
+                    write_api_err(&mut stream, &conn, SYS_INTERNAL_ERR, "TLS not configured")
+                        .await?;
                 }
                 continue;
             }
@@ -197,152 +213,418 @@ pub(crate) async fn handle_connection(
         // nothing; the error becomes the reply below (see `error.rs`).
         stream.take_last_reply();
         let handled: Result<()> = async {
-        match api_num {
-            AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
-                auth::handle_pam_auth(&mut stream, &state, &mut conn, req.int_info, &req.main_msg, &req.main_bytes).await?;
+            match api_num {
+                AUTH_PLUG_REQ_AN | PAM_AUTH_REQUEST_AN => {
+                    auth::handle_pam_auth(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        req.int_info,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                AUTHENTICATION_APN => {
+                    auth::handle_auth_plugin_json(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                AUTH_REQUEST_AN => {
+                    let challenge = crate::pam_temp::new_challenge();
+                    conn.challenge = Some(challenge);
+                    packed::write_reply(&mut stream, &conn, 0, &packed::AuthRequestOut(&challenge))
+                        .await?;
+                }
+                AUTH_RESPONSE_AN => {
+                    auth::handle_auth_response(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                GET_MISC_SVR_INFO_AN => {
+                    let (version, boot) = server_version();
+                    let now = *boot;
+                    let info = packed::MiscSvrInfo {
+                        boot_time: now,
+                        rel_version: version,
+                        zone: &state.zone_name,
+                    };
+                    packed::write_reply(&mut stream, &conn, 0, &info).await?;
+                }
+                GEN_QUERY_AN => {
+                    genquery::handle_gen_query(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                EXEC_MY_RULE_AN => {
+                    rule::handle_exec_rule(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                OBJ_STAT_AN => {
+                    data_obj::handle_obj_stat(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                COLL_CREATE_AN => {
+                    coll::handle_coll_create(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                RM_COLL_AN => {
+                    coll::handle_rm_coll(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                REPLICA_OPEN_APN => {
+                    fd_info::handle_replica_open(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                TOUCH_APN => {
+                    misc::handle_touch(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJECT_MODIFY_INFO_APN => {
+                    misc::handle_data_object_modify_info(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                PROC_STAT_AN => {
+                    misc::handle_proc_stat(&mut stream, &conn).await?;
+                }
+                ZONE_REPORT_AN => {
+                    misc::handle_zone_report(&mut stream, &state, &conn).await?;
+                }
+                GENQUERY2_AN => {
+                    misc::handle_genquery2(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                GET_FILE_DESCRIPTOR_INFO_APN => {
+                    fd_info::handle_get_file_descriptor_info(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                REPLICA_CLOSE_APN => {
+                    fd_info::handle_replica_close(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_CREATE_AN | DATA_OBJ_OPEN_AN => {
+                    data_obj::handle_data_obj_open(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        req.int_info == DATA_OBJ_CREATE_AN,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_PUT_AN => {
+                    transfer::handle_data_obj_put(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                        &req.bs,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_GET_AN => {
+                    transfer::handle_data_obj_get(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                SPECIFIC_QUERY_AN => {
+                    specific_query::handle_specific_query(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                TICKET_ADMIN_AN => {
+                    ticket::handle_ticket_admin(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_REPL_AN => {
+                    replica::handle_data_obj_repl(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_TRIM_AN => {
+                    replica::handle_data_obj_trim(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_PHYMV_AN => {
+                    replica::handle_data_obj_phymv(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                OPR_COMPLETE_AN => {
+                    transfer::handle_opr_complete(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_READ_AN => {
+                    data_obj::handle_data_obj_read(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_WRITE_AN => {
+                    data_obj::handle_data_obj_write(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                        std::mem::take(&mut req.bs),
+                    )
+                    .await?;
+                }
+                DATA_OBJ_LSEEK_AN => {
+                    data_obj::handle_data_obj_lseek(
+                        &mut stream,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_CLOSE_AN => {
+                    data_obj::handle_data_obj_close(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_UNLINK_AN => {
+                    data_obj::handle_data_obj_unlink(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_RENAME_AN => {
+                    data_obj::handle_data_obj_rename(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_TRUNCATE_AN => {
+                    data_obj::handle_data_obj_truncate(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_CHKSUM_AN => {
+                    data_obj::handle_data_obj_chksum(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                DATA_OBJ_COPY_AN | DATA_OBJ_COPY_OLD_AN => {
+                    data_obj::handle_data_obj_copy(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                OPEN_COLLECTION_AN => {
+                    coll::handle_open_collection(
+                        &mut stream,
+                        &state,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                READ_COLLECTION_AN => {
+                    coll::handle_read_collection(
+                        &mut stream,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                CLOSE_COLLECTION_AN => {
+                    coll::handle_close_collection(
+                        &mut stream,
+                        &mut conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                MOD_AVU_METADATA_AN => {
+                    avu::handle_mod_avu(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes)
+                        .await?;
+                }
+                MOD_ACCESS_CONTROL_AN => {
+                    access::handle_mod_acl(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                GENERAL_ADMIN_AN => {
+                    admin::handle_general_admin(
+                        &mut stream,
+                        &state,
+                        &conn,
+                        &req.main_msg,
+                        &req.main_bytes,
+                    )
+                    .await?;
+                }
+                other => {
+                    warn!(
+                        api_num = other,
+                        native = conn.native_prot,
+                        "unsupported iRODS API number"
+                    );
+                    return Err(IrodsError::new(
+                        SYS_INTERNAL_ERR,
+                        format!("unsupported API {other}"),
+                    )
+                    .into());
+                }
             }
-            AUTHENTICATION_APN => {
-                auth::handle_auth_plugin_json(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            AUTH_REQUEST_AN => {
-                let challenge = crate::pam_temp::new_challenge();
-                conn.challenge = Some(challenge);
-                packed::write_reply(&mut stream, &conn, 0, &packed::AuthRequestOut(&challenge)).await?;
-            }
-            AUTH_RESPONSE_AN => {
-                auth::handle_auth_response(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            GET_MISC_SVR_INFO_AN => {
-                let (version, boot) = server_version();
-                let now = *boot;
-                let info = packed::MiscSvrInfo { boot_time: now, rel_version: version, zone: &state.zone_name };
-                packed::write_reply(&mut stream, &conn, 0, &info).await?;
-            }
-            GEN_QUERY_AN => {
-                genquery::handle_gen_query(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            EXEC_MY_RULE_AN => {
-                rule::handle_exec_rule(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            OBJ_STAT_AN => {
-                data_obj::handle_obj_stat(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            COLL_CREATE_AN => {
-                coll::handle_coll_create(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            RM_COLL_AN => {
-                coll::handle_rm_coll(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            REPLICA_OPEN_APN => {
-                fd_info::handle_replica_open(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            TOUCH_APN => {
-                misc::handle_touch(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJECT_MODIFY_INFO_APN => {
-                misc::handle_data_object_modify_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            PROC_STAT_AN => {
-                misc::handle_proc_stat(&mut stream, &conn).await?;
-            }
-            ZONE_REPORT_AN => {
-                misc::handle_zone_report(&mut stream, &state, &conn).await?;
-            }
-            GENQUERY2_AN => {
-                misc::handle_genquery2(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            GET_FILE_DESCRIPTOR_INFO_APN => {
-                fd_info::handle_get_file_descriptor_info(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            REPLICA_CLOSE_APN => {
-                fd_info::handle_replica_close(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_CREATE_AN | DATA_OBJ_OPEN_AN => {
-                data_obj::handle_data_obj_open(
-                    &mut stream,
-                    &state,
-                    &mut conn,
-                    req.int_info == DATA_OBJ_CREATE_AN,
-                    &req.main_msg,
-                    &req.main_bytes,
-                )
-                .await?;
-            }
-            DATA_OBJ_PUT_AN => {
-                transfer::handle_data_obj_put(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, &req.bs).await?;
-            }
-            DATA_OBJ_GET_AN => {
-                transfer::handle_data_obj_get(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            SPECIFIC_QUERY_AN => {
-                specific_query::handle_specific_query(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            TICKET_ADMIN_AN => {
-                ticket::handle_ticket_admin(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_REPL_AN => {
-                replica::handle_data_obj_repl(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_TRIM_AN => {
-                replica::handle_data_obj_trim(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_PHYMV_AN => {
-                replica::handle_data_obj_phymv(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            OPR_COMPLETE_AN => {
-                transfer::handle_opr_complete(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_READ_AN => {
-                data_obj::handle_data_obj_read(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_WRITE_AN => {
-                data_obj::handle_data_obj_write(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes, std::mem::take(&mut req.bs)).await?;
-            }
-            DATA_OBJ_LSEEK_AN => {
-                data_obj::handle_data_obj_lseek(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_CLOSE_AN => {
-                data_obj::handle_data_obj_close(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_UNLINK_AN => {
-                data_obj::handle_data_obj_unlink(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_RENAME_AN => {
-                data_obj::handle_data_obj_rename(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_TRUNCATE_AN => {
-                data_obj::handle_data_obj_truncate(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_CHKSUM_AN => {
-                data_obj::handle_data_obj_chksum(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            DATA_OBJ_COPY_AN | DATA_OBJ_COPY_OLD_AN => {
-                data_obj::handle_data_obj_copy(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            OPEN_COLLECTION_AN => {
-                coll::handle_open_collection(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            READ_COLLECTION_AN => {
-                coll::handle_read_collection(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            CLOSE_COLLECTION_AN => {
-                coll::handle_close_collection(&mut stream, &mut conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            MOD_AVU_METADATA_AN => {
-                avu::handle_mod_avu(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            MOD_ACCESS_CONTROL_AN => {
-                access::handle_mod_acl(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            GENERAL_ADMIN_AN => {
-                admin::handle_general_admin(&mut stream, &state, &conn, &req.main_msg, &req.main_bytes).await?;
-            }
-            other => {
-                warn!(api_num = other, native = conn.native_prot, "unsupported iRODS API number");
-                return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("unsupported API {other}")).into());
-            }
-        }
-        Ok(())
+            Ok(())
         }
         .await;
 
@@ -441,7 +723,10 @@ pub(crate) async fn handle_connection(
 fn server_version() -> (&'static str, &'static i64) {
     static V: std::sync::OnceLock<(String, i64)> = std::sync::OnceLock::new();
     let v = V.get_or_init(|| {
-        let ver = CONFIGURED_VERSION.get().map(String::as_str).unwrap_or("4.3.3");
+        let ver = CONFIGURED_VERSION
+            .get()
+            .map(String::as_str)
+            .unwrap_or("4.3.3");
         (format!("rods{ver}"), Utc::now().timestamp())
     });
     (v.0.as_str(), &v.1)

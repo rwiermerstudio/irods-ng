@@ -40,7 +40,10 @@ impl Target {
 
 /// What `path` names: a collection if one exists, else a data object, else `None`.
 /// A collection wins when both exist, as every front end does today.
-pub(crate) async fn resolve(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<Target>, OpError> {
+pub(crate) async fn resolve(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Option<Target>, OpError> {
     if let Some(coll) = collections::find(c, path).await? {
         return Ok(Some(Target::Collection(coll)));
     }

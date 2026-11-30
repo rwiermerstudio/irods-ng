@@ -26,18 +26,29 @@ fn visible(alias: &str, id_col: &str, kind: &str) -> String {
 }
 
 /// Paths of the subcollections of `coll_id`, sorted.
-pub(crate) async fn subcollections(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<String>, OpError> {
+pub(crate) async fn subcollections(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    viewer: Option<&Viewer>,
+) -> Result<Vec<String>, OpError> {
     let Some(v) = viewer else {
-        return Ok(sqlx::query_scalar("SELECT path FROM collections WHERE parent_id = $1 ORDER BY path")
-            .bind(coll_id)
-            .fetch_all(c)
-            .await?);
+        return Ok(sqlx::query_scalar(
+            "SELECT path FROM collections WHERE parent_id = $1 ORDER BY path",
+        )
+        .bind(coll_id)
+        .fetch_all(c)
+        .await?);
     };
     let sql = format!(
         "SELECT c.path FROM collections c WHERE c.parent_id = $1 AND {} ORDER BY c.path",
         visible("c", "collection_id", "collection")
     );
-    Ok(sqlx::query_scalar(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+    Ok(sqlx::query_scalar(&sql)
+        .bind(coll_id)
+        .bind(v.principal)
+        .bind(v.min)
+        .fetch_all(c)
+        .await?)
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -48,15 +59,30 @@ pub(crate) struct ObjEntry {
 }
 
 /// The data objects in `coll_id`, sorted by name.
-pub(crate) async fn objects(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<ObjEntry>, OpError> {
+pub(crate) async fn objects(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    viewer: Option<&Viewer>,
+) -> Result<Vec<ObjEntry>, OpError> {
     const BASE: &str = "SELECT o.object_id, o.name, p.name AS owner \
                         FROM data_objects o JOIN principals p ON o.owner_id = p.principal_id \
                         WHERE o.collection_id = $1";
     let Some(v) = viewer else {
-        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY o.name")).bind(coll_id).fetch_all(c).await?);
+        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY o.name"))
+            .bind(coll_id)
+            .fetch_all(c)
+            .await?);
     };
-    let sql = format!("{BASE} AND {} ORDER BY o.name", visible("o", "object_id", "object"));
-    Ok(sqlx::query_as(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+    let sql = format!(
+        "{BASE} AND {} ORDER BY o.name",
+        visible("o", "object_id", "object")
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(coll_id)
+        .bind(v.principal)
+        .bind(v.min)
+        .fetch_all(c)
+        .await?)
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -73,7 +99,10 @@ pub(crate) struct ReplicaEntry {
 }
 
 /// The replicas of all of `object_ids` in one query, by object and replica number.
-pub(crate) async fn replicas_of(c: &mut PgConnection, object_ids: &[Uuid]) -> Result<Vec<ReplicaEntry>, OpError> {
+pub(crate) async fn replicas_of(
+    c: &mut PgConnection,
+    object_ids: &[Uuid],
+) -> Result<Vec<ReplicaEntry>, OpError> {
     if object_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -99,17 +128,32 @@ pub(crate) struct WireColl {
     pub modified: i64,
 }
 
-pub(crate) async fn wire_subcollections(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<WireColl>, OpError> {
+pub(crate) async fn wire_subcollections(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    viewer: Option<&Viewer>,
+) -> Result<Vec<WireColl>, OpError> {
     const BASE: &str = "SELECT c.path, COALESCE(c.legacy_id::text, c.collection_id::text) AS id, u.name AS owner, \
                                EXTRACT(EPOCH FROM c.created_at)::bigint AS created, \
                                EXTRACT(EPOCH FROM c.modified_at)::bigint AS modified \
                         FROM collections c JOIN principals u ON u.principal_id = c.owner_id \
                         WHERE c.parent_id = $1";
     let Some(v) = viewer else {
-        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY c.path")).bind(coll_id).fetch_all(c).await?);
+        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY c.path"))
+            .bind(coll_id)
+            .fetch_all(c)
+            .await?);
     };
-    let sql = format!("{BASE} AND {} ORDER BY c.path", visible("c", "collection_id", "collection"));
-    Ok(sqlx::query_as(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+    let sql = format!(
+        "{BASE} AND {} ORDER BY c.path",
+        visible("c", "collection_id", "collection")
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(coll_id)
+        .bind(v.principal)
+        .bind(v.min)
+        .fetch_all(c)
+        .await?)
 }
 
 /// A data object as the wire lists it, with its best replica (good first, then by number).
@@ -126,7 +170,11 @@ pub(crate) struct WireObj {
     pub modified: i64,
 }
 
-pub(crate) async fn wire_objects(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<WireObj>, OpError> {
+pub(crate) async fn wire_objects(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    viewer: Option<&Viewer>,
+) -> Result<Vec<WireObj>, OpError> {
     const BASE: &str = "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text) AS id, u.name AS owner, \
                                COALESCE(rep.size_bytes, 0) AS size, irods_checksum(rep.checksum) AS checksum, \
                                COALESCE(res.name, '') AS resource, COALESCE(rep.physical_path, '') AS physical_path, \
@@ -142,8 +190,19 @@ pub(crate) async fn wire_objects(c: &mut PgConnection, coll_id: Uuid, viewer: Op
                         LEFT JOIN resources res ON res.resource_id = rep.resource_id \
                         WHERE d.collection_id = $1";
     let Some(v) = viewer else {
-        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY d.name")).bind(coll_id).fetch_all(c).await?);
+        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY d.name"))
+            .bind(coll_id)
+            .fetch_all(c)
+            .await?);
     };
-    let sql = format!("{BASE} AND {} ORDER BY d.name", visible("d", "object_id", "object"));
-    Ok(sqlx::query_as(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+    let sql = format!(
+        "{BASE} AND {} ORDER BY d.name",
+        visible("d", "object_id", "object")
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(coll_id)
+        .bind(v.principal)
+        .bind(v.min)
+        .fetch_all(c)
+        .await?)
 }

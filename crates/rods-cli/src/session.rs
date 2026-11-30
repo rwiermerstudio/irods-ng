@@ -74,7 +74,11 @@ pub fn resolve_logical_path(input: &str, sess: &SessionFile) -> String {
     } else if input.is_empty() || input == "." {
         current_collection(sess)
     } else {
-        format!("{}/{}", current_collection(sess).trim_end_matches('/'), input)
+        format!(
+            "{}/{}",
+            current_collection(sess).trim_end_matches('/'),
+            input
+        )
     };
     let mut parts: Vec<&str> = Vec::new();
     for seg in raw.split('/') {

@@ -407,10 +407,7 @@ fn open_audit_file(path: &Path) -> Result<File> {
 
 fn rotated_path(path: &Path, stamp: &str) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("audit");
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("audit");
     let ext = path.extension().and_then(|s| s.to_str());
     let name = match ext {
         Some(e) => format!("{stem}.{stamp}.{e}"),
@@ -722,11 +719,12 @@ mod tests {
         sink.write_batch(&[("data.upload.http_rest".into(), line)])
             .unwrap();
 
-        let entries: Vec<_> = fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .collect();
-        assert_eq!(entries.len(), 2, "expected active audit.jsonl + 1 rotated file");
+        let entries: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).collect();
+        assert_eq!(
+            entries.len(),
+            2,
+            "expected active audit.jsonl + 1 rotated file"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

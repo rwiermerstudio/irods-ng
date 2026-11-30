@@ -22,7 +22,10 @@ pub(crate) struct StatRow {
     pub mtime: i64,
 }
 
-pub(crate) async fn collection(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<StatRow>, OpError> {
+pub(crate) async fn collection(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Option<StatRow>, OpError> {
     Ok(sqlx::query_as(
         "SELECT c.collection_id AS id, COALESCE(c.legacy_id::text, c.collection_id::text) AS id_str, \
                 u.name AS owner, z.name AS owner_zone, 0::bigint AS size, '' AS checksum, \
@@ -37,7 +40,10 @@ pub(crate) async fn collection(c: &mut PgConnection, path: &LogicalPath) -> Resu
     .await?)
 }
 
-pub(crate) async fn object(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<StatRow>, OpError> {
+pub(crate) async fn object(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Option<StatRow>, OpError> {
     let Some((coll, name)) = path.split() else {
         return Ok(None);
     };

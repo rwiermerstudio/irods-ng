@@ -61,14 +61,30 @@ pub(super) async fn user_add(state: &AppState, user: &str) -> Reply {
 }
 
 pub(super) async fn user_remove(state: &AppState, user: &str) -> Reply {
-    let removed = principals::remove_user(&mut *state.pool.acquire().await?, bare_user(user)).await?;
-    reply(if removed == 0 { err::CAT_INVALID_USER } else { 0 }, json!({}))
+    let removed =
+        principals::remove_user(&mut *state.pool.acquire().await?, bare_user(user)).await?;
+    reply(
+        if removed == 0 {
+            err::CAT_INVALID_USER
+        } else {
+            0
+        },
+        json!({}),
+    )
 }
 
 /// Physical vault paths bypass the catalog and its ACLs, so only an admin gets them.
-pub(super) async fn vault(state: &AppState, claims: &SessionClaims, op: VaultOp, path: &str) -> Reply {
+pub(super) async fn vault(
+    state: &AppState,
+    claims: &SessionClaims,
+    op: VaultOp,
+    path: &str,
+) -> Reply {
     if !claims.is_admin {
-        return Err(ApiError(StatusCode::FORBIDDEN, "vault access requires admin".into()));
+        return Err(ApiError(
+            StatusCode::FORBIDDEN,
+            "vault access requires admin".into(),
+        ));
     }
     let murl = resources::first_up_mover_url(&mut *state.pool.acquire().await?).await?;
     let data = state
@@ -93,7 +109,10 @@ pub(super) async fn delay_exec(state: &AppState, claims: &SessionClaims, p: Dela
         .map(|f| f.interval_secs)
         .unwrap_or(1);
     let frequency = tag("EF").unwrap_or_default();
-    let repeat_remaining = crate::delay::parse_frequency(&frequency).ok().flatten().and_then(|f| f.repeat_remaining);
+    let repeat_remaining = crate::delay::parse_frequency(&frequency)
+        .ok()
+        .flatten()
+        .and_then(|f| f.repeat_remaining);
     let next_run_at = Utc::now() + chrono::Duration::seconds(delay_secs.max(0));
     let name = p
         .rule_body

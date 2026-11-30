@@ -7,12 +7,16 @@ use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
 use super::data_obj::close_data_obj;
-use super::replica_tokens;
 use super::packed::{write_reply, BinBytes, BinBytesOut, Decode};
+use super::replica_tokens;
 use super::*;
 
 /// The JSON document of a `BinBytesBuf_PI` request, in either protocol.
-pub(super) fn json_input(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<serde_json::Value, IrodsError> {
+pub(super) fn json_input(
+    conn: &ConnState,
+    xml: &str,
+    raw: &[u8],
+) -> Result<serde_json::Value, IrodsError> {
     let BinBytes(bytes) = BinBytes::decode(conn, xml, raw)?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(serde_json::from_str(text.trim_end_matches('\0')).unwrap_or(serde_json::Value::Null))
@@ -57,7 +61,11 @@ pub(super) async fn handle_get_file_descriptor_info(
 
 /// The file descriptor information iRODS returns for an open descriptor (issuing its
 /// replica token on first use).
-async fn describe_fd(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<Option<serde_json::Value>> {
+async fn describe_fd(
+    state: &AppState,
+    conn: &mut ConnState,
+    fd: i32,
+) -> Result<Option<serde_json::Value>> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
         return Ok(None);
     };
@@ -71,10 +79,12 @@ async fn describe_fd(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<
         }
         (None, true) => String::new(),
     };
-    let (replica_num, resc_name, data_id) =
-        crate::catalog::replicas::number_resource_data_id(&mut *state.pool.acquire().await?, f.replica_id)
-            .await?
-            .unwrap_or((0, f.resc_name.clone(), 0));
+    let (replica_num, resc_name, data_id) = crate::catalog::replicas::number_resource_data_id(
+        &mut *state.pool.acquire().await?,
+        f.replica_id,
+    )
+    .await?
+    .unwrap_or((0, f.resc_name.clone(), 0));
     let reply = serde_json::json!({
         "l1desc_index": fd,
         "operation_type": if f.writable { 1 } else { 2 },
@@ -105,11 +115,18 @@ pub(super) async fn handle_replica_open(
 ) -> Result<()> {
     require_auth(conn)?;
     use super::packed::{DataObjInp, Decode};
-    let DataObjInp { obj_path: path, open_flags: flags, kvp, .. } = DataObjInp::decode(conn, xml, raw)?;
+    let DataObjInp {
+        obj_path: path,
+        open_flags: flags,
+        kvp,
+        ..
+    } = DataObjInp::decode(conn, xml, raw)?;
     const O_CREAT: i32 = 0o100;
     let create = flags & O_CREAT != 0 && !super::transfer::object_exists(state, &path).await?;
     let fd = super::data_obj::open_data_obj(state, conn, create, &path, flags, &kvp).await?;
-    let info = describe_fd(state, conn, fd).await?.unwrap_or(serde_json::Value::Null);
+    let info = describe_fd(state, conn, fd)
+        .await?
+        .unwrap_or(serde_json::Value::Null);
     write_json_reply_status(stream, conn, fd, &info).await
 }
 

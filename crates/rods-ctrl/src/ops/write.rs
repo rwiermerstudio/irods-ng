@@ -89,7 +89,11 @@ pub(crate) struct WriteOut {
 ///
 /// Locked objects and writes over a logical quota are refused.
 pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle, OpError> {
-    let pep = if req.create { PepId::ApiDataObjCreatePre } else { PepId::AcPreprocForDataObjOpen };
+    let pep = if req.create {
+        PepId::ApiDataObjCreatePre
+    } else {
+        PepId::AcPreprocForDataObjOpen
+    };
     ctx.pre(pep, |p| {
         p.obj_path = req.path.to_string();
         p.open_flags = req.open_flags;
@@ -98,10 +102,19 @@ pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle,
     .await?;
 
     let Some((coll_path, name)) = req.path.split() else {
-        return Err(OpError::Invalid("cannot write to the root collection".into()));
+        return Err(OpError::Invalid(
+            "cannot write to the root collection".into(),
+        ));
     };
     let coll_id = if req.parents {
-        collection::create(ctx, collection::CreateReq { path: coll_path.clone(), parents: true }).await?
+        collection::create(
+            ctx,
+            collection::CreateReq {
+                path: coll_path.clone(),
+                parents: true,
+            },
+        )
+        .await?
     } else {
         collections::find_id(&mut *ctx.state.pool.acquire().await?, &coll_path)
             .await?
@@ -120,21 +133,46 @@ async fn begin_in_place(
     let mut c = ctx.state.pool.acquire().await?;
     if let Some(t) = replicas::write_target(&mut c, coll_id, name).await? {
         if !req.force {
-            require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
-            return Err(OpError::AlreadyExists(format!("data object {} (use -f to overwrite)", req.path)));
+            require_permission(
+                ctx,
+                &mut c,
+                TargetKind::Collection,
+                coll_id,
+                PermissionLevel::CreateObject,
+            )
+            .await?;
+            return Err(OpError::AlreadyExists(format!(
+                "data object {} (use -f to overwrite)",
+                req.path
+            )));
         }
-        require_permission(ctx, &mut c, TargetKind::Object, t.object_id, PermissionLevel::ModifyObject).await?;
+        require_permission(
+            ctx,
+            &mut c,
+            TargetKind::Object,
+            t.object_id,
+            PermissionLevel::ModifyObject,
+        )
+        .await?;
         if replicas::is_locked(&mut c, t.object_id).await? {
             return Err(OpError::Locked);
         }
         drop(c);
         let h = WriteHandle {
             object_id: t.object_id,
-            replica: ReplicaLoc { replica_id: t.replica_id, physical_path: t.physical_path, mover_url: t.mover_url },
+            replica: ReplicaLoc {
+                replica_id: t.replica_id,
+                physical_path: t.physical_path,
+                mover_url: t.mover_url,
+            },
             resource_id: t.resource_id,
             path: req.path.clone(),
             purpose: req.purpose,
-            size: if req.truncate { 0 } else { t.size_bytes.max(0) as u64 },
+            size: if req.truncate {
+                0
+            } else {
+                t.size_bytes.max(0) as u64
+            },
             pep_resc_name: crate::resc::root_name(ctx.state, t.resource_id).await?,
             created_object: false,
             was_truncated: req.truncate,
@@ -152,7 +190,14 @@ async fn begin_in_place(
         return Ok(h);
     }
 
-    require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
+    require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Collection,
+        coll_id,
+        PermissionLevel::CreateObject,
+    )
+    .await?;
     drop(c);
     let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
     check_quota(ctx, coll_path, true, req.size_hint).await?;
@@ -172,7 +217,12 @@ async fn begin_in_place(
 /// Refuse a write that would take a monitored collection over its logical quota: one more
 /// object if `new_object`, `size_hint` more bytes (0 when the size is not known up front,
 /// as on the wire; the counters still follow the committed size).
-async fn check_quota(ctx: &OpCtx<'_>, coll_path: &LogicalPath, new_object: bool, size_hint: u64) -> Result<(), OpError> {
+async fn check_quota(
+    ctx: &OpCtx<'_>,
+    coll_path: &LogicalPath,
+    new_object: bool,
+    size_hint: u64,
+) -> Result<(), OpError> {
     crate::quota::check_logical_quota_for_write(
         &ctx.state.pool,
         coll_path.as_str(),
@@ -188,11 +238,17 @@ async fn check_quota(ctx: &OpCtx<'_>, coll_path: &LogicalPath, new_object: bool,
 /// An unknown resource is `SYS_RESC_DOES_NOT_EXIST`.
 async fn pick_leaf(ctx: &OpCtx<'_>, hint: Option<&str>) -> Result<resources::Leaf, OpError> {
     let hint = hint.filter(|s| !s.is_empty());
-    let n = crate::resc::resolve_upload_leaf(ctx.state, hint).await.map_err(|e| match (OpError::from(e), hint) {
-        (OpError::NotFound(m), Some(_)) => OpError::irods(code::SYS_RESC_DOES_NOT_EXIST, m),
-        (e, _) => e,
-    })?;
-    Ok(resources::Leaf { resource_id: n.resource_id, name: n.name, mover_url: n.mover_url })
+    let n = crate::resc::resolve_upload_leaf(ctx.state, hint)
+        .await
+        .map_err(|e| match (OpError::from(e), hint) {
+            (OpError::NotFound(m), Some(_)) => OpError::irods(code::SYS_RESC_DOES_NOT_EXIST, m),
+            (e, _) => e,
+        })?;
+    Ok(resources::Leaf {
+        resource_id: n.resource_id,
+        name: n.name,
+        mover_url: n.mover_url,
+    })
 }
 
 /// One transaction: the new object and its first `intermediate` replica, and the
@@ -212,12 +268,24 @@ async fn create_replica(
     objects::insert(&mut tx, object_id, coll_id, name, ctx.claims.principal_id).await?;
     acls::inherit_from_collection(&mut tx, coll_id, TargetKind::Object, object_id).await?;
     // `intermediate` while the data is in flight, as in iRODS.
-    replicas::insert(&mut tx, replica_id, object_id, leaf.resource_id, replica_num, &physical_path, ReplicaStatus::Intermediate)
-        .await?;
+    replicas::insert(
+        &mut tx,
+        replica_id,
+        object_id,
+        leaf.resource_id,
+        replica_num,
+        &physical_path,
+        ReplicaStatus::Intermediate,
+    )
+    .await?;
     tx.commit().await?;
     Ok(WriteHandle {
         object_id,
-        replica: ReplicaLoc { replica_id, physical_path, mover_url: leaf.mover_url },
+        replica: ReplicaLoc {
+            replica_id,
+            physical_path,
+            mover_url: leaf.mover_url,
+        },
         resource_id: leaf.resource_id,
         path: req.path.clone(),
         purpose: req.purpose,
@@ -237,11 +305,22 @@ pub(crate) async fn resume(ctx: &OpCtx<'_>, replica_id: Uuid) -> Result<WriteHan
     let r = replicas::in_flight(&mut c, replica_id)
         .await?
         .ok_or_else(|| OpError::NotFound("intermediate replica".into()))?;
-    require_permission(ctx, &mut c, TargetKind::Object, r.object_id, PermissionLevel::ModifyObject).await?;
+    require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Object,
+        r.object_id,
+        PermissionLevel::ModifyObject,
+    )
+    .await?;
     let path = LogicalPath::parse(&r.coll_path)?.join(&r.name);
     Ok(WriteHandle {
         object_id: r.object_id,
-        replica: ReplicaLoc { replica_id, physical_path: r.physical_path, mover_url: r.mover_url },
+        replica: ReplicaLoc {
+            replica_id,
+            physical_path: r.physical_path,
+            mover_url: r.mover_url,
+        },
         resource_id: r.resource_id,
         path,
         purpose: Purpose::Write,
@@ -269,10 +348,23 @@ pub(crate) async fn commit(
     // What the object held before this write, for the quota counters: the replica's own
     // recorded size (the catalog still has it).
     let old_size = replicas::size_of(&mut tx, h.replica.replica_id).await?;
-    replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &irods_checksum).await?;
+    replicas::commit(
+        &mut tx,
+        h.replica.replica_id,
+        written.bytes as i64,
+        &irods_checksum,
+    )
+    .await?;
     // The other replicas still hold the old data: stale, as in iRODS.
     for from in [ReplicaStatus::Good, ReplicaStatus::WriteLocked] {
-        replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, from, ReplicaStatus::Stale).await?;
+        replicas::set_siblings_status(
+            &mut tx,
+            h.object_id,
+            h.replica.replica_id,
+            from,
+            ReplicaStatus::Stale,
+        )
+        .await?;
     }
     objects::touch(&mut tx, h.object_id).await?;
     let payload = serde_json::json!({
@@ -286,7 +378,9 @@ pub(crate) async fn commit(
     // The quota check that holds: in this transaction, on the committed size.
     if let Some(coll) = h.path.parent() {
         let delta = (i64::from(h.created_object), written.bytes as i64 - old_size);
-        if let Err(e) = crate::quota::apply_logical_quota_delta(&mut tx, coll.as_str(), delta.0, delta.1).await {
+        if let Err(e) =
+            crate::quota::apply_logical_quota_delta(&mut tx, coll.as_str(), delta.0, delta.1).await
+        {
             drop(tx);
             abandon(ctx, h).await;
             return Err(e.into());
@@ -312,7 +406,14 @@ pub(crate) async fn commit(
 
     // Synchronous replication when the replica's leaf sits under a `replication` resource.
     for leaf in crate::resc::find_replication_targets(ctx.state, h.resource_id).await? {
-        super::replica::replicate_to_leaf(ctx.state, h.object_id, &leaf, &ctx.claims.username, false).await?;
+        super::replica::replicate_to_leaf(
+            ctx.state,
+            h.object_id,
+            &leaf,
+            &ctx.claims.username,
+            false,
+        )
+        .await?;
     }
 
     if let Some(want) = verify.filter(|w| !w.is_empty()) {
@@ -320,7 +421,10 @@ pub(crate) async fn commit(
             return Err(OpError::ChecksumMismatch);
         }
     }
-    Ok(WriteOut { bytes: written.bytes, sha256_hex: written.sha256_hex.clone() })
+    Ok(WriteOut {
+        bytes: written.bytes,
+        sha256_hex: written.sha256_hex.clone(),
+    })
 }
 
 /// Undo a failed write: remove what `begin` created, or mark the existing replica stale
@@ -340,8 +444,14 @@ pub(crate) async fn release(state: &AppState, h: &WriteHandle) {
     let res: Result<(), OpError> = async {
         let mut tx = state.pool.begin().await?;
         replicas::set_status(&mut tx, h.replica.replica_id, prior).await?;
-        replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::WriteLocked, ReplicaStatus::Good)
-            .await?;
+        replicas::set_siblings_status(
+            &mut tx,
+            h.object_id,
+            h.replica.replica_id,
+            ReplicaStatus::WriteLocked,
+            ReplicaStatus::Good,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -361,8 +471,14 @@ async fn claim(ctx: &OpCtx<'_>, h: &WriteHandle) -> Result<(), OpError> {
         return Err(OpError::Locked);
     }
     replicas::set_status(&mut tx, h.replica.replica_id, ReplicaStatus::Intermediate).await?;
-    replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::Good, ReplicaStatus::WriteLocked)
-        .await?;
+    replicas::set_siblings_status(
+        &mut tx,
+        h.object_id,
+        h.replica.replica_id,
+        ReplicaStatus::Good,
+        ReplicaStatus::WriteLocked,
+    )
+    .await?;
     tx.commit().await?;
     Ok(())
 }
@@ -371,7 +487,9 @@ async fn claim(ctx: &OpCtx<'_>, h: &WriteHandle) -> Result<(), OpError> {
 fn physical_path(ctx: &OpCtx<'_>, coll: &LogicalPath, name: &str) -> String {
     let coll = coll.as_str();
     // Without the `/<zone>/` prefix: `home/alice/x`.
-    let rel = coll.trim_start_matches(&format!("/{}/", ctx.state.zone_name)).trim_start_matches('/');
+    let rel = coll
+        .trim_start_matches(&format!("/{}/", ctx.state.zone_name))
+        .trim_start_matches('/');
     format!("{rel}/{name}")
 }
 
@@ -382,7 +500,12 @@ fn physical_path(ctx: &OpCtx<'_>, coll: &LogicalPath, name: &str) -> String {
 ///
 /// For the paths that do not have a `WriteHandle` yet (the wire and HTTP copies, and a wire
 /// close, which marks even a new replica stale).
-pub(crate) async fn abandon_replica(state: &AppState, object_id: Uuid, loc: &ReplicaLoc, created: bool) {
+pub(crate) async fn abandon_replica(
+    state: &AppState,
+    object_id: Uuid,
+    loc: &ReplicaLoc,
+    created: bool,
+) {
     let mut c = match state.pool.acquire().await {
         Ok(c) => c,
         Err(e) => {
@@ -400,8 +523,17 @@ pub(crate) async fn abandon_replica(state: &AppState, object_id: Uuid, loc: &Rep
             tracing::warn!(replica = %loc.replica_id, error = %e, "could not mark the replica of a failed write stale");
         }
         // The siblings were not touched: they are good again.
-        let restored =
-            replicas::set_siblings_status(&mut c, object_id, loc.replica_id, ReplicaStatus::WriteLocked, ReplicaStatus::Good).await;
-        crate::best_effort::log_and_continue(restored, "give the siblings of a failed write back their status");
+        let restored = replicas::set_siblings_status(
+            &mut c,
+            object_id,
+            loc.replica_id,
+            ReplicaStatus::WriteLocked,
+            ReplicaStatus::Good,
+        )
+        .await;
+        crate::best_effort::log_and_continue(
+            restored,
+            "give the siblings of a failed write back their status",
+        );
     }
 }

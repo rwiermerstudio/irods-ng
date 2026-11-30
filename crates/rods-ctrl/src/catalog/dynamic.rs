@@ -8,7 +8,12 @@ use crate::error::OpError;
 
 /// A GenQuery1 statement with text parameters: each row's first `ncols` cells as text
 /// (empty for NULL or a cell that is not text).
-pub(crate) async fn text_rows(c: &mut PgConnection, sql: &str, params: &[String], ncols: usize) -> Result<Vec<Vec<String>>, OpError> {
+pub(crate) async fn text_rows(
+    c: &mut PgConnection,
+    sql: &str,
+    params: &[String],
+    ncols: usize,
+) -> Result<Vec<Vec<String>>, OpError> {
     let mut q = sqlx::query(sql);
     for p in params {
         q = q.bind(p);
@@ -16,12 +21,20 @@ pub(crate) async fn text_rows(c: &mut PgConnection, sql: &str, params: &[String]
     let rows = q.fetch_all(c).await?;
     Ok(rows
         .into_iter()
-        .map(|r| (0..ncols).map(|i| r.try_get::<String, _>(i).unwrap_or_default()).collect())
+        .map(|r| {
+            (0..ncols)
+                .map(|i| r.try_get::<String, _>(i).unwrap_or_default())
+                .collect()
+        })
         .collect())
 }
 
 /// A `SELECT COUNT(*)::bigint ...` with text parameters.
-pub(crate) async fn count(c: &mut PgConnection, sql: &str, params: &[String]) -> Result<i64, OpError> {
+pub(crate) async fn count(
+    c: &mut PgConnection,
+    sql: &str,
+    params: &[String],
+) -> Result<i64, OpError> {
     let mut q = sqlx::query_scalar::<_, i64>(sql);
     for p in params {
         q = q.bind(p);
@@ -39,8 +52,12 @@ pub(crate) async fn read_only_rows(
 ) -> Result<Vec<PgRow>, sqlx::Error> {
     use rods_genquery2::SqlParam;
     let mut tx = c.begin().await?;
-    sqlx::query("SET LOCAL TRANSACTION READ ONLY").execute(&mut *tx).await?;
-    sqlx::query(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'")).execute(&mut *tx).await?;
+    sqlx::query("SET LOCAL TRANSACTION READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(&format!("SET LOCAL statement_timeout = '{timeout_ms}ms'"))
+        .execute(&mut *tx)
+        .await?;
     let mut q = sqlx::query(sql);
     for p in params {
         q = match p {

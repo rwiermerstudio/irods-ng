@@ -16,13 +16,12 @@ use axum::http::StatusCode;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::{
-    normalize_rel_key, BackendInfo, ObjectStream, ResponseRange, StorageBackend, StorageError,
-    StorageResult,
-    VaultStat, SUPPORTED_BACKENDS,
-};
 #[cfg(test)]
 use super::parse_range_header;
+use super::{
+    normalize_rel_key, BackendInfo, ObjectStream, ResponseRange, StorageBackend, StorageError,
+    StorageResult, VaultStat, SUPPORTED_BACKENDS,
+};
 
 pub fn resolve_safe_path(vault_root: &Path, rel: &str) -> StorageResult<PathBuf> {
     let key = normalize_rel_key(vault_root.to_str(), rel)?;
@@ -39,7 +38,10 @@ pub struct PosixBackend {
 
 impl PosixBackend {
     pub fn new(vault_root: PathBuf) -> Self {
-        PosixBackend { vault_root, upload_hashes: Arc::default() }
+        PosixBackend {
+            vault_root,
+            upload_hashes: Arc::default(),
+        }
     }
 
     fn path(&self, physical_path: &str) -> StorageResult<PathBuf> {
@@ -341,7 +343,11 @@ impl UploadHashes {
         }
         map.insert(
             replica_id,
-            UploadHash { hasher: Sha256::new(), upto: 0, ahead_min: u64::MAX },
+            UploadHash {
+                hasher: Sha256::new(),
+                upto: 0,
+                ahead_min: u64::MAX,
+            },
         );
     }
 
@@ -379,7 +385,10 @@ mod upload_hash_tests {
         hashes.track_write(rid, 0, b"1234"); // ends exactly where the other starts
         hashes.track_write(rid, 8, b"9"); // still not contiguous with upto=4? it is ahead
         let h = hashes.forget(rid).expect("tracked");
-        assert_eq!(h.upto, 4, "only the in-order prefix is hashed; the rest comes from the file");
+        assert_eq!(
+            h.upto, 4,
+            "only the in-order prefix is hashed; the rest comes from the file"
+        );
         assert_eq!(h.hasher.finalize().to_vec(), sha(b"1234"));
     }
 

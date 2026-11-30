@@ -19,14 +19,20 @@ pub(crate) struct CollRow {
     pub inherit: bool,
 }
 
-const COLS: &str = "collection_id, parent_id, path, owner_id, legacy_id, coll_inheritance = '1' AS inherit";
+const COLS: &str =
+    "collection_id, parent_id, path, owner_id, legacy_id, coll_inheritance = '1' AS inherit";
 
 /// The collection at `path`, if any.
-pub(crate) async fn find(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<CollRow>, OpError> {
-    Ok(sqlx::query_as(&format!("SELECT {COLS} FROM collections WHERE path = $1"))
-        .bind(path.as_str())
-        .fetch_optional(c)
-        .await?)
+pub(crate) async fn find(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Option<CollRow>, OpError> {
+    Ok(
+        sqlx::query_as(&format!("SELECT {COLS} FROM collections WHERE path = $1"))
+            .bind(path.as_str())
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 /// The collection at `path`, or `NotFound`.
@@ -37,27 +43,36 @@ pub(crate) async fn require(c: &mut PgConnection, path: &LogicalPath) -> Result<
 }
 
 /// Only the id of the collection at `path`: the most common lookup.
-pub(crate) async fn find_id(c: &mut PgConnection, path: &LogicalPath) -> Result<Option<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(path.as_str())
-        .fetch_optional(c)
-        .await?)
+pub(crate) async fn find_id(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Option<Uuid>, OpError> {
+    Ok(
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(path.as_str())
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 /// Like `find_id` for a path that is not (yet) a `LogicalPath`, as the call sites that
 /// still carry `String` paths need during the migration. The string is matched as is.
 pub(crate) async fn find_id_raw(c: &mut PgConnection, path: &str) -> Result<Option<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
-        .bind(path)
-        .fetch_optional(c)
-        .await?)
+    Ok(
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path = $1")
+            .bind(path)
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 pub(crate) async fn by_id(c: &mut PgConnection, id: Uuid) -> Result<Option<CollRow>, OpError> {
-    Ok(sqlx::query_as(&format!("SELECT {COLS} FROM collections WHERE collection_id = $1"))
-        .bind(id)
-        .fetch_optional(c)
-        .await?)
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLS} FROM collections WHERE collection_id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(c)
+    .await?)
 }
 
 /// Whether the collection has a sub-collection or a data object.
@@ -72,11 +87,16 @@ pub(crate) async fn has_children(c: &mut PgConnection, id: Uuid) -> Result<bool,
 }
 
 /// Ids of every collection strictly below `path` (escaped `LIKE`).
-pub(crate) async fn descendant_ids(c: &mut PgConnection, path: &LogicalPath) -> Result<Vec<Uuid>, OpError> {
-    Ok(sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
-        .bind(path.like_prefix())
-        .fetch_all(c)
-        .await?)
+pub(crate) async fn descendant_ids(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+) -> Result<Vec<Uuid>, OpError> {
+    Ok(
+        sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
+            .bind(path.like_prefix())
+            .fetch_all(c)
+            .await?,
+    )
 }
 
 // ---- write side ----
@@ -123,15 +143,19 @@ pub(crate) async fn insert_if_absent(
     .bind(owner)
     .execute(&mut *c)
     .await?;
-    find_id(c, path)
-        .await?
-        .ok_or_else(|| OpError::Internal(anyhow::anyhow!("collection {path} vanished after insert")))
+    find_id(c, path).await?.ok_or_else(|| {
+        OpError::Internal(anyhow::anyhow!("collection {path} vanished after insert"))
+    })
 }
 
 /// Create the missing collections from the top down to `path`, owned by `owner`, and
 /// return the id of `path`. For collections the server itself needs (zone, home and
 /// trash collections): no permission check and no ACL inheritance.
-pub(crate) async fn ensure_chain(c: &mut PgConnection, path: &LogicalPath, owner: Uuid) -> Result<Uuid, OpError> {
+pub(crate) async fn ensure_chain(
+    c: &mut PgConnection,
+    path: &LogicalPath,
+    owner: Uuid,
+) -> Result<Uuid, OpError> {
     let mut parent: Option<Uuid> = None;
     for cur in path.ancestors_and_self() {
         let id = match find_id(c, &cur).await? {
@@ -220,7 +244,11 @@ pub(crate) async fn delete_subtree(
 }
 
 /// Whether a collection or a data object is at `parent/name`.
-pub(crate) async fn name_taken(c: &mut PgConnection, parent: &CollRow, name: &str) -> Result<bool, OpError> {
+pub(crate) async fn name_taken(
+    c: &mut PgConnection,
+    parent: &CollRow,
+    name: &str,
+) -> Result<bool, OpError> {
     Ok(sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM data_objects WHERE collection_id = $1 AND name = $2) \
              OR EXISTS(SELECT 1 FROM collections WHERE path = $3)",
@@ -234,15 +262,22 @@ pub(crate) async fn name_taken(c: &mut PgConnection, parent: &CollRow, name: &st
 
 /// Set or clear the ACL inheritance flag on the collection at `root`, and on every
 /// collection below it if `recursive`. Returns how many collections changed.
-pub(crate) async fn set_inheritance(c: &mut PgConnection, root: &LogicalPath, recursive: bool, on: bool) -> Result<u64, OpError> {
-    Ok(sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)")
-        .bind(if on { "1" } else { "" })
-        .bind(root.as_str())
-        .bind(recursive)
-        .bind(root.like_prefix())
-        .execute(c)
-        .await?
-        .rows_affected())
+pub(crate) async fn set_inheritance(
+    c: &mut PgConnection,
+    root: &LogicalPath,
+    recursive: bool,
+    on: bool,
+) -> Result<u64, OpError> {
+    Ok(sqlx::query(
+        "UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)",
+    )
+    .bind(if on { "1" } else { "" })
+    .bind(root.as_str())
+    .bind(recursive)
+    .bind(root.like_prefix())
+    .execute(c)
+    .await?
+    .rows_affected())
 }
 
 /// Set the collection's modification time (seconds since the epoch).
@@ -257,10 +292,12 @@ pub(crate) async fn set_mtime(c: &mut PgConnection, id: Uuid, secs: i64) -> Resu
 
 /// The collection's modification time in seconds since the epoch.
 pub(crate) async fn mtime(c: &mut PgConnection, id: Uuid) -> Result<i64, OpError> {
-    Ok(sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM collections WHERE collection_id = $1")
-        .bind(id)
-        .fetch_one(c)
-        .await?)
+    Ok(sqlx::query_scalar(
+        "SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM collections WHERE collection_id = $1",
+    )
+    .bind(id)
+    .fetch_one(c)
+    .await?)
 }
 
 /// Whether the collection at `path` exists and has a sub-collection or a data object.
@@ -276,7 +313,11 @@ pub(crate) async fn occupied_at(c: &mut PgConnection, path: &str) -> Result<bool
 }
 
 /// Delete the collection at `path` if `owner` owns it.
-pub(crate) async fn delete_owned_at(c: &mut PgConnection, path: &str, owner: Uuid) -> Result<(), OpError> {
+pub(crate) async fn delete_owned_at(
+    c: &mut PgConnection,
+    path: &str,
+    owner: Uuid,
+) -> Result<(), OpError> {
     sqlx::query("DELETE FROM collections WHERE path = $1 AND owner_id = $2")
         .bind(path)
         .bind(owner)

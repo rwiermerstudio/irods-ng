@@ -24,12 +24,18 @@ pub(crate) struct IrodsError {
 
 impl IrodsError {
     pub fn new(code: i32, msg: impl Into<String>) -> Self {
-        Self { code, msg: msg.into() }
+        Self {
+            code,
+            msg: msg.into(),
+        }
     }
 
     /// An error reply with the status code only, as most stock-iRODS lookups answer.
     pub fn code(code: i32) -> Self {
-        Self { code, msg: String::new() }
+        Self {
+            code,
+            msg: String::new(),
+        }
     }
 }
 
@@ -56,7 +62,10 @@ impl From<crate::ApiError> for IrodsError {
 impl From<crate::error::OpError> for IrodsError {
     fn from(e: crate::error::OpError) -> Self {
         e.log_if_server_side();
-        Self { code: e.irods_code(), msg: e.public_message() }
+        Self {
+            code: e.irods_code(),
+            msg: e.public_message(),
+        }
     }
 }
 
@@ -91,17 +100,26 @@ pub(crate) fn disposition(e: anyhow::Error) -> Disposition {
         return Disposition::Reply(from_sqlx(db), Some(format!("{e:#}")));
     }
     if let Some(op) = e.downcast_ref::<crate::error::OpError>() {
-        let cause = matches!(op, crate::error::OpError::Internal(_) | crate::error::OpError::Mover(_))
-            .then(|| format!("{e:#}"));
+        let cause = matches!(
+            op,
+            crate::error::OpError::Internal(_) | crate::error::OpError::Mover(_)
+        )
+        .then(|| format!("{e:#}"));
         return Disposition::Reply(
-            IrodsError { code: op.irods_code(), msg: op.public_message() },
+            IrodsError {
+                code: op.irods_code(),
+                msg: op.public_message(),
+            },
             cause,
         );
     }
     if e.downcast_ref::<std::io::Error>().is_some() {
         return Disposition::Close(e);
     }
-    Disposition::Reply(IrodsError::new(SYS_INTERNAL_ERR, "internal error"), Some(format!("{e:#}")))
+    Disposition::Reply(
+        IrodsError::new(SYS_INTERNAL_ERR, "internal error"),
+        Some(format!("{e:#}")),
+    )
 }
 
 fn from_sqlx(e: &sqlx::Error) -> IrodsError {
@@ -119,9 +137,9 @@ fn from_sqlx(e: &sqlx::Error) -> IrodsError {
 pub(crate) fn audit_status(code: i32) -> &'static str {
     match code {
         c if c >= 0 => "ok",
-        CAT_NO_ACCESS_PERMISSION | CAT_INSUFFICIENT_PRIVILEGE_LEVEL | CAT_INVALID_AUTHENTICATION => {
-            "denied"
-        }
+        CAT_NO_ACCESS_PERMISSION
+        | CAT_INSUFFICIENT_PRIVILEGE_LEVEL
+        | CAT_INVALID_AUTHENTICATION => "denied",
         _ => "error",
     }
 }
@@ -134,7 +152,9 @@ mod tests {
     fn irods_error_passes_through_anyhow() {
         let e: anyhow::Error = IrodsError::new(USER_FILE_DOES_NOT_EXIST, "nope").into();
         match disposition(e) {
-            Disposition::Reply(ie, _) => assert_eq!(ie, IrodsError::new(USER_FILE_DOES_NOT_EXIST, "nope")),
+            Disposition::Reply(ie, _) => {
+                assert_eq!(ie, IrodsError::new(USER_FILE_DOES_NOT_EXIST, "nope"))
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -157,7 +177,13 @@ mod tests {
         let cases: [(OpError, i32); 3] = [
             (OpError::NotFound("/z/x".into()), USER_FILE_DOES_NOT_EXIST),
             (OpError::from(sqlx::Error::PoolTimedOut), CAT_SQL_ERR),
-            (OpError::Policy { code: -1_100_000, reason: "locked".into() }, -1_100_000),
+            (
+                OpError::Policy {
+                    code: -1_100_000,
+                    reason: "locked".into(),
+                },
+                -1_100_000,
+            ),
         ];
         for (op, code) in cases {
             match disposition(op.into()) {

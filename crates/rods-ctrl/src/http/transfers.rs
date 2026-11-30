@@ -1,10 +1,13 @@
 //! `/v1/transfers` and `/v1/objects/copy`: uploads, downloads and copies through the mover.
 
 use anyhow::Result;
-use axum::Json;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use rods_core::{verify_receipt, CompleteUploadRequest, InitiateDownloadRequest, InitiateDownloadResponse, InitiateUploadRequest, InitiateUploadResponse, TicketOp};
+use axum::Json;
+use rods_core::{
+    verify_receipt, CompleteUploadRequest, InitiateDownloadRequest, InitiateDownloadResponse,
+    InitiateUploadRequest, InitiateUploadResponse, TicketOp,
+};
 use serde::Deserialize;
 
 use crate::{ctx, error, mover, ops, path};
@@ -26,17 +29,40 @@ pub(crate) async fn initiate_upload(
 ) -> Result<Json<InitiateUploadResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let ctx = ctx::OpCtx::from_http(&state, &claims);
-    let h = ops::write::begin(&ctx, http_write_req(&req.logical_path, req.resource_name.clone(), req.force, req.size_bytes)?).await?;
+    let h = ops::write::begin(
+        &ctx,
+        http_write_req(
+            &req.logical_path,
+            req.resource_name.clone(),
+            req.force,
+            req.size_bytes,
+        )?,
+    )
+    .await?;
     let ticket = state
         .mover
-        .client_ticket(&h.replica, TicketOp::Upload, req.size_bytes.max(1), transfer_ticket_ttl_secs(req.size_bytes))
+        .client_ticket(
+            &h.replica,
+            TicketOp::Upload,
+            req.size_bytes.max(1),
+            transfer_ticket_ttl_secs(req.size_bytes),
+        )
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(InitiateUploadResponse { replica_id: h.replica.replica_id, mover_url: h.replica.mover_url, ticket }))
+    Ok(Json(InitiateUploadResponse {
+        replica_id: h.replica.replica_id,
+        mover_url: h.replica.mover_url,
+        ticket,
+    }))
 }
 
 /// A `write::begin` request for an HTTP upload: the client sends the whole object, so an
 /// existing replica is emptied first.
-pub(crate) fn http_write_req(path: &str, resource: Option<String>, force: bool, size: u64) -> Result<ops::write::WriteReq, ApiError> {
+pub(crate) fn http_write_req(
+    path: &str,
+    resource: Option<String>,
+    force: bool,
+    size: u64,
+) -> Result<ops::write::WriteReq, ApiError> {
     Ok(ops::write::WriteReq {
         path: path::LogicalPath::parse(path)?,
         purpose: ops::write::Purpose::Write,
@@ -56,11 +82,18 @@ pub(crate) async fn complete_upload(
     Json(req): Json<CompleteUploadRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let receipt = verify_receipt(&req.signed_receipt, &state.mover_vk)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, format!("invalid commit receipt: {e}")))?;
+    let receipt = verify_receipt(&req.signed_receipt, &state.mover_vk).map_err(|e| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            format!("invalid commit receipt: {e}"),
+        )
+    })?;
     let ctx = ctx::OpCtx::from_http(&state, &claims);
     let h = ops::write::resume(&ctx, receipt.replica_id).await?;
-    let written = mover::Written { bytes: receipt.bytes_written, sha256_hex: receipt.sha256 };
+    let written = mover::Written {
+        bytes: receipt.bytes_written,
+        sha256_hex: receipt.sha256,
+    };
     ops::write::commit(&ctx, &h, &written, None).await?;
     Ok(StatusCode::OK)
 }
@@ -96,7 +129,12 @@ pub(crate) async fn copy_object_endpoint(
     };
     let out = match ops::copy::copy(&ctx, copy).await {
         Ok(out) => out,
-        Err(error::OpError::Mover(e)) => return Err(ApiError(StatusCode::BAD_GATEWAY, format!("copy failed: {e:#}"))),
+        Err(error::OpError::Mover(e)) => {
+            return Err(ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("copy failed: {e:#}"),
+            ))
+        }
         Err(e) => return Err(e.into()),
     };
     Ok(Json(serde_json::json!({
@@ -114,18 +152,29 @@ pub(crate) async fn initiate_download(
     let ctx = ctx::OpCtx::from_http(&state, &claims);
     let h = ops::read::open(
         &ctx,
-        ops::read::ReadReq { path: path::LogicalPath::parse(&req.logical_path)?, resource: req.resource_name },
+        ops::read::ReadReq {
+            path: path::LogicalPath::parse(&req.logical_path)?,
+            resource: req.resource_name,
+        },
     )
     .await?;
     let ticket = state
         .mover
-        .client_ticket(&h.replica, TicketOp::Download, h.size, transfer_ticket_ttl_secs(h.size))
+        .client_ticket(
+            &h.replica,
+            TicketOp::Download,
+            h.size,
+            transfer_ticket_ttl_secs(h.size),
+        )
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(InitiateDownloadResponse {
         replica_id: h.replica.replica_id,
         size_bytes: h.size,
         // The API promises hex sha256; the catalog holds the iRODS form.
-        sha256: h.checksum.as_deref().and_then(crate::mover::sha256_hex_from_catalog),
+        sha256: h
+            .checksum
+            .as_deref()
+            .and_then(crate::mover::sha256_hex_from_catalog),
         mover_url: h.replica.mover_url,
         ticket,
     }))

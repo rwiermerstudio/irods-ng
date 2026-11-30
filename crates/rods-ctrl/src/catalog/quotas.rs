@@ -40,7 +40,11 @@ pub(crate) async fn usage(c: &mut PgConnection, coll_path: &str) -> Result<(i64,
 
 /// The quotas on `coll_path` and its ancestors; with `lock`, locked until the transaction
 /// ends (in a fixed order, so concurrent writers do not deadlock).
-pub(crate) async fn covering(c: &mut PgConnection, coll_path: &str, lock: bool) -> Result<Vec<QuotaRow>, OpError> {
+pub(crate) async fn covering(
+    c: &mut PgConnection,
+    coll_path: &str,
+    lock: bool,
+) -> Result<Vec<QuotaRow>, OpError> {
     let sql = format!(
         "{SELECT} WHERE $1 = c.path OR starts_with($1, c.path || '/') ORDER BY q.collection_id{}",
         if lock { " FOR UPDATE OF q" } else { "" }
@@ -49,7 +53,12 @@ pub(crate) async fn covering(c: &mut PgConnection, coll_path: &str, lock: bool) 
 }
 
 /// Add a delta to the counters of the quotas `ids` (never below 0).
-pub(crate) async fn add_delta(c: &mut PgConnection, ids: &[Uuid], d_objects: i64, d_bytes: i64) -> Result<(), OpError> {
+pub(crate) async fn add_delta(
+    c: &mut PgConnection,
+    ids: &[Uuid],
+    d_objects: i64,
+    d_bytes: i64,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE logical_quotas \
          SET current_objects = GREATEST(0, current_objects + $1), \
@@ -66,7 +75,12 @@ pub(crate) async fn add_delta(c: &mut PgConnection, ids: &[Uuid], d_objects: i64
 }
 
 /// Add a delta to the counters of every quota on `coll_path` or its ancestors.
-pub(crate) async fn add_delta_under(c: &mut PgConnection, coll_path: &str, d_objects: i64, d_bytes: i64) -> Result<(), OpError> {
+pub(crate) async fn add_delta_under(
+    c: &mut PgConnection,
+    coll_path: &str,
+    d_objects: i64,
+    d_bytes: i64,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE logical_quotas q \
          SET current_objects = GREATEST(0, q.current_objects + $1), \
@@ -113,7 +127,10 @@ pub(crate) async fn upsert(
 }
 
 /// Every quota by path, or only the one on `path`.
-pub(crate) async fn list(c: &mut PgConnection, path: Option<&str>) -> Result<Vec<QuotaRow>, OpError> {
+pub(crate) async fn list(
+    c: &mut PgConnection,
+    path: Option<&str>,
+) -> Result<Vec<QuotaRow>, OpError> {
     let sql = format!("{SELECT} WHERE $1::text IS NULL OR c.path = $1 ORDER BY c.path");
     Ok(sqlx::query_as(&sql).bind(path).fetch_all(c).await?)
 }

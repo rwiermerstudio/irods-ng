@@ -1,11 +1,14 @@
 //! `/v1/objects`: delete, register, system metadata, move and restore.
 
 use anyhow::Result;
-use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use rods_core::{ModifySysMetaRequest, MovePathRequest, PermissionLevel, RegisterObjectRequest, SessionClaims, SysMetaInfo};
+use axum::Json;
 use rods_core::TargetKind;
+use rods_core::{
+    ModifySysMetaRequest, MovePathRequest, PermissionLevel, RegisterObjectRequest, SessionClaims,
+    SysMetaInfo,
+};
 use serde::Deserialize;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -23,8 +26,12 @@ pub(crate) struct DeleteObjectQuery {
     pub unregister: bool,
 }
 
-pub(crate) async fn require_object_unlocked(pool: &PgPool, object_id: Uuid) -> Result<(), ApiError> {
-    let locked = crate::catalog::replicas::is_locked(&mut *pool.acquire().await?, object_id).await?;
+pub(crate) async fn require_object_unlocked(
+    pool: &PgPool,
+    object_id: Uuid,
+) -> Result<(), ApiError> {
+    let locked =
+        crate::catalog::replicas::is_locked(&mut *pool.acquire().await?, object_id).await?;
     if locked {
         return Err(ApiError(
             StatusCode::LOCKED,
@@ -50,7 +57,11 @@ pub(crate) async fn delete_object(
     } else {
         UnlinkMode::Trash
     };
-    unlink(&ctx::OpCtx::from_http(&state, &claims), UnlinkReq { path, mode }).await?;
+    unlink(
+        &ctx::OpCtx::from_http(&state, &claims),
+        UnlinkReq { path, mode },
+    )
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -78,8 +89,9 @@ pub(crate) async fn register_object(
 
     let leaf = resc::resolve_upload_leaf(&state, req.resource_name.as_deref()).await?;
 
-    let existing_obj: Option<Uuid> = crate::catalog::objects::find_id(&mut *state.pool.acquire().await?, coll_id, &obj_name)
-    .await?;
+    let existing_obj: Option<Uuid> =
+        crate::catalog::objects::find_id(&mut *state.pool.acquire().await?, coll_id, &obj_name)
+            .await?;
 
     let is_new = existing_obj.is_none();
     if let Some(oid) = existing_obj {
@@ -115,7 +127,13 @@ pub(crate) async fn register_object(
         req.checksum.as_deref(),
     )
     .await?;
-    quota::apply_logical_quota_delta(&mut tx, &coll_path, if is_new { 1 } else { 0 }, req.size_bytes.max(0)).await?;
+    quota::apply_logical_quota_delta(
+        &mut tx,
+        &coll_path,
+        if is_new { 1 } else { 0 },
+        req.size_bytes.max(0),
+    )
+    .await?;
     tx.commit().await?;
 
     if is_new {
@@ -134,13 +152,13 @@ pub(crate) async fn get_sysmeta(
     let claims = authenticate(&headers, &state)?;
     let (coll_path, obj_name) = split_logical_path(&q.path)?;
     let row = catalog::objects::sysmeta(&mut *state.pool.acquire().await?, &coll_path, &obj_name)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("data object not found: {}", q.path),
-        )
-    })?;
+        .await?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("data object not found: {}", q.path),
+            )
+        })?;
 
     let object_id = row.object_id;
     acl::require_permission(
@@ -171,7 +189,11 @@ pub(crate) async fn modify_sysmeta(
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let (coll_path, obj_name) = split_logical_path(&req.logical_path)?;
-    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &obj_name)
+    let object_id: Uuid = crate::catalog::objects::find_id_raw(
+        &mut *state.pool.acquire().await?,
+        &coll_path,
+        &obj_name,
+    )
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -201,7 +223,14 @@ pub(crate) async fn modify_sysmeta(
             ));
         }
     };
-    catalog::objects::set_sys_attr(&mut *state.pool.acquire().await?, object_id, attr, value, true).await?;
+    catalog::objects::set_sys_attr(
+        &mut *state.pool.acquire().await?,
+        object_id,
+        attr,
+        value,
+        true,
+    )
+    .await?;
 
     Ok(StatusCode::OK)
 }
@@ -214,7 +243,11 @@ pub(crate) async fn move_path(
     let claims = authenticate(&headers, &state)?;
     let src = path::LogicalPath::parse(&normalize_path(&req.src)?)?;
     let dst = path::LogicalPath::parse(&normalize_path(&req.dst)?)?;
-    ops::rename::rename(&ctx::OpCtx::from_http(&state, &claims), ops::rename::RenameReq { src, dst }).await?;
+    ops::rename::rename(
+        &ctx::OpCtx::from_http(&state, &claims),
+        ops::rename::RenameReq { src, dst },
+    )
+    .await?;
     Ok(StatusCode::OK)
 }
 
@@ -236,14 +269,15 @@ pub(crate) async fn resolve_replica_for_restore(
     resource: Option<&str>,
 ) -> Result<(Uuid, String, String), ApiError> {
     let (coll_path, name) = split_logical_path(logical_path)?;
-    let object_id: Uuid = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &name)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("data object not found: {logical_path}"),
-        )
-    })?;
+    let object_id: Uuid =
+        crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, &coll_path, &name)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("data object not found: {logical_path}"),
+                )
+            })?;
 
     acl::require_permission(
         &state.pool,
@@ -255,13 +289,13 @@ pub(crate) async fn resolve_replica_for_restore(
     .await?;
 
     catalog::replicas::restore_source(&mut *state.pool.acquire().await?, object_id, resource)
-    .await?
-    .ok_or_else(|| {
-        ApiError(
-            StatusCode::NOT_FOUND,
-            format!("no good replica found for {logical_path}"),
-        )
-    })
+        .await?
+        .ok_or_else(|| {
+            ApiError(
+                StatusCode::NOT_FOUND,
+                format!("no good replica found for {logical_path}"),
+            )
+        })
 }
 
 pub(crate) async fn restore_object_endpoint(
@@ -272,13 +306,25 @@ pub(crate) async fn restore_object_endpoint(
     let claims = authenticate(&headers, &state)?;
     let (replica_id, physical_path, mover_url) =
         resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
-    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url };
+    let loc = mover::ReplicaLoc {
+        replica_id,
+        physical_path,
+        mover_url,
+    };
     let reply = state
         .mover
         .restore(&loc, q.days, q.tier.as_deref())
         .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore failed: {e:#}")))?;
-    Ok(mover_passthrough(reply, serde_json::json!({ "status": "unknown" })))
+        .map_err(|e| {
+            ApiError(
+                StatusCode::BAD_GATEWAY,
+                format!("mover restore failed: {e:#}"),
+            )
+        })?;
+    Ok(mover_passthrough(
+        reply,
+        serde_json::json!({ "status": "unknown" }),
+    ))
 }
 
 pub(crate) async fn restore_status_endpoint(
@@ -289,17 +335,28 @@ pub(crate) async fn restore_status_endpoint(
     let claims = authenticate(&headers, &state)?;
     let (replica_id, physical_path, mover_url) =
         resolve_replica_for_restore(&state, &claims, &q.path, q.resource.as_deref()).await?;
-    let loc = mover::ReplicaLoc { replica_id, physical_path, mover_url };
-    let reply = state
-        .mover
-        .restore_status(&loc)
-        .await
-        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("mover restore status failed: {e:#}")))?;
-    Ok(mover_passthrough(reply, serde_json::json!({ "error": "invalid mover response" })))
+    let loc = mover::ReplicaLoc {
+        replica_id,
+        physical_path,
+        mover_url,
+    };
+    let reply = state.mover.restore_status(&loc).await.map_err(|e| {
+        ApiError(
+            StatusCode::BAD_GATEWAY,
+            format!("mover restore status failed: {e:#}"),
+        )
+    })?;
+    Ok(mover_passthrough(
+        reply,
+        serde_json::json!({ "error": "invalid mover response" }),
+    ))
 }
 
 /// A mover reply as the HTTP response, with `fallback` for a body that is not JSON.
-pub(crate) fn mover_passthrough(reply: mover::MoverReply, fallback: serde_json::Value) -> (StatusCode, Json<serde_json::Value>) {
+pub(crate) fn mover_passthrough(
+    reply: mover::MoverReply,
+    fallback: serde_json::Value,
+) -> (StatusCode, Json<serde_json::Value>) {
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     (status, Json(reply.body.unwrap_or(fallback)))
 }
@@ -311,7 +368,9 @@ pub(crate) async fn replicate_object(
     Json(req): Json<rods_core::ReplicateRequest>,
 ) -> Result<Json<rods_core::ReplicateResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    Ok(Json(ops::replica::replicate(&ctx::OpCtx::from_http(&state, &claims), &req).await?))
+    Ok(Json(
+        ops::replica::replicate(&ctx::OpCtx::from_http(&state, &claims), &req).await?,
+    ))
 }
 
 /// `POST /v1/objects/trim` (`itrim`): trim redundant replicas while keeping `min_copies`.
@@ -321,5 +380,7 @@ pub(crate) async fn trim_object(
     Json(req): Json<rods_core::TrimRequest>,
 ) -> Result<Json<rods_core::TrimResponse>, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    Ok(Json(ops::replica::trim(&ctx::OpCtx::from_http(&state, &claims), &req, None).await?))
+    Ok(Json(
+        ops::replica::trim(&ctx::OpCtx::from_http(&state, &claims), &req, None).await?,
+    ))
 }

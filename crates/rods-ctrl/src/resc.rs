@@ -228,7 +228,10 @@ pub(crate) fn collect_descendant_leaves(
         return;
     }
     if is_leaf_kind(&node.kind) {
-        if !out.iter().any(|existing| existing.resource_id == node.resource_id) {
+        if !out
+            .iter()
+            .any(|existing| existing.resource_id == node.resource_id)
+        {
             out.push(node.clone());
         }
         return;
@@ -343,10 +346,9 @@ pub(crate) async fn resolve_upload_leaf(
     let nodes = state.resc_cache.get_or_load(&state.pool).await?;
 
     if let Some(name) = resource_name {
-        let root = nodes
-            .values()
-            .find(|n| n.name == name)
-            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("resource not found: {name}")))?;
+        let root = nodes.values().find(|n| n.name == name).ok_or_else(|| {
+            ApiError(StatusCode::NOT_FOUND, format!("resource not found: {name}"))
+        })?;
         let mut visited = HashSet::new();
         return resolve_upload_leaf_in_tree(&nodes, root.resource_id, &mut visited).ok_or_else(
             || {
@@ -422,13 +424,19 @@ pub(crate) async fn root_name(state: &AppState, resource_id: Uuid) -> Result<Str
     let nodes = state.resc_cache.get_or_load(&state.pool).await?;
     let mut id = resource_id;
     let mut seen = HashSet::new();
-    while let Some(parent) = nodes.get(&id).and_then(|n| n.parent_id).filter(|p| seen.insert(*p)) {
+    while let Some(parent) = nodes
+        .get(&id)
+        .and_then(|n| n.parent_id)
+        .filter(|p| seen.insert(*p))
+    {
         id = parent;
     }
-    nodes
-        .get(&id)
-        .map(|n| n.name.clone())
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("resource not found: {resource_id}")))
+    nodes.get(&id).map(|n| n.name.clone()).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            format!("resource not found: {resource_id}"),
+        )
+    })
 }
 
 #[cfg(test)]

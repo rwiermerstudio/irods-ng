@@ -38,12 +38,18 @@ fn resolve_col(v: &serde_json::Value) -> Result<i32, ApiError> {
         if let Ok(n) = s.parse::<i32>() {
             return Ok(n);
         }
-        return genquery1::lookup_col_id_by_name(s)
-            .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, format!("unknown GenQuery column: {s}")));
+        return genquery1::lookup_col_id_by_name(s).ok_or_else(|| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                format!("unknown GenQuery column: {s}"),
+            )
+        });
     }
-    Err(ApiError(StatusCode::BAD_REQUEST, "invalid column specifier".into()))
+    Err(ApiError(
+        StatusCode::BAD_REQUEST,
+        "invalid column specifier".into(),
+    ))
 }
-
 
 pub async fn internal_genquery1(
     State(state): State<AppState>,
@@ -69,14 +75,8 @@ pub async fn internal_genquery1(
     };
     let effective_admin = claims.is_admin
         || (req.as_admin && is_internal_privileged(&state, &headers, &claims, uds_trusted));
-    let resp = genquery1::execute_genquery1(
-        &state.pool,
-        claims.principal_id,
-        effective_admin,
-        &gq,
-    )
-    .await
-    .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let resp = genquery1::execute_genquery1(&state.pool, claims.principal_id, effective_admin, &gq)
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(resp))
 }
-

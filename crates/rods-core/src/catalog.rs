@@ -117,7 +117,9 @@ macro_rules! text_enum_sqlx {
             }
         }
         impl<'r> sqlx::Decode<'r, sqlx::Postgres> for $t {
-            fn decode(value: sqlx::postgres::PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
+            fn decode(
+                value: sqlx::postgres::PgValueRef<'r>,
+            ) -> Result<Self, sqlx::error::BoxDynError> {
                 let s = <&str as sqlx::Decode<sqlx::Postgres>>::decode(value)?;
                 Ok(s.parse()?)
             }
@@ -138,7 +140,10 @@ pub struct UnknownValue {
 
 impl UnknownValue {
     fn new(what: &'static str, value: &str) -> Self {
-        Self { what, value: value.to_string() }
+        Self {
+            what,
+            value: value.to_string(),
+        }
     }
 }
 
@@ -163,7 +168,10 @@ mod tests {
             ReplicaStatus::Stale,
         ] {
             assert_eq!(s.as_str().parse::<ReplicaStatus>().unwrap(), s);
-            assert_eq!(serde_json::to_string(&s).unwrap(), format!("\"{}\"", s.as_str()));
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
         }
         assert!("ok".parse::<ReplicaStatus>().is_err());
     }

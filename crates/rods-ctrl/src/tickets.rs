@@ -3,13 +3,13 @@
 //! Honors iRODS 5.1 ticket semantics: enforces uses_limit, write_file_limit (without
 //! incrementing past the limit), write_byte_limit, and expiration timestamps.
 
-use rods_core::TargetKind;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use chrono::{DateTime, Utc};
 use rand::distributions::Alphanumeric;
 use rand::Rng;
+use rods_core::TargetKind;
 use rods_core::{CreateTicketRequest, ModifyTicketRequest, PermissionLevel, TicketInfo};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -31,15 +31,15 @@ pub(crate) async fn resolve_ticket_target(
 ) -> Result<(TargetKind, Uuid, String), ApiError> {
     let norm = normalize_path(logical_path)?;
     if let Some(cid) =
-        crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &norm)
-            .await?
+        crate::catalog::collections::find_id_raw(&mut *pool.acquire().await?, &norm).await?
     {
         return Ok((TargetKind::Collection, cid, norm));
     }
     let (coll_path, name) = split_logical_path(&norm)?;
-    let oid: Uuid = crate::catalog::objects::find_id_raw(&mut *pool.acquire().await?, &coll_path, &name)
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("target not found: {norm}")))?;
+    let oid: Uuid =
+        crate::catalog::objects::find_id_raw(&mut *pool.acquire().await?, &coll_path, &name)
+            .await?
+            .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("target not found: {norm}")))?;
     Ok((TargetKind::Object, oid, norm))
 }
 
@@ -93,7 +93,10 @@ pub(crate) async fn create_ticket(
     )
     .await?;
     if !created {
-        return Err(ApiError(StatusCode::CONFLICT, format!("ticket already exists: {ticket_string}")));
+        return Err(ApiError(
+            StatusCode::CONFLICT,
+            format!("ticket already exists: {ticket_string}"),
+        ));
     }
 
     Ok(Json(TicketInfo {
@@ -151,7 +154,9 @@ pub(crate) async fn modify_ticket(
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let mut c = state.pool.acquire().await?;
-    let Some((ticket_id, owner_id)) = crate::catalog::tickets::find(&mut c, &ticket_str, None).await? else {
+    let Some((ticket_id, owner_id)) =
+        crate::catalog::tickets::find(&mut c, &ticket_str, None).await?
+    else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("ticket not found: {ticket_str}"),
@@ -168,39 +173,54 @@ pub(crate) async fn modify_ticket(
                 .trim()
                 .parse()
                 .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid uses limit".into()))?;
-            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::Uses, v.max(0)).await?;
+            crate::catalog::tickets::set_limit(
+                &mut c,
+                ticket_id,
+                crate::catalog::tickets::Limit::Uses,
+                v.max(0),
+            )
+            .await?;
         }
         "write-file" | "write_file" => {
-            let v: i64 = req
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid write-file limit".into()))?;
-            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::WriteFile, v.max(0)).await?;
+            let v: i64 = req.value.trim().parse().map_err(|_| {
+                ApiError(StatusCode::BAD_REQUEST, "invalid write-file limit".into())
+            })?;
+            crate::catalog::tickets::set_limit(
+                &mut c,
+                ticket_id,
+                crate::catalog::tickets::Limit::WriteFile,
+                v.max(0),
+            )
+            .await?;
         }
         "write-byte" | "write_byte" => {
-            let v: i64 = req
-                .value
-                .trim()
-                .parse()
-                .map_err(|_| ApiError(StatusCode::BAD_REQUEST, "invalid write-byte limit".into()))?;
-            crate::catalog::tickets::set_limit(&mut c, ticket_id, crate::catalog::tickets::Limit::WriteByte, v.max(0)).await?;
+            let v: i64 = req.value.trim().parse().map_err(|_| {
+                ApiError(StatusCode::BAD_REQUEST, "invalid write-byte limit".into())
+            })?;
+            crate::catalog::tickets::set_limit(
+                &mut c,
+                ticket_id,
+                crate::catalog::tickets::Limit::WriteByte,
+                v.max(0),
+            )
+            .await?;
         }
         "expire" => {
-            let exp: Option<DateTime<Utc>> = if req.value.trim().is_empty() || req.value.trim() == "0" {
-                None
-            } else {
-                Some(
-                    DateTime::parse_from_rfc3339(req.value.trim())
-                        .map(|d| d.with_timezone(&Utc))
-                        .map_err(|_| {
-                            ApiError(
-                                StatusCode::BAD_REQUEST,
-                                "expire must be RFC3339 timestamp or '0' to clear".into(),
-                            )
-                        })?,
-                )
-            };
+            let exp: Option<DateTime<Utc>> =
+                if req.value.trim().is_empty() || req.value.trim() == "0" {
+                    None
+                } else {
+                    Some(
+                        DateTime::parse_from_rfc3339(req.value.trim())
+                            .map(|d| d.with_timezone(&Utc))
+                            .map_err(|_| {
+                                ApiError(
+                                    StatusCode::BAD_REQUEST,
+                                    "expire must be RFC3339 timestamp or '0' to clear".into(),
+                                )
+                            })?,
+                    )
+                };
             crate::catalog::tickets::set_expiry(&mut c, ticket_id, exp).await?;
         }
         other => {
@@ -221,7 +241,9 @@ pub(crate) async fn delete_ticket(
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
     let mut c = state.pool.acquire().await?;
-    let Some((ticket_id, owner_id)) = crate::catalog::tickets::find(&mut c, &ticket_str, None).await? else {
+    let Some((ticket_id, owner_id)) =
+        crate::catalog::tickets::find(&mut c, &ticket_str, None).await?
+    else {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("ticket not found: {ticket_str}"),

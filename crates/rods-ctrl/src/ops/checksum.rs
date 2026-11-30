@@ -18,12 +18,24 @@ pub(crate) struct ChecksumReq {
 /// catalog has none, or on `force`, the mover computes it and it is recorded. On `verify`
 /// it is computed and compared: `ChecksumMismatch` if it differs from a stored one.
 pub(crate) async fn checksum(ctx: &OpCtx<'_>, req: ChecksumReq) -> Result<String, OpError> {
-    let src = read::open(ctx, ReadReq { path: req.path, resource: None }).await?;
+    let src = read::open(
+        ctx,
+        ReadReq {
+            path: req.path,
+            resource: None,
+        },
+    )
+    .await?;
     let stored = src.irods_checksum.unwrap_or_default();
     if !stored.is_empty() && !req.force && !req.verify {
         return Ok(stored);
     }
-    let actual = ctx.state.mover.checksum(&src.replica).await.map_err(OpError::Mover)?;
+    let actual = ctx
+        .state
+        .mover
+        .checksum(&src.replica)
+        .await
+        .map_err(OpError::Mover)?;
     if req.verify {
         if !stored.is_empty() && stored != actual {
             return Err(OpError::ChecksumMismatch);

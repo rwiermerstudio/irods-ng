@@ -61,7 +61,10 @@ pub(crate) struct TicketRow {
 }
 
 /// Tickets newest first: all of them, or those of `owner`.
-pub(crate) async fn list(c: &mut PgConnection, owner: Option<Uuid>) -> Result<Vec<TicketRow>, OpError> {
+pub(crate) async fn list(
+    c: &mut PgConnection,
+    owner: Option<Uuid>,
+) -> Result<Vec<TicketRow>, OpError> {
     Ok(sqlx::query_as(
         "SELECT t.ticket_id, t.ticket_string, t.ticket_type, t.target_kind, \
                 p.name AS owner_name, t.uses_limit, t.uses_count, \
@@ -82,7 +85,11 @@ pub(crate) async fn list(c: &mut PgConnection, owner: Option<Uuid>) -> Result<Ve
 }
 
 /// `(ticket_id, owner_id)` of the ticket with this string, or (`legacy_id`) this number.
-pub(crate) async fn find(c: &mut PgConnection, s: &str, legacy_id: Option<i64>) -> Result<Option<(Uuid, Uuid)>, OpError> {
+pub(crate) async fn find(
+    c: &mut PgConnection,
+    s: &str,
+    legacy_id: Option<i64>,
+) -> Result<Option<(Uuid, Uuid)>, OpError> {
     Ok(sqlx::query_as(
         "SELECT ticket_id, owner_id FROM tickets \
          WHERE ticket_string = $1 OR ($2::bigint IS NOT NULL AND legacy_id = $2)",
@@ -94,7 +101,10 @@ pub(crate) async fn find(c: &mut PgConnection, s: &str, legacy_id: Option<i64>) 
 }
 
 pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
-    sqlx::query("DELETE FROM tickets WHERE ticket_id = $1").bind(id).execute(c).await?;
+    sqlx::query("DELETE FROM tickets WHERE ticket_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -105,22 +115,37 @@ pub(crate) enum Limit {
     WriteByte,
 }
 
-pub(crate) async fn set_limit(c: &mut PgConnection, id: Uuid, limit: Limit, value: i64) -> Result<(), OpError> {
+pub(crate) async fn set_limit(
+    c: &mut PgConnection,
+    id: Uuid,
+    limit: Limit,
+    value: i64,
+) -> Result<(), OpError> {
     let col = match limit {
         Limit::Uses => "uses_limit",
         Limit::WriteFile => "write_file_limit",
         Limit::WriteByte => "write_byte_limit",
     };
-    sqlx::query(&format!("UPDATE tickets SET {col} = $1 WHERE ticket_id = $2"))
-        .bind(value)
-        .bind(id)
-        .execute(c)
-        .await?;
+    sqlx::query(&format!(
+        "UPDATE tickets SET {col} = $1 WHERE ticket_id = $2"
+    ))
+    .bind(value)
+    .bind(id)
+    .execute(c)
+    .await?;
     Ok(())
 }
 
-pub(crate) async fn set_expiry(c: &mut PgConnection, id: Uuid, at: Option<DateTime<Utc>>) -> Result<(), OpError> {
-    sqlx::query("UPDATE tickets SET expires_at = $1 WHERE ticket_id = $2").bind(at).bind(id).execute(c).await?;
+pub(crate) async fn set_expiry(
+    c: &mut PgConnection,
+    id: Uuid,
+    at: Option<DateTime<Utc>>,
+) -> Result<(), OpError> {
+    sqlx::query("UPDATE tickets SET expires_at = $1 WHERE ticket_id = $2")
+        .bind(at)
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -152,6 +177,9 @@ pub(crate) async fn usable(
 }
 
 pub(crate) async fn count_use(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
-    sqlx::query("UPDATE tickets SET uses_count = uses_count + 1 WHERE ticket_id = $1").bind(id).execute(c).await?;
+    sqlx::query("UPDATE tickets SET uses_count = uses_count + 1 WHERE ticket_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }

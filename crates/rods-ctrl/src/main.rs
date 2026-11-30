@@ -1,7 +1,7 @@
 mod acl;
-mod best_effort;
 mod audit;
 mod auth;
+mod best_effort;
 mod catalog;
 mod config;
 mod ctx;
@@ -28,7 +28,6 @@ mod state;
 mod tickets;
 mod yoda;
 
-
 use anyhow::{Context, Result};
 use argon2::password_hash::SaltString;
 use argon2::{Argon2, PasswordHasher};
@@ -54,7 +53,9 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
 /// For the CLI commands that set passwords: the native-password key, loaded from the ctrl
 /// private key (`--ctrl-private-key-file` or the credentials directory) when
 /// `--native-passwords` is on.
-fn native_pw_key_for_cli(args: &config::NativePwArgs) -> Result<Option<rods_core::Zeroizing<[u8; 32]>>> {
+fn native_pw_key_for_cli(
+    args: &config::NativePwArgs,
+) -> Result<Option<rods_core::Zeroizing<[u8; 32]>>> {
     if !args.native_passwords {
         return Ok(None);
     }
@@ -65,7 +66,9 @@ fn native_pw_key_for_cli(args: &config::NativePwArgs) -> Result<Option<rods_core
     })
     .context("RODS_NATIVE_PASSWORDS needs the ctrl private key to store the password secret")?;
     let sk = signing_key_from_b64(&key)?;
-    Ok(Some(rods_core::Zeroizing::new(native_pw::key_from_signing_key(&sk))))
+    Ok(Some(rods_core::Zeroizing::new(
+        native_pw::key_from_signing_key(&sk),
+    )))
 }
 
 pub(crate) fn hash_password(password: &str) -> Result<String> {
@@ -114,15 +117,27 @@ async fn connect_db(database_url: &str, max_conns: u32, pgbouncer: bool) -> Resu
     Ok(pool)
 }
 
-fn write_keygen_files(dir: &std::path::Path, ctrl_sk: &SigningKey, mover_sk: &SigningKey) -> Result<()> {
+fn write_keygen_files(
+    dir: &std::path::Path,
+    ctrl_sk: &SigningKey,
+    mover_sk: &SigningKey,
+) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
     let files = [
         ("ctrl_private_key", encode_signing_key(ctrl_sk), 0o600),
         ("mover_private_key", encode_signing_key(mover_sk), 0o600),
-        ("ctrl_public_key", encode_verifying_key(&ctrl_sk.verifying_key()), 0o644),
-        ("mover_public_key", encode_verifying_key(&mover_sk.verifying_key()), 0o644),
+        (
+            "ctrl_public_key",
+            encode_verifying_key(&ctrl_sk.verifying_key()),
+            0o644,
+        ),
+        (
+            "mover_public_key",
+            encode_verifying_key(&mover_sk.verifying_key()),
+            0o644,
+        ),
     ];
     for (name, value, mode) in files {
         let path = dir.join(name);
@@ -173,7 +188,8 @@ async fn run_migrations_and_bootstrap(
         };
         let id = Uuid::new_v4();
         let pw_hash = hash_password(admin_password)?;
-        principals::insert_with_password(&mut c, id, zone_id, admin_user, "admin", &pw_hash).await?;
+        principals::insert_with_password(&mut c, id, zone_id, admin_user, "admin", &pw_hash)
+            .await?;
         native_pw::store(&mut c, native_key, id, admin_password).await?;
         info!(admin = admin_user, "Bootstrapped admin user");
         id
@@ -250,7 +266,9 @@ async fn main() -> Result<()> {
             let pool = connect_db(&database_url, 2, false).await?;
             let pw_hash = hash_password(&password)?;
             let mut c = pool.acquire().await?;
-            let updated = catalog::principals::set_password_hash_by_name(&mut c, &user, &zone_name, &pw_hash).await?;
+            let updated =
+                catalog::principals::set_password_hash_by_name(&mut c, &user, &zone_name, &pw_hash)
+                    .await?;
             let Some(pid) = updated else {
                 anyhow::bail!("no such user {user}#{zone_name}");
             };
@@ -335,7 +353,9 @@ async fn main() -> Result<()> {
             } else if let Some(k) = mover_public_key {
                 k
             } else {
-                anyhow::bail!("missing mover public key: pass --mover-public-key or --mover-public-key-file");
+                anyhow::bail!(
+                    "missing mover public key: pass --mover-public-key or --mover-public-key-file"
+                );
             };
             let internal_secret = rods_core::resolve_secret(rods_core::SecretSpec {
                 cred_name: "internal_secret",
@@ -370,10 +390,14 @@ async fn main() -> Result<()> {
             }
             let ctrl_sk = signing_key_from_b64(&ctrl_private_key)?;
             let native_pw_key = tuning.native_passwords.then(|| {
-                std::sync::Arc::new(rods_core::Zeroizing::new(native_pw::key_from_signing_key(&ctrl_sk)))
+                std::sync::Arc::new(rods_core::Zeroizing::new(native_pw::key_from_signing_key(
+                    &ctrl_sk,
+                )))
             });
             if native_pw_key.is_some() {
-                info!("RODS_NATIVE_PASSWORDS: native authentication with stored passwords is enabled");
+                info!(
+                    "RODS_NATIVE_PASSWORDS: native authentication with stored passwords is enabled"
+                );
             }
             if auto_migrate {
                 let admin_password = rods_core::resolve_secret(rods_core::SecretSpec {
@@ -426,8 +450,9 @@ async fn main() -> Result<()> {
             let pam_temp_key = std::sync::Arc::new(rods_core::Zeroizing::new(
                 pam_temp::key_from_signing_key(&ctrl_sk),
             ));
-            let mover: std::sync::Arc<dyn mover::Mover> =
-                std::sync::Arc::new(mover::HttpMover::new(reqwest::Client::new(), ctrl_sk.clone(), mover_vk));
+            let mover: std::sync::Arc<dyn mover::Mover> = std::sync::Arc::new(
+                mover::HttpMover::new(reqwest::Client::new(), ctrl_sk.clone(), mover_vk),
+            );
             let state = AppState {
                 pool,
                 ctrl_sk,
@@ -460,9 +485,13 @@ async fn main() -> Result<()> {
                     idle_timeout: std::time::Duration::from_secs(tuning.irods_idle_timeout_secs),
                 };
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        irods::serve_irods_protocol(irods_addr, proto_state, tls_acceptor, listener_opts)
-                            .await
+                    if let Err(e) = irods::serve_irods_protocol(
+                        irods_addr,
+                        proto_state,
+                        tls_acceptor,
+                        listener_opts,
+                    )
+                    .await
                     {
                         tracing::error!(error = %e, "native iRODS protocol listener failed");
                     }
@@ -480,7 +509,8 @@ async fn main() -> Result<()> {
                 #[cfg(unix)]
                 let allowed_uid: u32 = {
                     use std::os::unix::fs::{MetadataExt, PermissionsExt};
-                    let _ = std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600));
+                    let _ =
+                        std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600));
                     let self_uid = std::fs::metadata(&uds_path).map(|m| m.uid()).unwrap_or(0);
                     tuning.rule_engine_uid.unwrap_or(self_uid)
                 };
@@ -549,7 +579,9 @@ fn spawn_outbox_pruner(state: AppState, retention_hours: u64) {
             tick.tick().await;
             loop {
                 let pruned = match state.pool.acquire().await {
-                    Ok(mut c) => catalog::prune_outbox(&mut c, older_than, BATCH).await.map_err(anyhow::Error::from),
+                    Ok(mut c) => catalog::prune_outbox(&mut c, older_than, BATCH)
+                        .await
+                        .map_err(anyhow::Error::from),
                     Err(e) => Err(e.into()),
                 };
                 match pruned {

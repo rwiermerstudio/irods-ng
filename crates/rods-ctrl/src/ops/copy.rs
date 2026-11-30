@@ -1,8 +1,8 @@
 //! `copy::copy` (icp, msiDataObjCopy, `POST /v1/objects/copy`): a data object's bytes
 //! streamed from one replica to another by the movers, never through rods-ctrl's memory.
 
-use super::write::{self, Purpose, WriteOut, WriteReq};
 use super::read;
+use super::write::{self, Purpose, WriteOut, WriteReq};
 use crate::ctx::OpCtx;
 use crate::error::OpError;
 use crate::path::LogicalPath;
@@ -29,9 +29,18 @@ pub(crate) async fn copy(ctx: &OpCtx<'_>, req: CopyReq) -> Result<WriteOut, OpEr
     })
     .await?;
     if req.src == req.dst {
-        return Err(OpError::Invalid("source and destination are the same object".into()));
+        return Err(OpError::Invalid(
+            "source and destination are the same object".into(),
+        ));
     }
-    let src = read::open(ctx, read::ReadReq { path: req.src.clone(), resource: None }).await?;
+    let src = read::open(
+        ctx,
+        read::ReadReq {
+            path: req.src.clone(),
+            resource: None,
+        },
+    )
+    .await?;
 
     // As in iRODS, the destination is authorised as for any write: `CreateObject` on the
     // collection for a new object, `ModifyObject` on an existing one.

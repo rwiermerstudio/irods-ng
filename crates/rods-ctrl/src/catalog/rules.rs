@@ -17,7 +17,10 @@ pub(crate) struct DelayedRule<'a> {
 }
 
 /// Queue `r` as pending; its `rule_exec_id`.
-pub(crate) async fn insert_delayed(c: &mut PgConnection, r: &DelayedRule<'_>) -> Result<i64, OpError> {
+pub(crate) async fn insert_delayed(
+    c: &mut PgConnection,
+    r: &DelayedRule<'_>,
+) -> Result<i64, OpError> {
     Ok(sqlx::query_scalar(
         "INSERT INTO rule_exec \
          (rule_name, rule_body, user_name, exe_time, exe_frequency, priority, exe_status, next_run_at, repeat_remaining) \
@@ -50,15 +53,24 @@ pub(crate) struct DelayRow {
     pub last_error: String,
 }
 
-const DELAY_ROW: &str = "SELECT rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, \
+const DELAY_ROW: &str =
+    "SELECT rule_exec_id, rule_name, user_name, exe_frequency, priority, exe_status, \
      next_run_at, last_exe_time, last_error FROM rule_exec";
 
 pub(crate) async fn get(c: &mut PgConnection, id: i64) -> Result<Option<DelayRow>, OpError> {
-    Ok(sqlx::query_as(&format!("{DELAY_ROW} WHERE rule_exec_id = $1")).bind(id).fetch_optional(c).await?)
+    Ok(
+        sqlx::query_as(&format!("{DELAY_ROW} WHERE rule_exec_id = $1"))
+            .bind(id)
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 /// Every queued rule, or those of `user`, by next run.
-pub(crate) async fn list(c: &mut PgConnection, user: Option<&str>) -> Result<Vec<DelayRow>, OpError> {
+pub(crate) async fn list(
+    c: &mut PgConnection,
+    user: Option<&str>,
+) -> Result<Vec<DelayRow>, OpError> {
     Ok(sqlx::query_as(&format!(
         "{DELAY_ROW} WHERE $1::text IS NULL OR user_name = $1 ORDER BY next_run_at ASC, rule_exec_id ASC"
     ))
@@ -69,7 +81,12 @@ pub(crate) async fn list(c: &mut PgConnection, user: Option<&str>) -> Result<Vec
 
 /// The user who queued the rule `id`.
 pub(crate) async fn owner(c: &mut PgConnection, id: i64) -> Result<Option<String>, OpError> {
-    Ok(sqlx::query_scalar("SELECT user_name FROM rule_exec WHERE rule_exec_id = $1").bind(id).fetch_optional(c).await?)
+    Ok(
+        sqlx::query_scalar("SELECT user_name FROM rule_exec WHERE rule_exec_id = $1")
+            .bind(id)
+            .fetch_optional(c)
+            .await?,
+    )
 }
 
 /// A text column `iqmod` may set.
@@ -80,21 +97,33 @@ pub(crate) enum Field {
     Status,
 }
 
-pub(crate) async fn set_field(c: &mut PgConnection, id: i64, field: Field, value: &str) -> Result<(), OpError> {
+pub(crate) async fn set_field(
+    c: &mut PgConnection,
+    id: i64,
+    field: Field,
+    value: &str,
+) -> Result<(), OpError> {
     let col = match field {
         Field::Priority => "priority",
         Field::Body => "rule_body",
         Field::Status => "exe_status",
     };
-    sqlx::query(&format!("UPDATE rule_exec SET {col} = $1, modified_at = NOW() WHERE rule_exec_id = $2"))
-        .bind(value)
-        .bind(id)
-        .execute(c)
-        .await?;
+    sqlx::query(&format!(
+        "UPDATE rule_exec SET {col} = $1, modified_at = NOW() WHERE rule_exec_id = $2"
+    ))
+    .bind(value)
+    .bind(id)
+    .execute(c)
+    .await?;
     Ok(())
 }
 
-pub(crate) async fn set_frequency(c: &mut PgConnection, id: i64, frequency: &str, repeat_remaining: Option<i32>) -> Result<(), OpError> {
+pub(crate) async fn set_frequency(
+    c: &mut PgConnection,
+    id: i64,
+    frequency: &str,
+    repeat_remaining: Option<i32>,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE rule_exec SET exe_frequency = $1, repeat_remaining = $2, modified_at = NOW() WHERE rule_exec_id = $3",
     )
@@ -107,7 +136,11 @@ pub(crate) async fn set_frequency(c: &mut PgConnection, id: i64, frequency: &str
 }
 
 /// Make the rule pending again, due at `at`.
-pub(crate) async fn reschedule(c: &mut PgConnection, id: i64, at: DateTime<Utc>) -> Result<(), OpError> {
+pub(crate) async fn reschedule(
+    c: &mut PgConnection,
+    id: i64,
+    at: DateTime<Utc>,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE rule_exec SET next_run_at = $1, exe_time = $2, exe_status = 'pending', modified_at = NOW() \
          WHERE rule_exec_id = $3",
@@ -121,7 +154,10 @@ pub(crate) async fn reschedule(c: &mut PgConnection, id: i64, at: DateTime<Utc>)
 }
 
 pub(crate) async fn delete(c: &mut PgConnection, id: i64) -> Result<(), OpError> {
-    sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1").bind(id).execute(c).await?;
+    sqlx::query("DELETE FROM rule_exec WHERE rule_exec_id = $1")
+        .bind(id)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -186,7 +222,12 @@ pub(crate) async fn requeue(
     Ok(())
 }
 
-pub(crate) async fn mark_failed(c: &mut PgConnection, id: i64, last_exe_time: &str, error: &str) -> Result<(), OpError> {
+pub(crate) async fn mark_failed(
+    c: &mut PgConnection,
+    id: i64,
+    last_exe_time: &str,
+    error: &str,
+) -> Result<(), OpError> {
     sqlx::query(
         "UPDATE rule_exec SET exe_status = 'failed', last_exe_time = $1, last_error = $2, modified_at = NOW() \
          WHERE rule_exec_id = $3",

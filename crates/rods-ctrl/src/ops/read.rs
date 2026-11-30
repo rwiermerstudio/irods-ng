@@ -35,7 +35,14 @@ pub(crate) async fn open(ctx: &OpCtx<'_>, req: ReadReq) -> Result<ReadHandle, Op
     let obj = objects::find_by_path(&mut c, &req.path)
         .await?
         .ok_or_else(|| OpError::NotFound(format!("data object {}", req.path)))?;
-    require_permission(ctx, &mut c, TargetKind::Object, obj.id, PermissionLevel::ReadObject).await?;
+    require_permission(
+        ctx,
+        &mut c,
+        TargetKind::Object,
+        obj.id,
+        PermissionLevel::ReadObject,
+    )
+    .await?;
     // As in iRODS: a good replica on an `up` resource, the lowest replica number first (a
     // random one under a `random` resource), only below the requested resource if there is
     // one. Stale replicas and down resources are never read.
@@ -56,11 +63,18 @@ pub(crate) async fn open(ctx: &OpCtx<'_>, req: ReadReq) -> Result<ReadHandle, Op
     };
     if let Some(r) = &row {
         // The access time is informational: a failure must not block the read.
-        crate::best_effort::log_and_continue(replicas::touch_access(&mut c, r.replica_id).await, "replica access time update");
+        crate::best_effort::log_and_continue(
+            replicas::touch_access(&mut c, r.replica_id).await,
+            "replica access time update",
+        );
     }
     let r = row.ok_or_else(|| OpError::NotFound(format!("good replica of {}", req.path)))?;
     Ok(ReadHandle {
-        replica: ReplicaLoc { replica_id: r.replica_id, physical_path: r.physical_path, mover_url: r.mover_url },
+        replica: ReplicaLoc {
+            replica_id: r.replica_id,
+            physical_path: r.physical_path,
+            mover_url: r.mover_url,
+        },
         size: r.size_bytes.max(0) as u64,
         checksum: r.checksum,
         irods_checksum: r.irods_checksum,

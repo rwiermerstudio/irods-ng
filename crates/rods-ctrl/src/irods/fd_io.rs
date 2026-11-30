@@ -71,8 +71,17 @@ pub(crate) struct ReadAhead {
 
 impl ReadAhead {
     pub(super) fn start(mover: Arc<dyn Mover>, loc: ReplicaLoc, offset: u64, len: u64) -> Self {
-        let task = tokio::spawn(async move { mover.read_range(&loc, offset, len).await.map_err(|e| format!("{e:#}")) });
-        Self { offset, len, task: Some(task) }
+        let task = tokio::spawn(async move {
+            mover
+                .read_range(&loc, offset, len)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        });
+        Self {
+            offset,
+            len,
+            task: Some(task),
+        }
     }
 
     pub(super) async fn take(mut self) -> Result<Bytes, String> {

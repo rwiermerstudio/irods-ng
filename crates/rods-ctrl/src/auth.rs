@@ -61,7 +61,9 @@ impl AuthProvider for DefaultAuthProvider {
         zone: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<PrincipalRecord>>> + Send + 'a>> {
         Box::pin(async move {
-            let row = crate::catalog::principals::auth_row(&mut *pool.acquire().await?, username, zone).await?;
+            let row =
+                crate::catalog::principals::auth_row(&mut *pool.acquire().await?, username, zone)
+                    .await?;
             Ok(row.map(|r| PrincipalRecord {
                 principal_id: r.principal_id,
                 username: r.name,

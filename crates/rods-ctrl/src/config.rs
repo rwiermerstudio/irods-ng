@@ -124,7 +124,11 @@ pub(crate) enum Command {
         #[arg(long, env = "RODS_AUDIT_AMQP_URL_FILE")]
         audit_amqp_url_file: Option<String>,
         /// AMQP topic exchange name for audit events
-        #[arg(long, env = "RODS_AUDIT_AMQP_EXCHANGE", default_value = "irods_ng.audit")]
+        #[arg(
+            long,
+            env = "RODS_AUDIT_AMQP_EXCHANGE",
+            default_value = "irods_ng.audit"
+        )]
         audit_amqp_exchange: String,
         /// Opt-in: also audit read-only operations (list, download, stat, query)
         #[arg(long, env = "RODS_AUDIT_READS", default_value_t = false)]
@@ -213,7 +217,10 @@ fn on_unless_off(v: &str) -> Result<bool, Never> {
 
 /// On for `1`, `true`, `yes` or `on` (any case, surrounding space ignored).
 fn on_if_yes(v: &str) -> Result<bool, Never> {
-    Ok(matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    Ok(matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    ))
 }
 
 fn post_mode(v: &str) -> Result<PepPostMode, Never> {
@@ -221,8 +228,11 @@ fn post_mode(v: &str) -> Result<PepPostMode, Never> {
 }
 
 /// A number, or `D` if `v` is not one.
-fn lenient_untrimmed<T: std::str::FromStr + TryFrom<u64>, const D: u64>(v: &str) -> Result<T, Never> {
-    Ok(v.parse().unwrap_or_else(|_| T::try_from(D).unwrap_or_else(|_| unreachable!("default fits"))))
+fn lenient_untrimmed<T: std::str::FromStr + TryFrom<u64>, const D: u64>(
+    v: &str,
+) -> Result<T, Never> {
+    Ok(v.parse()
+        .unwrap_or_else(|_| T::try_from(D).unwrap_or_else(|_| unreachable!("default fits"))))
 }
 
 /// A number with surrounding space ignored, or `D` if it is not one.
@@ -259,22 +269,70 @@ mod tests {
         let t = tuning(&[]);
         assert!(t.peps_enabled && t.yoda_fast_peps && !t.native_passwords);
         assert_eq!(t.pep_post_mode, d.post_mode);
-        assert_eq!((t.pep_max_depth, t.pep_timeout_secs, t.rule_exec_timeout_secs), (d.max_depth, d.pep_timeout_secs, d.rule_exec_timeout_secs));
-        assert_eq!((t.rule_engine_uid, t.irods_max_conns, t.irods_idle_timeout_secs), (None, 2048, 300));
+        assert_eq!(
+            (
+                t.pep_max_depth,
+                t.pep_timeout_secs,
+                t.rule_exec_timeout_secs
+            ),
+            (d.max_depth, d.pep_timeout_secs, d.rule_exec_timeout_secs)
+        );
+        assert_eq!(
+            (
+                t.rule_engine_uid,
+                t.irods_max_conns,
+                t.irods_idle_timeout_secs
+            ),
+            (None, 2048, 300)
+        );
         assert_eq!(t.irods_version, "4.3.3");
 
         let t = tuning(&[
-            "--peps-enabled", "FALSE", "--yoda-fast-peps", "0", "--native-passwords", " Yes ",
-            "--pep-post-mode", "SYNC", "--pep-max-depth", "x", "--pep-timeout-secs", " 7 ",
-            "--rule-exec-timeout-secs=-1", "--rule-engine-uid", "1001", "--irods-max-conns", " 9",
-            "--irods-idle-timeout-secs", "60", "--irods-version", " 5.0.1 ",
+            "--peps-enabled",
+            "FALSE",
+            "--yoda-fast-peps",
+            "0",
+            "--native-passwords",
+            " Yes ",
+            "--pep-post-mode",
+            "SYNC",
+            "--pep-max-depth",
+            "x",
+            "--pep-timeout-secs",
+            " 7 ",
+            "--rule-exec-timeout-secs=-1",
+            "--rule-engine-uid",
+            "1001",
+            "--irods-max-conns",
+            " 9",
+            "--irods-idle-timeout-secs",
+            "60",
+            "--irods-version",
+            " 5.0.1 ",
         ]);
         assert!(!t.peps_enabled && !t.yoda_fast_peps && t.native_passwords);
         assert_eq!(t.pep_post_mode, PepPostMode::Sync);
-        assert_eq!((t.pep_max_depth, t.pep_timeout_secs, t.rule_exec_timeout_secs), (4, 7, 0));
-        assert_eq!((t.rule_engine_uid, t.irods_max_conns, t.irods_idle_timeout_secs), (Some(1001), 2048, 60));
+        assert_eq!(
+            (
+                t.pep_max_depth,
+                t.pep_timeout_secs,
+                t.rule_exec_timeout_secs
+            ),
+            (4, 7, 0)
+        );
+        assert_eq!(
+            (
+                t.rule_engine_uid,
+                t.irods_max_conns,
+                t.irods_idle_timeout_secs
+            ),
+            (Some(1001), 2048, 60)
+        );
         assert_eq!(t.irods_version, "5.0.1");
-        assert!(tuning(&["--peps-enabled", "no"]).peps_enabled, "only 0/false turn PEPs off");
+        assert!(
+            tuning(&["--peps-enabled", "no"]).peps_enabled,
+            "only 0/false turn PEPs off"
+        );
         assert_eq!(tuning(&["--rule-engine-uid", "root"]).rule_engine_uid, None);
     }
 }

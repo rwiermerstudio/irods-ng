@@ -33,7 +33,10 @@ fn sql_param_to_json(p: &SqlParam) -> Value {
 /// - `digits: [u16; ndigits]` (each `0..10000`)
 pub(crate) fn decode_pg_numeric_binary(bytes: &[u8]) -> Result<Value, String> {
     if bytes.len() < 8 {
-        return Err(format!("truncated pg numeric header: {} bytes", bytes.len()));
+        return Err(format!(
+            "truncated pg numeric header: {} bytes",
+            bytes.len()
+        ));
     }
     let ndigits = u16::from_be_bytes([bytes[0], bytes[1]]) as usize;
     let weight = i16::from_be_bytes([bytes[2], bytes[3]]) as i32;
@@ -226,7 +229,8 @@ fn compile_genquery2(
         max_limit: state.query_max_limit,
         override_limit: limit,
     };
-    rods_genquery2::compile(query, &ctx).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))
+    rods_genquery2::compile(query, &ctx)
+        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e.to_string()))
 }
 
 /// GenQuery2 for the wire protocol (`GENQUERY2_AN`): the SQL and, unless `sql_only`, the rows.
@@ -250,13 +254,21 @@ async fn execute_compiled(
     compiled: &rods_genquery2::CompiledQuery,
 ) -> Result<Vec<Vec<Value>>, ApiError> {
     let mut c = state.pool.acquire().await?;
-    let run = crate::catalog::dynamic::read_only_rows(&mut c, &compiled.sql, &compiled.params, state.query_timeout_ms);
+    let run = crate::catalog::dynamic::read_only_rows(
+        &mut c,
+        &compiled.sql,
+        &compiled.params,
+        state.query_timeout_ms,
+    );
     let pg_rows = match run.await {
         Ok(rows) => rows,
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("57014") => {
             return Err(ApiError(
                 StatusCode::REQUEST_TIMEOUT,
-                format!("query exceeded statement_timeout ({}ms)", state.query_timeout_ms),
+                format!(
+                    "query exceeded statement_timeout ({}ms)",
+                    state.query_timeout_ms
+                ),
             ));
         }
         Err(e) => return Err(e.into()),
@@ -329,7 +341,10 @@ mod tests {
     fn decode_pg_numeric_fractions_and_specials() {
         // 12.345 -> weight=0, digits=[12, 3450], dscale=3
         let frac = encode_pg_numeric(0, 0x0000, 3, &[12, 3450]);
-        assert_eq!(decode_pg_numeric_binary(&frac).unwrap(), Value::from(12.345));
+        assert_eq!(
+            decode_pg_numeric_binary(&frac).unwrap(),
+            Value::from(12.345)
+        );
 
         // -0.0005 -> weight=-1, digits=[5], dscale=4
         let tiny_neg = encode_pg_numeric(-1, 0x4000, 4, &[5]);

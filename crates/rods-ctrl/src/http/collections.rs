@@ -1,11 +1,13 @@
 //! `/v1/collections`: create and list collections.
 
 use anyhow::Result;
-use axum::Json;
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
 use rods_core::TargetKind;
-use rods_core::{CreateCollectionRequest, DataObjectInfo, ListCollectionResponse, PermissionLevel, ReplicaInfo};
+use rods_core::{
+    CreateCollectionRequest, DataObjectInfo, ListCollectionResponse, PermissionLevel, ReplicaInfo,
+};
 use uuid::Uuid;
 
 use crate::{acl, ctx, ops, path};
@@ -29,7 +31,14 @@ pub(crate) async fn create_collection(
 
     let ctx = ctx::OpCtx::from_http(&state, &claims);
     let path = path::LogicalPath::parse(&target)?;
-    ops::collection::create(&ctx, ops::collection::CreateReq { path, parents: req.parents }).await?;
+    ops::collection::create(
+        &ctx,
+        ops::collection::CreateReq {
+            path,
+            parents: req.parents,
+        },
+    )
+    .await?;
     Ok(StatusCode::CREATED)
 }
 
@@ -41,9 +50,15 @@ pub(crate) async fn list_collection(
     let claims = authenticate(&headers, &state)?;
     let path = normalize_path(&q.path)?;
 
-    let coll_id: Uuid = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &path)
-        .await?
-        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("collection not found: {path}")))?;
+    let coll_id: Uuid =
+        crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, &path)
+            .await?
+            .ok_or_else(|| {
+                ApiError(
+                    StatusCode::NOT_FOUND,
+                    format!("collection not found: {path}"),
+                )
+            })?;
 
     acl::require_permission(
         &state.pool,
@@ -55,13 +70,16 @@ pub(crate) async fn list_collection(
     .await?;
 
     use crate::catalog::listing;
-    let viewer = (!claims.is_admin)
-        .then(|| listing::Viewer { principal: claims.principal_id, min: PermissionLevel::ReadMetadata.as_i16() });
+    let viewer = (!claims.is_admin).then(|| listing::Viewer {
+        principal: claims.principal_id,
+        min: PermissionLevel::ReadMetadata.as_i16(),
+    });
     let mut c = state.pool.acquire().await?;
     let subcollections = listing::subcollections(&mut c, coll_id, viewer.as_ref()).await?;
     let entries = listing::objects(&mut c, coll_id, viewer.as_ref()).await?;
     let ids: Vec<Uuid> = entries.iter().map(|o| o.object_id).collect();
-    let mut by_object: std::collections::HashMap<Uuid, Vec<ReplicaInfo>> = std::collections::HashMap::new();
+    let mut by_object: std::collections::HashMap<Uuid, Vec<ReplicaInfo>> =
+        std::collections::HashMap::new();
     for r in listing::replicas_of(&mut c, &ids).await? {
         by_object.entry(r.object_id).or_default().push(ReplicaInfo {
             replica_id: r.replica_id,

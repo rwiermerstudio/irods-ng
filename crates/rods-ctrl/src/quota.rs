@@ -21,7 +21,13 @@ pub(crate) struct QuotaPathQuery {
 }
 
 /// The error for `qpath` when `cur + delta` goes over `limit` (only growth is refused).
-fn over_limit(qpath: &str, what: &str, cur: i64, delta: i64, limit: Option<i64>) -> Result<(), ApiError> {
+fn over_limit(
+    qpath: &str,
+    what: &str,
+    cur: i64,
+    delta: i64,
+    limit: Option<i64>,
+) -> Result<(), ApiError> {
     match limit {
         Some(limit) if delta > 0 && cur.saturating_add(delta) > limit => Err(ApiError(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -42,7 +48,13 @@ pub(crate) async fn check_logical_quota_for_write(
 ) -> Result<(), ApiError> {
     let rows = quotas::covering(&mut *pool.acquire().await?, target_collection_path, false).await?;
     for r in rows {
-        over_limit(&r.path, "objects", r.current_objects, delta_objects, r.max_objects)?;
+        over_limit(
+            &r.path,
+            "objects",
+            r.current_objects,
+            delta_objects,
+            r.max_objects,
+        )?;
         over_limit(&r.path, "bytes", r.current_bytes, delta_bytes, r.max_bytes)?;
     }
     Ok(())
@@ -62,7 +74,13 @@ pub(crate) async fn apply_logical_quota_delta(
         return Ok(());
     }
     for r in &rows {
-        over_limit(&r.path, "objects", r.current_objects, delta_objects, r.max_objects)?;
+        over_limit(
+            &r.path,
+            "objects",
+            r.current_objects,
+            delta_objects,
+            r.max_objects,
+        )?;
         over_limit(&r.path, "bytes", r.current_bytes, delta_bytes, r.max_bytes)?;
     }
     let ids: Vec<Uuid> = rows.iter().map(|r| r.collection_id).collect();
@@ -77,7 +95,13 @@ pub(crate) async fn record_logical_quota_delta(
     delta_objects: i64,
     delta_bytes: i64,
 ) -> Result<(), crate::error::OpError> {
-    quotas::add_delta_under(&mut *pool.acquire().await?, coll_path, delta_objects, delta_bytes).await
+    quotas::add_delta_under(
+        &mut *pool.acquire().await?,
+        coll_path,
+        delta_objects,
+        delta_bytes,
+    )
+    .await
 }
 
 /// `POST /v1/quotas` (admin-only) — start monitoring or update logical quota on a collection.
@@ -103,7 +127,14 @@ pub(crate) async fn set_logical_quota(
 
     let mut c = state.pool.acquire().await?;
     let (cur_objects, cur_bytes) = quotas::usage(&mut c, &coll_path).await?;
-    quotas::upsert(&mut c, coll_id, req.max_objects, req.max_bytes, (cur_objects, cur_bytes)).await?;
+    quotas::upsert(
+        &mut c,
+        coll_id,
+        req.max_objects,
+        req.max_bytes,
+        (cur_objects, cur_bytes),
+    )
+    .await?;
 
     Ok(Json(LogicalQuotaInfo {
         collection_path: coll_path,
@@ -146,9 +177,12 @@ pub(crate) async fn delete_logical_quota(
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let raw = q
-        .path
-        .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "path query parameter required".into()))?;
+    let raw = q.path.ok_or_else(|| {
+        ApiError(
+            StatusCode::BAD_REQUEST,
+            "path query parameter required".into(),
+        )
+    })?;
     let norm = normalize_path(&raw)?;
     if !quotas::delete_at(&mut *state.pool.acquire().await?, &norm).await? {
         return Err(ApiError(

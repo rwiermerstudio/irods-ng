@@ -17,7 +17,13 @@ pub(super) async fn handle_mod_acl(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?;
-    let ModAccessControlInp { recursive, access_level, user_name, zone, path } = ModAccessControlInp::decode(conn, xml, raw)?;
+    let ModAccessControlInp {
+        recursive,
+        access_level,
+        user_name,
+        zone,
+        path,
+    } = ModAccessControlInp::decode(conn, xml, raw)?;
     use crate::error::OpError;
     use crate::ops::acl::{AclChange, SetAclReq};
     let ctx = conn.op_ctx(state)?;
@@ -27,7 +33,11 @@ pub(super) async fn handle_mod_acl(
         None => (access_level.clone(), false),
     };
     if admin_mode && !claims.is_admin {
-        return Err(IrodsError::new(CAT_INSUFFICIENT_PRIVILEGE_LEVEL, "admin mode needs rodsadmin").into());
+        return Err(IrodsError::new(
+            CAT_INSUFFICIENT_PRIVILEGE_LEVEL,
+            "admin mode needs rodsadmin",
+        )
+        .into());
     }
     let principal = if zone.is_empty() || user_name.is_empty() {
         user_name.clone()
@@ -37,13 +47,26 @@ pub(super) async fn handle_mod_acl(
     let change = match perm_str.trim().to_ascii_lowercase().as_str() {
         "inherit" => Some(AclChange::Inherit(true)),
         "noinherit" => Some(AclChange::Inherit(false)),
-        _ => PermissionLevel::parse(&perm_str).ok().map(|level| AclChange::Level { principal, level }),
+        _ => PermissionLevel::parse(&perm_str)
+            .ok()
+            .map(|level| AclChange::Level { principal, level }),
     };
     let result = match (change, crate::path::LogicalPath::parse(&path)) {
         (Some(change), Ok(path)) => {
-            crate::ops::acl::set(&ctx, SetAclReq { path, change, recursive, access_level: access_level.clone() }).await
+            crate::ops::acl::set(
+                &ctx,
+                SetAclReq {
+                    path,
+                    change,
+                    recursive,
+                    access_level: access_level.clone(),
+                },
+            )
+            .await
         }
-        (None, _) => Err(OpError::Invalid(format!("unknown access level {perm_str:?}"))),
+        (None, _) => Err(OpError::Invalid(format!(
+            "unknown access level {perm_str:?}"
+        ))),
         (_, Err(e)) => Err(e),
     };
     match result {

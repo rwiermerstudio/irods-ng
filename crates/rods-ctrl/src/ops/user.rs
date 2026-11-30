@@ -9,7 +9,12 @@ use crate::error::OpError;
 /// Set a user's `password` or `type` (`kind`). Admins may change any user; anyone may
 /// change their own password (`ipasswd`). `user#zone` names the user; the zone part is
 /// ignored, as it always has been here.
-pub(crate) async fn modify(ctx: &OpCtx<'_>, username: &str, field: &str, value: &str) -> Result<UserInfo, OpError> {
+pub(crate) async fn modify(
+    ctx: &OpCtx<'_>,
+    username: &str,
+    field: &str,
+    value: &str,
+) -> Result<UserInfo, OpError> {
     let field = field.trim().to_ascii_lowercase();
     let self_password = ctx.claims.username == username && field == "password";
     if !ctx.claims.is_admin && !self_password {
@@ -45,8 +50,15 @@ pub(crate) async fn modify(ctx: &OpCtx<'_>, username: &str, field: &str, value: 
             user.kind = kind.to_string();
         }
         other => {
-            return Err(OpError::Invalid(format!("unsupported user field '{other}' (expected password|type)")));
+            return Err(OpError::Invalid(format!(
+                "unsupported user field '{other}' (expected password|type)"
+            )));
         }
     }
-    Ok(UserInfo { principal_id: user.principal_id, name: user.name, kind: user.kind, zone: user.zone })
+    Ok(UserInfo {
+        principal_id: user.principal_id,
+        name: user.name,
+        kind: user.kind,
+        zone: user.zone,
+    })
 }

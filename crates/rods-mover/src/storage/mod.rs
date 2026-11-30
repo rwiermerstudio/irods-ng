@@ -151,7 +151,11 @@ impl VaultStat {
 
     /// A directory (or, on an object store, a key prefix) without size or mtime.
     fn directory() -> Self {
-        VaultStat { exists: true, is_dir: true, ..Self::missing() }
+        VaultStat {
+            exists: true,
+            is_dir: true,
+            ..Self::missing()
+        }
     }
 }
 
@@ -314,7 +318,9 @@ pub fn parse_range_header(range: &str, file_len: u64) -> StorageResult<(u64, u64
     let end: u64 = if e.is_empty() {
         file_len.saturating_sub(1)
     } else {
-        e.parse::<u64>().map_err(anyhow::Error::from)?.min(file_len.saturating_sub(1))
+        e.parse::<u64>()
+            .map_err(anyhow::Error::from)?
+            .min(file_len.saturating_sub(1))
     };
     if start > end || start >= file_len {
         return Err(unsatisfiable("range out of bounds"));
@@ -342,7 +348,12 @@ impl ResponseRange {
                     content_range: Some(format!("bytes {s}-{e}/{file_len}")),
                 }
             }
-            None => ResponseRange { status: StatusCode::OK, start: 0, len: file_len, content_range: None },
+            None => ResponseRange {
+                status: StatusCode::OK,
+                start: 0,
+                len: file_len,
+                content_range: None,
+            },
         })
     }
 }
@@ -454,9 +465,18 @@ mod tests {
             "credential",
             "key",
         ] {
-            assert!(is_secret_backend_opt(k), "{k} should be treated as a secret");
+            assert!(
+                is_secret_backend_opt(k),
+                "{k} should be treated as a secret"
+            );
         }
-        for k in ["access_key_id", "region", "credential_path", "enable_virtual_host_style", "root"] {
+        for k in [
+            "access_key_id",
+            "region",
+            "credential_path",
+            "enable_virtual_host_style",
+            "root",
+        ] {
             assert!(!is_secret_backend_opt(k), "{k} should be allowed");
         }
     }
@@ -475,12 +495,22 @@ mod tests {
             parse_range_header("bytes=5", 10),
             Err(StorageError::RangeNotSatisfiable(m)) if m == "malformed range"
         ));
-        assert!(matches!(parse_range_header("items=0-1", 10), Err(StorageError::Other(_))));
-        assert!(matches!(parse_range_header("bytes=x-1", 10), Err(StorageError::Other(_))));
+        assert!(matches!(
+            parse_range_header("items=0-1", 10),
+            Err(StorageError::Other(_))
+        ));
+        assert!(matches!(
+            parse_range_header("bytes=x-1", 10),
+            Err(StorageError::Other(_))
+        ));
         assert_eq!(parse_range_header("bytes=2-", 10).unwrap(), (2, 9));
 
-        let archived = anyhow!("S3Error {{ code: \"InvalidObjectState\" }}").context("read 'k' 0..10");
-        assert!(matches!(StorageError::from_backend(archived), StorageError::Archived(_)));
+        let archived =
+            anyhow!("S3Error {{ code: \"InvalidObjectState\" }}").context("read 'k' 0..10");
+        assert!(matches!(
+            StorageError::from_backend(archived),
+            StorageError::Archived(_)
+        ));
         let other = StorageError::from_backend(anyhow!("NotFound").context("stat 'k'"));
         assert_eq!(other.to_string(), "stat 'k': NotFound");
     }
@@ -674,7 +704,10 @@ mod tests {
                 &root,
                 &stage,
                 HashMap::from([
-                    ("endpoint".into(), "http://127.0.0.1:8080/v1/AUTH_test".into()),
+                    (
+                        "endpoint".into(),
+                        "http://127.0.0.1:8080/v1/AUTH_test".into(),
+                    ),
                     ("container".into(), "rods-vault".into()),
                     ("token".into(), "test-token".into()),
                 ]),

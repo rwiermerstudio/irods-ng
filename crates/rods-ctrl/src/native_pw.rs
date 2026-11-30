@@ -42,7 +42,11 @@ pub fn seal(key: &[u8; 32], principal_id: Uuid, password: &str) -> Vec<u8> {
     out
 }
 
-pub fn open(key: &[u8; 32], principal_id: Uuid, blob: &[u8]) -> Option<rods_core::Zeroizing<String>> {
+pub fn open(
+    key: &[u8; 32],
+    principal_id: Uuid,
+    blob: &[u8],
+) -> Option<rods_core::Zeroizing<String>> {
     if blob.len() <= NONCE_LEN {
         return None;
     }
@@ -72,8 +76,13 @@ pub(crate) async fn store(
 }
 
 /// The stored password of a principal, if native passwords are enabled and one was set.
-pub async fn load(pool: &sqlx::PgPool, key: &[u8; 32], principal_id: Uuid) -> Result<Option<rods_core::Zeroizing<String>>> {
-    let blob = crate::catalog::principals::native_secret(&mut *pool.acquire().await?, principal_id).await?;
+pub async fn load(
+    pool: &sqlx::PgPool,
+    key: &[u8; 32],
+    principal_id: Uuid,
+) -> Result<Option<rods_core::Zeroizing<String>>> {
+    let blob = crate::catalog::principals::native_secret(&mut *pool.acquire().await?, principal_id)
+        .await?;
     Ok(blob.and_then(|b| open(key, principal_id, &b)))
 }
 
@@ -86,8 +95,14 @@ mod tests {
         let key = [7u8; 32];
         let id = Uuid::new_v4();
         let blob = seal(&key, id, "s3cret");
-        assert_eq!(open(&key, id, &blob).as_deref().map(String::as_str), Some("s3cret"));
-        assert!(open(&key, Uuid::new_v4(), &blob).is_none(), "bound to the principal");
+        assert_eq!(
+            open(&key, id, &blob).as_deref().map(String::as_str),
+            Some("s3cret")
+        );
+        assert!(
+            open(&key, Uuid::new_v4(), &blob).is_none(),
+            "bound to the principal"
+        );
         assert!(open(&[8u8; 32], id, &blob).is_none(), "needs the key");
         assert_ne!(seal(&key, id, "s3cret"), blob, "fresh nonce each time");
     }

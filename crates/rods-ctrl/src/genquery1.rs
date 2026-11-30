@@ -407,7 +407,10 @@ fn split_compound(s: &str) -> Vec<(&'static str, String)> {
         let c = chars[i];
         if c == '\'' {
             in_q = !in_q;
-        } else if !in_q && i + 1 < chars.len() && ((c == '|' && chars[i + 1] == '|') || (c == '&' && chars[i + 1] == '&')) {
+        } else if !in_q
+            && i + 1 < chars.len()
+            && ((c == '|' && chars[i + 1] == '|') || (c == '&' && chars[i + 1] == '&'))
+        {
             out.push((op, cur.trim().to_string()));
             cur.clear();
             op = if c == '|' { "||" } else { "&&" };
@@ -457,11 +460,19 @@ fn parse_cond_expr(
     // Extract operator prefix (case-insensitive)
     let lower = s.to_ascii_lowercase();
 
-    if lower.starts_with("in ") || lower.starts_with("in(") || lower.starts_with("not in ") || lower.starts_with("not in(") {
+    if lower.starts_with("in ")
+        || lower.starts_with("in(")
+        || lower.starts_with("not in ")
+        || lower.starts_with("not in(")
+    {
         let is_not = lower.starts_with("not ");
         let vals = extract_quoted_values(s);
         if vals.is_empty() {
-            return Ok(if is_not { "TRUE".into() } else { "FALSE".into() });
+            return Ok(if is_not {
+                "TRUE".into()
+            } else {
+                "FALSE".into()
+            });
         }
         let mut placeholders = Vec::with_capacity(vals.len());
         for v in vals {
@@ -700,7 +711,12 @@ pub async fn execute_genquery1(
     // Ticket restrictions, quotas and DNs are not stored: no rows, whatever else is selected
     // (iticket ls also probes them together with USER_COMMENT).
     if tables.contains(&TicketAllowed) {
-        return Ok(GenQuery1Resp { col_ids, rows: Vec::new(), total_row_count: 0, has_more: false });
+        return Ok(GenQuery1Resp {
+            col_ids,
+            rows: Vec::new(),
+            total_row_count: 0,
+            has_more: false,
+        });
     }
     let has_data = tables.contains(&DataObjects)
         || tables.contains(&Replicas)
@@ -736,7 +752,8 @@ pub async fn execute_genquery1(
             from_sql.push_str(" JOIN principals u ON u.principal_id = t.owner_id JOIN zones uz ON uz.zone_id = u.zone_id");
         }
         let used = |ids: &[i32]| {
-            req.selects.iter().any(|(c, _)| ids.contains(c)) || req.conditions.iter().any(|(c, _)| ids.contains(c))
+            req.selects.iter().any(|(c, _)| ids.contains(c))
+                || req.conditions.iter().any(|(c, _)| ids.contains(c))
         };
         if used(&[2228]) {
             where_parts.push("t.target_kind = 'collection'".into());
@@ -755,7 +772,9 @@ pub async fn execute_genquery1(
     } else if has_resc && !has_data && !has_coll && !has_user && !has_group {
         from_sql.push_str("FROM resources r");
         if tables.contains(&MetaResc) {
-            from_sql.push_str(" JOIN avus mr ON mr.target_kind = 'resource' AND mr.target_id = r.resource_id");
+            from_sql.push_str(
+                " JOIN avus mr ON mr.target_kind = 'resource' AND mr.target_id = r.resource_id",
+            );
         }
     } else if (has_user || has_group) && !has_data && !has_coll {
         if has_user && has_group {
@@ -791,17 +810,27 @@ pub async fn execute_genquery1(
         if tables.contains(&Replicas) || has_resc {
             from_sql.push_str(" JOIN replicas rep ON rep.object_id = d.object_id");
             if has_resc
-                || req.selects.iter().any(|(c, _)| matches!(c, 409 | 422 | 423))
-                || req.conditions.iter().any(|(c, _)| matches!(c, 409 | 422 | 423))
+                || req
+                    .selects
+                    .iter()
+                    .any(|(c, _)| matches!(c, 409 | 422 | 423))
+                || req
+                    .conditions
+                    .iter()
+                    .any(|(c, _)| matches!(c, 409 | 422 | 423))
             {
                 from_sql.push_str(" JOIN resources r ON r.resource_id = rep.resource_id");
             }
         }
         if tables.contains(&MetaData) {
-            from_sql.push_str(" JOIN avus md ON md.target_kind = 'object' AND md.target_id = d.object_id");
+            from_sql.push_str(
+                " JOIN avus md ON md.target_kind = 'object' AND md.target_id = d.object_id",
+            );
         }
         if tables.contains(&MetaColl) {
-            from_sql.push_str(" JOIN avus mc ON mc.target_kind = 'collection' AND mc.target_id = c.collection_id");
+            from_sql.push_str(
+                " JOIN avus mc ON mc.target_kind = 'collection' AND mc.target_id = c.collection_id",
+            );
         }
         if tables.contains(&DataAcl) {
             from_sql.push_str(
@@ -854,7 +883,9 @@ pub async fn execute_genquery1(
              JOIN zones co_z ON co_z.zone_id = co_u.zone_id",
         );
         if tables.contains(&MetaColl) {
-            from_sql.push_str(" JOIN avus mc ON mc.target_kind = 'collection' AND mc.target_id = c.collection_id");
+            from_sql.push_str(
+                " JOIN avus mc ON mc.target_kind = 'collection' AND mc.target_id = c.collection_id",
+            );
         }
         if tables.contains(&CollAcl) {
             from_sql.push_str(
@@ -927,7 +958,11 @@ pub async fn execute_genquery1(
         String::new()
     };
 
-    let max_rows = if req.max_rows <= 0 { 256 } else { req.max_rows.min(10000) };
+    let max_rows = if req.max_rows <= 0 {
+        256
+    } else {
+        req.max_rows.min(10000)
+    };
     let offset = req.row_offset.max(0);
     let fetch_limit = max_rows + 1;
 
@@ -938,7 +973,8 @@ pub async fn execute_genquery1(
     );
 
     let mut c = pool.acquire().await?;
-    let mut out_rows = crate::catalog::dynamic::text_rows(&mut c, &sql, &params, col_ids.len()).await?;
+    let mut out_rows =
+        crate::catalog::dynamic::text_rows(&mut c, &sql, &params, col_ids.len()).await?;
     let has_more = out_rows.len() > max_rows as usize;
     out_rows.truncate(max_rows as usize);
 
@@ -947,7 +983,9 @@ pub async fn execute_genquery1(
             "SELECT COUNT(*)::bigint FROM (SELECT {distinct_kw}{} {from_sql}{where_sql}{group_sql}) _sub",
             select_cols.join(", ")
         );
-        crate::catalog::dynamic::count(&mut c, &count_sql, &params).await.unwrap_or(out_rows.len() as i64)
+        crate::catalog::dynamic::count(&mut c, &count_sql, &params)
+            .await
+            .unwrap_or(out_rows.len() as i64)
     } else {
         out_rows.len() as i64
     };

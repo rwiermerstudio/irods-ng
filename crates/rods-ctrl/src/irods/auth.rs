@@ -8,7 +8,10 @@ use rods_core::SessionClaims;
 use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
-use super::packed::{write_reply, AuthPlugReqInp, AuthResponseInp, BinBytes, BinBytesOut, Decode, PamAuthRequestInp, TempPasswordOut};
+use super::packed::{
+    write_reply, AuthPlugReqInp, AuthResponseInp, BinBytes, BinBytesOut, Decode, PamAuthRequestInp,
+    TempPasswordOut,
+};
 use super::*;
 
 /// Issue the temporary password returned to the client after a successful PAM login.
@@ -16,8 +19,13 @@ async fn issue_temp_password(
     state: &AppState,
     principal: &crate::auth::PrincipalRecord,
 ) -> Result<String> {
-    crate::pam_temp::issue(&state.pool, &state.pam_temp_key, principal, state.pam_password_ttl_secs)
-        .await
+    crate::pam_temp::issue(
+        &state.pool,
+        &state.pam_temp_key,
+        principal,
+        state.pam_password_ttl_secs,
+    )
+    .await
 }
 
 /// Verify a native challenge response. The challenge is single-use: it is consumed here
@@ -31,8 +39,14 @@ async fn verify_native_response(
     let (Some(challenge), Some(response)) = (conn.challenge.take(), response) else {
         return Ok(false);
     };
-    let mut matched =
-        crate::pam_temp::verify(&state.pool, &state.pam_temp_key, principal, &challenge, &response).await?;
+    let mut matched = crate::pam_temp::verify(
+        &state.pool,
+        &state.pam_temp_key,
+        principal,
+        &challenge,
+        &response,
+    )
+    .await?;
     if matched.is_none() {
         matched = verify_stored_password(state, principal, &challenge, &response).await?;
     }
@@ -77,7 +91,10 @@ pub(super) async fn handle_pam_auth(
 ) -> Result<()> {
     let (user, password) = if api_num == PAM_AUTH_REQUEST_AN {
         let inp = PamAuthRequestInp::decode(conn, xml, raw_bytes)?;
-        (inp.user.unwrap_or_else(|| conn.client_user.clone()), inp.password)
+        (
+            inp.user.unwrap_or_else(|| conn.client_user.clone()),
+            inp.password,
+        )
     } else {
         let ctx = AuthPlugReqInp::decode(conn, xml, raw_bytes)?.context;
         let mut u = conn.client_user.clone();
@@ -86,7 +103,10 @@ pub(super) async fn handle_pam_auth(
             if let Some(v) = part.strip_prefix("a_user=") {
                 u = v.to_string();
             } else if let Some(v) = part.strip_prefix("a_pw=") {
-                p = v.replace("\\;", ";").replace("\\=", "=").replace("\\\\", "\\");
+                p = v
+                    .replace("\\;", ";")
+                    .replace("\\=", "=")
+                    .replace("\\\\", "\\");
             }
         }
         (u, p)
@@ -108,7 +128,10 @@ pub(super) async fn handle_pam_auth(
     conn.auth_passwords.push(password.clone());
     let temp_pw = issue_temp_password(state, &principal).await?;
 
-    let out = TempPasswordOut { password: &temp_pw, plugin: api_num != PAM_AUTH_REQUEST_AN };
+    let out = TempPasswordOut {
+        password: &temp_pw,
+        plugin: api_num != PAM_AUTH_REQUEST_AN,
+    };
     write_reply(stream, conn, 0, &out).await?;
     Ok(())
 }
@@ -144,7 +167,11 @@ pub(super) async fn handle_auth_plugin_json(
         .unwrap_or(&conn.client_zone)
         .to_string();
 
-    let Some(principal) = state.auth.lookup_principal(&state.pool, &user, &zone).await? else {
+    let Some(principal) = state
+        .auth
+        .lookup_principal(&state.pool, &user, &zone)
+        .await?
+    else {
         return Err(IrodsError::new(CAT_INVALID_USER, "invalid user").into());
     };
 
@@ -185,7 +212,11 @@ pub(super) async fn handle_auth_plugin_json(
 
         if let Some(password) = supplied_pw {
             if !state.auth.verify_password(&principal, password) {
-                return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "pam_interactive authentication failed").into());
+                return Err(IrodsError::new(
+                    CAT_INVALID_AUTHENTICATION,
+                    "pam_interactive authentication failed",
+                )
+                .into());
             }
             conn.pam_authenticated = true;
             conn.auth_passwords.push(password.to_string());
@@ -224,7 +255,10 @@ pub(super) async fn handle_auth_plugin_json(
         if let Some(m) = resp.as_object_mut() {
             m.insert("user_name".into(), user.clone().into());
             m.insert("zone_name".into(), zone.clone().into());
-            m.insert("request_result".into(), String::from_utf8_lossy(&challenge).into_owned().into());
+            m.insert(
+                "request_result".into(),
+                String::from_utf8_lossy(&challenge).into_owned().into(),
+            );
         }
         resp.to_string()
     } else {
@@ -234,7 +268,9 @@ pub(super) async fn handle_auth_plugin_json(
             .unwrap_or("")
             .to_string();
         if !state.auth.verify_password(&principal, &password) {
-            return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "authentication failed").into());
+            return Err(
+                IrodsError::new(CAT_INVALID_AUTHENTICATION, "authentication failed").into(),
+            );
         }
         conn.pam_authenticated = true;
         conn.auth_passwords.push(password.clone());
@@ -267,7 +303,11 @@ pub(super) async fn handle_auth_response(
         None => (raw_user, conn.client_zone.clone()),
     };
 
-    let Some(principal) = state.auth.lookup_principal(&state.pool, &user, &zone).await? else {
+    let Some(principal) = state
+        .auth
+        .lookup_principal(&state.pool, &user, &zone)
+        .await?
+    else {
         return Err(IrodsError::new(CAT_INVALID_USER, "invalid user").into());
     };
 
@@ -287,4 +327,3 @@ pub(super) async fn handle_auth_response(
     write_api_ok(stream, conn).await?;
     Ok(())
 }
-

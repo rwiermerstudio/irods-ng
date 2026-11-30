@@ -7,7 +7,14 @@ use uuid::Uuid;
 use crate::error::OpError;
 
 /// Add an AVU; an identical one already there is left alone.
-pub(crate) async fn add(c: &mut PgConnection, kind: &str, id: Uuid, attr: &str, value: &str, unit: &str) -> Result<(), OpError> {
+pub(crate) async fn add(
+    c: &mut PgConnection,
+    kind: &str,
+    id: Uuid,
+    attr: &str,
+    value: &str,
+    unit: &str,
+) -> Result<(), OpError> {
     sqlx::query(
         "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit) \
          VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
@@ -24,7 +31,12 @@ pub(crate) async fn add(c: &mut PgConnection, kind: &str, id: Uuid, attr: &str, 
 }
 
 /// Remove every AVU with attribute `attr`.
-pub(crate) async fn remove_attr(c: &mut PgConnection, kind: &str, id: Uuid, attr: &str) -> Result<(), OpError> {
+pub(crate) async fn remove_attr(
+    c: &mut PgConnection,
+    kind: &str,
+    id: Uuid,
+    attr: &str,
+) -> Result<(), OpError> {
     sqlx::query("DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3")
         .bind(kind)
         .bind(id)
@@ -52,7 +64,14 @@ pub(crate) async fn remove(
         "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 \
          AND ($4::text IS NULL OR value = $4) AND ($5::text IS NULL OR unit = $5)"
     };
-    sqlx::query(sql).bind(kind).bind(id).bind(attr).bind(value).bind(unit).execute(c).await?;
+    sqlx::query(sql)
+        .bind(kind)
+        .bind(id)
+        .bind(attr)
+        .bind(value)
+        .bind(unit)
+        .execute(c)
+        .await?;
     Ok(())
 }
 
@@ -82,15 +101,24 @@ pub(crate) async fn modify(
 }
 
 /// The distinct non-empty values of `attr`, over every target.
-pub(crate) async fn distinct_values(c: &mut PgConnection, attr: &str) -> Result<Vec<String>, OpError> {
-    Ok(sqlx::query_scalar("SELECT DISTINCT value FROM avus WHERE attribute = $1 AND value <> ''")
-        .bind(attr)
-        .fetch_all(c)
-        .await?)
+pub(crate) async fn distinct_values(
+    c: &mut PgConnection,
+    attr: &str,
+) -> Result<Vec<String>, OpError> {
+    Ok(
+        sqlx::query_scalar("SELECT DISTINCT value FROM avus WHERE attribute = $1 AND value <> ''")
+            .bind(attr)
+            .fetch_all(c)
+            .await?,
+    )
 }
 
 /// (attribute, value, unit) on a target, by attribute and value.
-pub(crate) async fn list(c: &mut PgConnection, kind: &str, id: Uuid) -> Result<Vec<(String, String, String)>, OpError> {
+pub(crate) async fn list(
+    c: &mut PgConnection,
+    kind: &str,
+    id: Uuid,
+) -> Result<Vec<(String, String, String)>, OpError> {
     Ok(sqlx::query_as(
         "SELECT attribute, value, unit FROM avus \
          WHERE target_kind = $1 AND target_id = $2 ORDER BY attribute, value",

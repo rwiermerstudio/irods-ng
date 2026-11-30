@@ -18,7 +18,9 @@ pub(crate) struct Stat {
 /// neither, and `Denied` without `ReadMetadata` on it (msiObjStat too, as in iRODS); front
 /// ends that hide existence report `Denied` as not found.
 pub(crate) async fn stat(ctx: &OpCtx<'_>, path: &LogicalPath) -> Result<Stat, OpError> {
-    let s = lookup(ctx, path).await?.ok_or_else(|| OpError::NotFound(path.to_string()))?;
+    let s = lookup(ctx, path)
+        .await?
+        .ok_or_else(|| OpError::NotFound(path.to_string()))?;
     let mut c = ctx.state.pool.acquire().await?;
     require_permission(ctx, &mut c, s.kind, s.row.id, PermissionLevel::ReadMetadata).await?;
     Ok(s)
@@ -29,7 +31,13 @@ pub(crate) async fn stat(ctx: &OpCtx<'_>, path: &LogicalPath) -> Result<Stat, Op
 pub(crate) async fn lookup(ctx: &OpCtx<'_>, path: &LogicalPath) -> Result<Option<Stat>, OpError> {
     let mut c = ctx.state.pool.acquire().await?;
     if let Some(row) = cat::collection(&mut c, path).await? {
-        return Ok(Some(Stat { kind: TargetKind::Collection, row }));
+        return Ok(Some(Stat {
+            kind: TargetKind::Collection,
+            row,
+        }));
     }
-    Ok(cat::object(&mut c, path).await?.map(|row| Stat { kind: TargetKind::Object, row }))
+    Ok(cat::object(&mut c, path).await?.map(|row| Stat {
+        kind: TargetKind::Object,
+        row,
+    }))
 }

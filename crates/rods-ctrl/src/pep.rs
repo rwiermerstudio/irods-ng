@@ -84,14 +84,20 @@ impl PepId {
             Self::DatabaseGenQueryPre => &["pep_database_gen_query_pre"],
             Self::ResourceModifiedPost => &["pep_resource_modified_post"],
             Self::ResourceResolveHierarchyPre => &["pep_resource_resolve_hierarchy_pre"],
-            Self::AcPreprocForCollCreate => &["py_acPreprocForCollCreate", "acPreprocForCollCreate"],
+            Self::AcPreprocForCollCreate => {
+                &["py_acPreprocForCollCreate", "acPreprocForCollCreate"]
+            }
             Self::AcPreprocForRmColl => &["py_acPreprocForRmColl", "acPreprocForRmColl"],
-            Self::AcPreprocForDataObjOpen => &["py_acPreprocForDataObjOpen", "acPreprocForDataObjOpen"],
+            Self::AcPreprocForDataObjOpen => {
+                &["py_acPreprocForDataObjOpen", "acPreprocForDataObjOpen"]
+            }
             Self::AcDataDeletePolicy => &["py_acDataDeletePolicy", "acDataDeletePolicy"],
             Self::AcPreProcForObjRename => &["py_acPreProcForObjRename", "acPreProcForObjRename"],
             Self::AcPostProcForPut => &["py_acPostProcForPut", "acPostProcForPut"],
             Self::AcPostProcForCopy => &["py_acPostProcForCopy", "acPostProcForCopy"],
-            Self::AcPostProcForObjRename => &["py_acPostProcForObjRename", "acPostProcForObjRename"],
+            Self::AcPostProcForObjRename => {
+                &["py_acPostProcForObjRename", "acPostProcForObjRename"]
+            }
             Self::AcPreProcForModifyAVUMetadata => &[
                 "py_acPreProcForModifyAVUMetadata",
                 "acPreProcForModifyAVUMetadata",
@@ -191,7 +197,12 @@ pub struct PepSettings {
 
 impl Default for PepSettings {
     fn default() -> Self {
-        Self { post_mode: PepPostMode::AsyncQueued, max_depth: 4, pep_timeout_secs: 15, rule_exec_timeout_secs: 0 }
+        Self {
+            post_mode: PepPostMode::AsyncQueued,
+            max_depth: 4,
+            pep_timeout_secs: 15,
+            rule_exec_timeout_secs: 0,
+        }
     }
 }
 
@@ -349,7 +360,13 @@ impl PepDispatcher {
     /// When `RODS_PEPS_ENABLED=0` or `engine_url` is `None`, all PEP checks are no-ops (~1 ns).
     #[allow(dead_code)]
     pub fn new(engine_url: Option<String>, enabled: bool) -> Arc<Self> {
-        Self::new_with_audit(engine_url, enabled, AuditEmitter::noop(), PepExtensions::default(), PepSettings::default())
+        Self::new_with_audit(
+            engine_url,
+            enabled,
+            AuditEmitter::noop(),
+            PepExtensions::default(),
+            PepSettings::default(),
+        )
     }
 
     pub fn new_with_audit(
@@ -359,7 +376,11 @@ impl PepDispatcher {
         ext: PepExtensions,
         settings: PepSettings,
     ) -> Arc<Self> {
-        let PepSettings { post_mode, max_depth, .. } = settings;
+        let PepSettings {
+            post_mode,
+            max_depth,
+            ..
+        } = settings;
         let pep_timeout = secs_or_unlimited(settings.pep_timeout_secs);
         let rule_exec_timeout = secs_or_unlimited(settings.rule_exec_timeout_secs);
         let (http, engine_base_url, engine_is_uds) = match engine_url {
@@ -418,15 +439,27 @@ impl PepDispatcher {
                             ),
                             Err(e) => {
                                 tracing::warn!(pep = %job.ctx.pep, error = %e, "async post-PEP dispatch failed");
-                                ("error", err::FAIL_ACTION_ENCOUNTERED_ERR, Some(e.to_string()))
+                                (
+                                    "error",
+                                    err::FAIL_ACTION_ENCOUNTERED_ERR,
+                                    Some(e.to_string()),
+                                )
                             }
                         };
-                        emit_pep_audit(&audit, &job.ctx, "post", engine_label, decision, code, err_msg, dur_ms);
+                        emit_pep_audit(
+                            &audit,
+                            &job.ctx,
+                            "post",
+                            engine_label,
+                            decision,
+                            code,
+                            err_msg,
+                            dur_ms,
+                        );
                     });
                 }
             });
         }
-
 
         Arc::new(Self {
             enabled: enabled && engine_base_url.is_some(),
@@ -480,7 +513,11 @@ impl PepDispatcher {
         let mut words = [0u64; 4];
         let mut resolved = HashMap::new();
         for &id in PepId::all() {
-            if let Some(&matched) = id.candidate_names().iter().find(|&&cand| set.contains(cand)) {
+            if let Some(&matched) = id
+                .candidate_names()
+                .iter()
+                .find(|&&cand| set.contains(cand))
+            {
                 let idx = id as usize;
                 words[idx / 64] |= 1u64 << (idx % 64);
                 resolved.insert(id, matched.to_string());
@@ -539,7 +576,16 @@ impl PepDispatcher {
                 match h.evaluate(id, &ctx).await {
                     PepResolution::AllowFast => {
                         let dur_ms = started.elapsed().as_secs_f64() * 1000.0;
-                        emit_pep_audit(&self.audit, &ctx, "pre", "rust_fast", "allow", 0, None, dur_ms);
+                        emit_pep_audit(
+                            &self.audit,
+                            &ctx,
+                            "pre",
+                            "rust_fast",
+                            "allow",
+                            0,
+                            None,
+                            dur_ms,
+                        );
                         return PepDecision::Allow;
                     }
                     PepResolution::Deny { code, reason } => {
@@ -570,7 +616,16 @@ impl PepDispatcher {
         };
         match &decision {
             PepDecision::Allow => {
-                emit_pep_audit(&self.audit, &ctx, "pre", engine_label, "allow", 0, None, dur_ms);
+                emit_pep_audit(
+                    &self.audit,
+                    &ctx,
+                    "pre",
+                    engine_label,
+                    "allow",
+                    0,
+                    None,
+                    dur_ms,
+                );
             }
             PepDecision::Deny { code, reason } => {
                 emit_pep_audit(
@@ -616,10 +671,28 @@ impl PepDispatcher {
                 };
                 match dec {
                     PepDecision::Allow => {
-                        emit_pep_audit(&self.audit, &ctx, "post", engine_label, "allow", 0, None, dur_ms);
+                        emit_pep_audit(
+                            &self.audit,
+                            &ctx,
+                            "post",
+                            engine_label,
+                            "allow",
+                            0,
+                            None,
+                            dur_ms,
+                        );
                     }
                     PepDecision::Deny { code, reason } => {
-                        emit_pep_audit(&self.audit, &ctx, "post", engine_label, "deny", code, Some(reason), dur_ms);
+                        emit_pep_audit(
+                            &self.audit,
+                            &ctx,
+                            "post",
+                            engine_label,
+                            "deny",
+                            code,
+                            Some(reason),
+                            dur_ms,
+                        );
                     }
                 }
             }
@@ -647,7 +720,11 @@ impl PepDispatcher {
             Ok(resp) => match resp.json::<ExecPepResp>().await {
                 Ok(parsed) if parsed.allowed => PepDecision::Allow,
                 Ok(parsed) => PepDecision::Deny {
-                    code: if parsed.code != 0 { parsed.code } else { err::SYS_INVALID_INPUT_PARAM },
+                    code: if parsed.code != 0 {
+                        parsed.code
+                    } else {
+                        err::SYS_INVALID_INPUT_PARAM
+                    },
                     reason: parsed.reason,
                 },
                 Err(e) => {
@@ -807,6 +884,9 @@ mod tests {
             })
             .await;
         assert_eq!(d2, PepDecision::Allow);
-        assert!(!called_at_depth, "re-entrancy guard must block at max_depth");
+        assert!(
+            !called_at_depth,
+            "re-entrancy guard must block at max_depth"
+        );
     }
 }

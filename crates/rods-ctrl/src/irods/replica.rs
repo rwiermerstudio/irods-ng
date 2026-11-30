@@ -8,8 +8,8 @@ use crate::error::OpError;
 use crate::irods_wire::IrodsStream;
 use crate::{ops, AppState};
 
-use super::transfer::parse_inp;
 use super::packed::{write_reply, write_status, TransferStat};
+use super::transfer::parse_inp;
 use super::*;
 
 /// iRODS keywords in `DataObjInp.condInput`.
@@ -109,17 +109,22 @@ pub(super) async fn handle_data_obj_phymv(
     require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw)?;
     let Some(dest) = kw(&inp.kvp, DEST_RESC_NAME_KW).map(str::to_string) else {
-        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
+        return Err(
+            IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into(),
+        );
     };
     // The source replica: -n, else -S, else the first good replica not on the destination.
-    let rows = crate::catalog::replicas::good_on_path(&mut *state.pool.acquire().await?, &inp.path).await?;
+    let rows = crate::catalog::replicas::good_on_path(&mut *state.pool.acquire().await?, &inp.path)
+        .await?;
     let want_num: Option<i32> = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let want_resc = kw(&inp.kvp, RESC_NAME_KW);
-    let src = rows.into_iter().find(|(n, res)| match (want_num, want_resc) {
-        (Some(w), _) => *n == w,
-        (None, Some(w)) => res == w,
-        (None, None) => *res != dest,
-    });
+    let src = rows
+        .into_iter()
+        .find(|(n, res)| match (want_num, want_resc) {
+            (Some(w), _) => *n == w,
+            (None, Some(w)) => res == w,
+            (None, None) => *res != dest,
+        });
     let Some((src_num, src_resc)) = src else {
         return Err(IrodsError::new(CAT_NO_ROWS_FOUND, "no matching source replica").into());
     };

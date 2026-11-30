@@ -30,7 +30,11 @@ pub(super) struct PutGetInp {
 pub(super) fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<PutGetInp, IrodsError> {
     use super::packed::{DataObjInp, Decode};
     let inp = DataObjInp::decode(conn, xml, raw)?;
-    Ok(PutGetInp { path: inp.obj_path, data_size: inp.data_size, kvp: inp.kvp })
+    Ok(PutGetInp {
+        path: inp.obj_path,
+        data_size: inp.data_size,
+        kvp: inp.kvp,
+    })
 }
 
 pub(super) async fn object_exists(state: &AppState, path: &str) -> Result<bool> {
@@ -38,14 +42,22 @@ pub(super) async fn object_exists(state: &AppState, path: &str) -> Result<bool> 
         return Ok(false);
     };
     let coll = if coll.is_empty() { "/" } else { coll };
-    Ok(crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll, name).await?.is_some())
+    Ok(
+        crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll, name)
+            .await?
+            .is_some(),
+    )
 }
 
 async fn stored_checksum(state: &AppState, conn: &ConnState, fd: i32) -> Result<String> {
     let Some(f) = conn.open_files.get(&fd) else {
         return Ok(String::new());
     };
-    Ok(crate::catalog::replicas::irods_checksum(&mut *state.pool.acquire().await?, f.replica_id).await?.unwrap_or_default())
+    Ok(
+        crate::catalog::replicas::irods_checksum(&mut *state.pool.acquire().await?, f.replica_id)
+            .await?
+            .unwrap_or_default(),
+    )
 }
 
 pub(super) async fn handle_data_obj_put(
@@ -70,7 +82,10 @@ pub(super) async fn handle_data_obj_put(
     if inp.kvp.contains_key("dataIncluded") {
         let n = write_fd(state, conn, fd, bytes::Bytes::copy_from_slice(bs)).await?;
         if n < 0 {
-            crate::best_effort::log_and_continue(close_data_obj(state, conn, fd).await, "close after failed put");
+            crate::best_effort::log_and_continue(
+                close_data_obj(state, conn, fd).await,
+                "close after failed put",
+            );
             return Err(IrodsError::new(n, "write failed").into());
         }
         let status = close_data_obj(state, conn, fd).await?;
@@ -79,7 +94,16 @@ pub(super) async fn handle_data_obj_put(
         }
         return write_api_ok(stream, conn).await;
     }
-    write_reply(stream, conn, 0, &PortalOprOut { l1desc: fd, chksum: "" }).await
+    write_reply(
+        stream,
+        conn,
+        0,
+        &PortalOprOut {
+            l1desc: fd,
+            chksum: "",
+        },
+    )
+    .await
 }
 
 pub(super) async fn handle_data_obj_get(
@@ -107,10 +131,29 @@ pub(super) async fn handle_data_obj_get(
             return Err(IrodsError::new(SYS_INTERNAL_ERR, "short read from the mover").into());
         }
         // Status 0 tells the client the data is in the reply's byte stream.
-        return write_reply_bs(stream, conn, 0, &PortalOprOut { l1desc: 0, chksum: &chksum }, &data).await;
+        return write_reply_bs(
+            stream,
+            conn,
+            0,
+            &PortalOprOut {
+                l1desc: 0,
+                chksum: &chksum,
+            },
+            &data,
+        )
+        .await;
     }
     // A positive status and no data: the client reads with DATA_OBJ_READ on l1descInx.
-    write_reply(stream, conn, fd, &PortalOprOut { l1desc: fd, chksum: &chksum }).await
+    write_reply(
+        stream,
+        conn,
+        fd,
+        &PortalOprOut {
+            l1desc: fd,
+            chksum: &chksum,
+        },
+    )
+    .await
 }
 
 /// `OPR_COMPLETE_AN` (`INT_PI`): ends a streamed put/get. A negative value is the client's

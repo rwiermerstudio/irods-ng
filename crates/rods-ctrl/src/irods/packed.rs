@@ -33,7 +33,11 @@ pub(super) trait Decode: Sized {
 
 impl<T: Packed> Decode for T {
     fn decode(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<Self, IrodsError> {
-        let v = if conn.native_prot { T::native(&mut NativeReader::new(raw)) } else { T::xml(&XmlDoc::parse(xml)) };
+        let v = if conn.native_prot {
+            T::native(&mut NativeReader::new(raw))
+        } else {
+            T::xml(&XmlDoc::parse(xml))
+        };
         v.ok_or_else(|| IrodsError::new(CAT_INVALID_ARGUMENT, format!("malformed {}", T::PI)))
     }
 }
@@ -83,7 +87,10 @@ impl Packed for DataObjCopyInp {
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
         let mut paths = d.all("objPath").into_iter();
-        Some(DataObjCopyInp { src: paths.next()?.to_string(), dst: paths.next()?.to_string() })
+        Some(DataObjCopyInp {
+            src: paths.next()?.to_string(),
+            dst: paths.next()?.to_string(),
+        })
     }
 }
 
@@ -124,10 +131,16 @@ impl Packed for CollInp {
         let coll_name = r.get_cstr()?;
         let _flags = r.get_i32()?;
         let _opr_type = r.get_i32()?;
-        Some(CollInp { coll_name, kvp: r.get_kvp() })
+        Some(CollInp {
+            coll_name,
+            kvp: r.get_kvp(),
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        Some(CollInp { coll_name: text(d, "collName")?, kvp: d.kvp() })
+        Some(CollInp {
+            coll_name: text(d, "collName")?,
+            kvp: d.kvp(),
+        })
     }
 }
 
@@ -157,7 +170,9 @@ impl Packed for BinBytes {
         r.get_bytes(n).map(|b| BinBytes(b.to_vec()))
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        B64.decode(d.tag("buf").unwrap_or_default().trim()).ok().map(BinBytes)
+        B64.decode(d.tag("buf").unwrap_or_default().trim())
+            .ok()
+            .map(BinBytes)
     }
 }
 
@@ -172,10 +187,16 @@ impl Packed for PamAuthRequestInp {
     const PI: &'static str = "pamAuthRequestInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
         let user = r.get_cstr();
-        Some(PamAuthRequestInp { user, password: r.get_cstr().unwrap_or_default() })
+        Some(PamAuthRequestInp {
+            user,
+            password: r.get_cstr().unwrap_or_default(),
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        Some(PamAuthRequestInp { user: text(d, "pamUser"), password: text_or_empty(d, "pamPassword") })
+        Some(PamAuthRequestInp {
+            user: text(d, "pamUser"),
+            password: text_or_empty(d, "pamPassword"),
+        })
     }
 }
 
@@ -188,10 +209,14 @@ impl Packed for AuthPlugReqInp {
     const PI: &'static str = "authPlugReqInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
         let _scheme = r.get_cstr();
-        Some(AuthPlugReqInp { context: r.get_cstr().unwrap_or_default() })
+        Some(AuthPlugReqInp {
+            context: r.get_cstr().unwrap_or_default(),
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        Some(AuthPlugReqInp { context: text_or_empty(d, "context_") })
+        Some(AuthPlugReqInp {
+            context: text_or_empty(d, "context_"),
+        })
     }
 }
 
@@ -205,8 +230,13 @@ pub(super) struct AuthResponseInp {
 impl Packed for AuthResponseInp {
     const PI: &'static str = "authResponseInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
-        let response = r.get_bytes(crate::pam_temp::RESPONSE_LEN).map(<[u8]>::to_vec);
-        Some(AuthResponseInp { response, username: r.get_cstr().filter(|s| !s.is_empty()) })
+        let response = r
+            .get_bytes(crate::pam_temp::RESPONSE_LEN)
+            .map(<[u8]>::to_vec);
+        Some(AuthResponseInp {
+            response,
+            username: r.get_cstr().filter(|s| !s.is_empty()),
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
         Some(AuthResponseInp {
@@ -254,7 +284,9 @@ pub(super) struct GeneralAdminInp(pub [String; 6]);
 impl Packed for GeneralAdminInp {
     const PI: &'static str = "generalAdminInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
-        Some(GeneralAdminInp(std::array::from_fn(|_| r.get_cstr().unwrap_or_default())))
+        Some(GeneralAdminInp(std::array::from_fn(|_| {
+            r.get_cstr().unwrap_or_default()
+        })))
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
         Some(GeneralAdminInp(str_args(d, 0)))
@@ -303,10 +335,16 @@ impl Packed for SpecificQueryInp {
     const PI: &'static str = "specificQueryInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
         let sql = r.get_str_ptr();
-        Some(SpecificQueryInp { sql, args: std::array::from_fn(|_| r.get_str_ptr()) })
+        Some(SpecificQueryInp {
+            sql,
+            args: std::array::from_fn(|_| r.get_str_ptr()),
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        Some(SpecificQueryInp { sql: text_or_empty(d, "sql"), args: str_args(d, 1) })
+        Some(SpecificQueryInp {
+            sql: text_or_empty(d, "sql"),
+            args: str_args(d, 1),
+        })
     }
 }
 
@@ -324,7 +362,8 @@ pub(super) struct GenQueryInp {
 impl Packed for GenQueryInp {
     const PI: &'static str = "GenQueryInp_PI";
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
-        let (max_rows, continue_inx, row_offset, options) = (r.get_i32()?, r.get_i32()?, r.get_i32()?, r.get_i32()?);
+        let (max_rows, continue_inx, row_offset, options) =
+            (r.get_i32()?, r.get_i32()?, r.get_i32()?, r.get_i32()?);
         let _kvp = r.get_kvp();
         Some(GenQueryInp {
             max_rows,
@@ -339,7 +378,10 @@ impl Packed for GenQueryInp {
         Some(GenQueryInp {
             max_rows: d.num("maxRows")?,
             continue_inx: d.num("continueInx")?,
-            row_offset: d.num("rowOffset").or_else(|| d.num("partialStartIndex")).unwrap_or(0),
+            row_offset: d
+                .num("rowOffset")
+                .or_else(|| d.num("partialStartIndex"))
+                .unwrap_or(0),
             options: d.num("options")?,
             selects: d.inx_ival_pairs()?,
             conditions: d.inx_val_pairs()?,
@@ -359,7 +401,11 @@ impl Packed for GenQuery2Inp {
     fn native(r: &mut NativeReader<'_>) -> Option<Self> {
         let query = r.get_str_ptr();
         let _zone = r.get_str_ptr();
-        Some(GenQuery2Inp { query, sql_only: r.get_i32()? != 0, column_mappings: r.get_i32()? != 0 })
+        Some(GenQuery2Inp {
+            query,
+            sql_only: r.get_i32()? != 0,
+            column_mappings: r.get_i32()? != 0,
+        })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
         Some(GenQuery2Inp {
@@ -450,7 +496,10 @@ impl Packed for ExecMyRuleInp {
         if let Some((l, v)) = current {
             params.push((l, v.unwrap_or_default()));
         }
-        Some(ExecMyRuleInp { rule: text_or_empty(d, "myRule"), params })
+        Some(ExecMyRuleInp {
+            rule: text_or_empty(d, "myRule"),
+            params,
+        })
     }
 }
 
@@ -468,7 +517,10 @@ impl Packed for ModDataObjMetaInp {
         Some(ModDataObjMetaInp { path, kvp })
     }
     fn xml(d: &XmlDoc) -> Option<Self> {
-        Some(ModDataObjMetaInp { path: text_or_empty(d, "objPath"), kvp: d.kvps().pop().unwrap_or_default() })
+        Some(ModDataObjMetaInp {
+            path: text_or_empty(d, "objPath"),
+            kvp: d.kvps().pop().unwrap_or_default(),
+        })
     }
 }
 
@@ -485,9 +537,14 @@ fn parse_mod_data_obj_meta_native(raw: &[u8]) -> (String, HashMap<String, String
         }
         let mut r = NativeReader::new(&raw[p + 4..]);
         let strs: Vec<String> = (0..2 * n as usize).map_while(|_| r.get_cstr()).collect();
-        if strs.len() == 2 * n as usize && p + 4 + consumed(&raw[p + 4..], 2 * n as usize) == raw.len() {
+        if strs.len() == 2 * n as usize
+            && p + 4 + consumed(&raw[p + 4..], 2 * n as usize) == raw.len()
+        {
             let (keys, vals) = strs.split_at(n as usize);
-            return (path, keys.iter().cloned().zip(vals.iter().cloned()).collect());
+            return (
+                path,
+                keys.iter().cloned().zip(vals.iter().cloned()).collect(),
+            );
         }
     }
     (path, HashMap::new())
@@ -515,7 +572,12 @@ pub(super) trait Reply {
 }
 
 /// An API reply with `status` and the body `v`, in the session's protocol.
-pub(super) async fn write_reply<T: Reply + ?Sized>(stream: &mut IrodsStream, conn: &ConnState, status: i32, v: &T) -> Result<()> {
+pub(super) async fn write_reply<T: Reply + ?Sized>(
+    stream: &mut IrodsStream,
+    conn: &ConnState,
+    status: i32,
+    v: &T,
+) -> Result<()> {
     write_reply_bs(stream, conn, status, v, &[]).await
 }
 
@@ -550,7 +612,10 @@ impl Reply for AuthRequestOut<'_> {
         b.put_bytes(self.0);
     }
     fn xml(&self) -> String {
-        format!("<authRequestOut_PI>\n<challenge>{}</challenge>\n</authRequestOut_PI>\n", B64.encode(self.0))
+        format!(
+            "<authRequestOut_PI>\n<challenge>{}</challenge>\n</authRequestOut_PI>\n",
+            B64.encode(self.0)
+        )
     }
 }
 
@@ -611,7 +676,11 @@ impl Reply for BinBytesOut<'_> {
         b.put_bin_bytes_buf(self.0);
     }
     fn xml(&self) -> String {
-        format!("<BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BinBytesBuf_PI>\n", self.0.len(), B64.encode(self.0))
+        format!(
+            "<BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BinBytesBuf_PI>\n",
+            self.0.len(),
+            B64.encode(self.0)
+        )
     }
 }
 
@@ -623,7 +692,11 @@ impl Reply for BytesBufOut<'_> {
         b.put_bin_bytes_buf(self.0.as_bytes());
     }
     fn xml(&self) -> String {
-        format!("<BytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BytesBuf_PI>\n", self.0.len(), xml_escape(self.0))
+        format!(
+            "<BytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BytesBuf_PI>\n",
+            self.0.len(),
+            xml_escape(self.0)
+        )
     }
 }
 
@@ -635,7 +708,10 @@ impl Reply for StrOut<'_> {
         b.put_cstr(self.0);
     }
     fn xml(&self) -> String {
-        format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(self.0))
+        format!(
+            "<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n",
+            xml_escape(self.0)
+        )
     }
 }
 
@@ -647,7 +723,10 @@ impl Reply for FileLseekOut {
         b.put_i64(self.0);
     }
     fn xml(&self) -> String {
-        format!("<fileLseekOut_PI>\n<offset>{}</offset>\n</fileLseekOut_PI>\n", self.0)
+        format!(
+            "<fileLseekOut_PI>\n<offset>{}</offset>\n</fileLseekOut_PI>\n",
+            self.0
+        )
     }
 }
 
@@ -836,7 +915,12 @@ impl GenQueryOut<'_> {
 }
 
 /// The empty `GenQueryOut_PI` that goes with `CAT_NO_ROWS_FOUND`.
-pub(super) const NO_ROWS: GenQueryOut<'static> = GenQueryOut { cols: &[], rows: &[], continue_inx: 0, total_row_count: 0 };
+pub(super) const NO_ROWS: GenQueryOut<'static> = GenQueryOut {
+    cols: &[],
+    rows: &[],
+    continue_inx: 0,
+    total_row_count: 0,
+};
 
 impl Reply for GenQueryOut<'_> {
     fn native(&self, b: &mut NativeBuf) {
@@ -866,7 +950,10 @@ impl Reply for GenQueryOut<'_> {
             self.total_row_count
         );
         for (c, id) in self.cols.iter().enumerate() {
-            out.push_str(&format!("<SqlResult_PI>\n<attriInx>{id}</attriInx>\n<reslen>{}</reslen>\n", self.reslen(c)));
+            out.push_str(&format!(
+                "<SqlResult_PI>\n<attriInx>{id}</attriInx>\n<reslen>{}</reslen>\n",
+                self.reslen(c)
+            ));
             for r in self.rows {
                 out.push_str("<value>");
                 out.push_str(&xml_escape(&r[c]));
@@ -903,7 +990,13 @@ impl Reply for ExecCmdOut<'_> {
         b.put_null_ptr(); // MsParam_PI.inpOutBuf
     }
     fn xml(&self) -> String {
-        let b64 = |s: &str| if s.is_empty() { "AA==".to_string() } else { B64.encode(s.as_bytes()) };
+        let b64 = |s: &str| {
+            if s.is_empty() {
+                "AA==".to_string()
+            } else {
+                B64.encode(s.as_bytes())
+            }
+        };
         format!(
             "<MsParamArray_PI>\n<paramLen>1</paramLen>\n<oprType>0</oprType>\n\
              <MsParam_PI>\n<label>ruleExecOut</label>\n<type>ExecCmdOut_PI</type>\n\
@@ -925,7 +1018,8 @@ impl Reply for ExecCmdOut<'_> {
 mod tests {
     use super::*;
 
-    const OPENED: &str = "<OpenedDataObjInp_PI><l1descInx>3</l1descInx><len>10</len><whence>0</whence>\
+    const OPENED: &str =
+        "<OpenedDataObjInp_PI><l1descInx>3</l1descInx><len>10</len><whence>0</whence>\
         <oprType>0</oprType><offset>5</offset><bytesWritten>0</bytesWritten></OpenedDataObjInp_PI>";
 
     fn xml_conn() -> ConnState {
@@ -948,17 +1042,44 @@ mod tests {
     fn malformed_fields_are_errors_not_defaults() {
         let conn = xml_conn();
         let bad = OPENED.replace("<len>10</len>", "<len>ten</len>");
-        assert_eq!(OpenedDataObjInp::decode(&conn, &bad, &[]).err().unwrap().code, CAT_INVALID_ARGUMENT);
+        assert_eq!(
+            OpenedDataObjInp::decode(&conn, &bad, &[])
+                .err()
+                .unwrap()
+                .code,
+            CAT_INVALID_ARGUMENT
+        );
         let missing = OPENED.replace("<offset>5</offset>", "");
-        assert_eq!(OpenedDataObjInp::decode(&conn, &missing, &[]).err().unwrap().code, CAT_INVALID_ARGUMENT);
+        assert_eq!(
+            OpenedDataObjInp::decode(&conn, &missing, &[])
+                .err()
+                .unwrap()
+                .code,
+            CAT_INVALID_ARGUMENT
+        );
         let no_path = "<DataObjInp_PI><createMode>0</createMode></DataObjInp_PI>";
-        assert_eq!(DataObjInp::decode(&conn, no_path, &[]).err().unwrap().code, CAT_INVALID_ARGUMENT);
+        assert_eq!(
+            DataObjInp::decode(&conn, no_path, &[]).err().unwrap().code,
+            CAT_INVALID_ARGUMENT
+        );
         assert!(IntInp::decode(&conn, "<INT_PI><myInt>x</myInt></INT_PI>", &[]).is_err());
 
         let native = native_conn();
         // objPath, then the body ends before createMode.
-        assert_eq!(DataObjInp::decode(&native, "", b"/z/a\0\0\0").err().unwrap().code, CAT_INVALID_ARGUMENT);
-        assert_eq!(OpenedDataObjInp::decode(&native, "", &[0, 0, 0, 3]).err().unwrap().code, CAT_INVALID_ARGUMENT);
+        assert_eq!(
+            DataObjInp::decode(&native, "", b"/z/a\0\0\0")
+                .err()
+                .unwrap()
+                .code,
+            CAT_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            OpenedDataObjInp::decode(&native, "", &[0, 0, 0, 3])
+                .err()
+                .unwrap()
+                .code,
+            CAT_INVALID_ARGUMENT
+        );
         assert!(CollInp::decode(&native, "", b"/z/c\0").is_err());
     }
 
@@ -970,7 +1091,10 @@ mod tests {
             <svalue></svalue><svalue>demoResc</svalue></KeyValPair_PI></DataObjInp_PI>";
         let d = DataObjInp::decode(&xml_conn(), xml, &[]).unwrap();
         assert_eq!(d.data_size, -1);
-        assert_eq!(d.kvp.get("destRescName").map(String::as_str), Some("demoResc"));
+        assert_eq!(
+            d.kvp.get("destRescName").map(String::as_str),
+            Some("demoResc")
+        );
         assert_eq!(d.kvp.get("forceFlag").map(String::as_str), Some(""));
     }
 
@@ -1020,7 +1144,13 @@ mod tests {
             </MsParamArray_PI></ExecMyRuleInp_PI>";
         let r = ExecMyRuleInp::decode(&xml_conn(), xml, &[]).unwrap();
         assert_eq!(r.rule, "main { *a > 1 }");
-        assert_eq!(r.params, vec![("*x".to_string(), "abc".to_string()), ("*n".to_string(), "7".to_string())]);
+        assert_eq!(
+            r.params,
+            vec![
+                ("*x".to_string(), "abc".to_string()),
+                ("*n".to_string(), "7".to_string())
+            ]
+        );
     }
 
     #[test]
@@ -1041,7 +1171,16 @@ mod tests {
     fn general_admin_inp_both_protocols() {
         let native = b"add\0resource\0node2Resc\0unixfilesystem\0node2.cluster:/var/lib/irods-ng/vault\0\0\0\0\0\0";
         let GeneralAdminInp(args) = GeneralAdminInp::decode(&native_conn(), "", native).unwrap();
-        assert_eq!(&args[..5], &["add", "resource", "node2Resc", "unixfilesystem", "node2.cluster:/var/lib/irods-ng/vault"]);
+        assert_eq!(
+            &args[..5],
+            &[
+                "add",
+                "resource",
+                "node2Resc",
+                "unixfilesystem",
+                "node2.cluster:/var/lib/irods-ng/vault"
+            ]
+        );
 
         let xml = "<generalAdminInp_PI><arg0>add</arg0><arg1>resource</arg1><arg2>replResc</arg2><arg3>replication</arg3><arg4></arg4><arg5></arg5></generalAdminInp_PI>";
         let GeneralAdminInp(args) = GeneralAdminInp::decode(&xml_conn(), xml, &[]).unwrap();
@@ -1086,7 +1225,12 @@ mod tests {
     #[test]
     fn gen_query_out_pads_native_and_escapes_xml() {
         let rows = vec![vec!["a<b".to_string()], vec!["cd".to_string()]];
-        let out = GenQueryOut { cols: &[501], rows: &rows, continue_inx: 0, total_row_count: 2 };
+        let out = GenQueryOut {
+            cols: &[501],
+            rows: &rows,
+            continue_inx: 0,
+            total_row_count: 2,
+        };
         let xml = out.xml();
         assert!(xml.contains("<reslen>4</reslen>"));
         assert!(xml.contains("<value>a&lt;b</value>"));

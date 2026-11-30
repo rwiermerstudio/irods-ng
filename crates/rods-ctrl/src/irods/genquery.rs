@@ -19,8 +19,14 @@ pub(super) async fn handle_gen_query(
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
 
-    let GenQueryInp { max_rows, continue_inx, row_offset, options, selects: parsed_selects, conditions: parsed_conds } =
-        GenQueryInp::decode(conn, xml, raw_bytes)?;
+    let GenQueryInp {
+        max_rows,
+        continue_inx,
+        row_offset,
+        options,
+        selects: parsed_selects,
+        conditions: parsed_conds,
+    } = GenQueryInp::decode(conn, xml, raw_bytes)?;
 
     if continue_inx > 0 && max_rows == 0 {
         conn.cursors.remove(&continue_inx);
@@ -103,6 +109,9 @@ pub(super) async fn handle_gen_query(
 /// `CAT_NO_ROWS_FOUND` with an empty `GenQueryOut_PI`, as iRODS sends it (rsGenQuery
 /// always allocates the output struct). The 5.x iCommands free the struct they unpack from
 /// the reply, so a reply without it crashes `imeta ls`, `iqstat` and friends.
-pub(super) async fn write_genquery_no_rows(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
+pub(super) async fn write_genquery_no_rows(
+    stream: &mut IrodsStream,
+    conn: &ConnState,
+) -> Result<()> {
     write_reply(stream, conn, CAT_NO_ROWS_FOUND, &NO_ROWS).await
 }

@@ -72,17 +72,35 @@ impl<'a> OpCtx<'a> {
         pep: PepScope,
         ticket: Option<&'a str>,
     ) -> Self {
-        OpCtx { state, claims, frontend, pep, ticket, session_token: OnceLock::new() }
+        OpCtx {
+            state,
+            claims,
+            frontend,
+            pep,
+            ticket,
+            session_token: OnceLock::new(),
+        }
     }
 
     pub(crate) fn from_http(state: &'a AppState, claims: &'a SessionClaims) -> Self {
-        Self::new(state, claims, Frontend::Http, PepScope::for_claims(claims, 0), None)
+        Self::new(
+            state,
+            claims,
+            Frontend::Http,
+            PepScope::for_claims(claims, 0),
+            None,
+        )
     }
 
     /// For the internal RPC: rules call back in at the PEP depth the rule engine reports
     /// (at least 1), so a policy that calls back into its own PEP stops at `max_depth`.
     /// `privileged` is true when the rule asked to run as admin.
-    pub(crate) fn from_internal(state: &'a AppState, claims: &'a SessionClaims, privileged: bool, depth: u8) -> Self {
+    pub(crate) fn from_internal(
+        state: &'a AppState,
+        claims: &'a SessionClaims,
+        privileged: bool,
+        depth: u8,
+    ) -> Self {
         Self::new(
             state,
             claims,
@@ -105,7 +123,9 @@ impl<'a> OpCtx<'a> {
 
     fn session_token(&self) -> String {
         self.session_token
-            .get_or_init(|| rods_core::sign_payload(self.claims, &self.state.ctrl_sk).unwrap_or_default())
+            .get_or_init(|| {
+                rods_core::sign_payload(self.claims, &self.state.ctrl_sk).unwrap_or_default()
+            })
             .clone()
     }
 
@@ -113,7 +133,13 @@ impl<'a> OpCtx<'a> {
     /// `ConnState::base_pep_ctx` and the hand-built contexts in `internal_api`.
     pub(crate) fn pep_ctx(&self) -> PepContext {
         let zone = &self.state.zone_name;
-        let or = |s: &str, d: &str| if s.is_empty() { d.to_string() } else { s.to_string() };
+        let or = |s: &str, d: &str| {
+            if s.is_empty() {
+                d.to_string()
+            } else {
+                s.to_string()
+            }
+        };
         PepContext {
             client_user: self.pep.client_user.clone(),
             client_zone: or(&self.pep.client_zone, zone),
@@ -127,7 +153,11 @@ impl<'a> OpCtx<'a> {
     }
 
     /// Run a pre-PEP. A deny becomes `OpError::Policy` with the PEP's own code.
-    pub(crate) async fn pre(&self, id: PepId, fill: impl FnOnce(&mut PepContext)) -> Result<(), OpError> {
+    pub(crate) async fn pre(
+        &self,
+        id: PepId,
+        fill: impl FnOnce(&mut PepContext),
+    ) -> Result<(), OpError> {
         let decision = self
             .state
             .pep

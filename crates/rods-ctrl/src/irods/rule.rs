@@ -41,7 +41,10 @@ pub(super) async fn handle_exec_rule(
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
 
-    let ExecMyRuleInp { rule: rule_text, params } = ExecMyRuleInp::decode(conn, xml, raw)?;
+    let ExecMyRuleInp {
+        rule: rule_text,
+        params,
+    } = ExecMyRuleInp::decode(conn, xml, raw)?;
     let session_token = sign_payload(&claims, &state.ctrl_sk).unwrap_or_default();
 
     let (engine_client, engine_base) = state.pep.engine_http();
@@ -76,7 +79,11 @@ pub(super) async fn handle_exec_rule(
             } else {
                 FAIL_ACTION_ENCOUNTERED_ERR
             };
-            let out = ExecCmdOut { stdout: &er.stdout, stderr: &er.stderr, status: er.status };
+            let out = ExecCmdOut {
+                stdout: &er.stdout,
+                stderr: &er.stderr,
+                status: er.status,
+            };
             write_reply(stream, conn, reply_status, &out).await?;
         }
         Ok(r) => {
@@ -84,7 +91,9 @@ pub(super) async fn handle_exec_rule(
             return Err(IrodsError::new(FAIL_ACTION_ENCOUNTERED_ERR, txt).into());
         }
         Err(e) => {
-            return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("rule engine unreachable: {e}")).into());
+            return Err(
+                IrodsError::new(SYS_INTERNAL_ERR, format!("rule engine unreachable: {e}")).into(),
+            );
         }
     }
     Ok(())

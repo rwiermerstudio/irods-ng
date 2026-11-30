@@ -115,14 +115,22 @@ mod tests {
         .unwrap();
 
         assert_eq!(q.columns, vec!["COLL_NAME", "DATA_NAME", "DATA_SIZE"]);
-        assert!(q.sql.starts_with("SELECT DISTINCT c.path, d.name, r.size_bytes FROM data_objects d"));
-        assert!(q.sql.contains("JOIN collections c ON d.collection_id = c.collection_id"));
-        assert!(q.sql.contains("JOIN replicas r ON r.object_id = d.object_id"));
+        assert!(q
+            .sql
+            .starts_with("SELECT DISTINCT c.path, d.name, r.size_bytes FROM data_objects d"));
+        assert!(q
+            .sql
+            .contains("JOIN collections c ON d.collection_id = c.collection_id"));
+        assert!(q
+            .sql
+            .contains("JOIN replicas r ON r.object_id = d.object_id"));
         assert!(q.sql.contains("c.path LIKE $1"));
         assert!(q.sql.contains("d.name <> $2"));
         assert!(q.sql.contains("d.name <> $3"));
         assert!(q.sql.contains("NOT (r.status IN ($4, $5))"));
-        assert!(q.sql.contains("r.size_bytes BETWEEN $6::bigint AND $7::bigint"));
+        assert!(q
+            .sql
+            .contains("r.size_bytes BETWEEN $6::bigint AND $7::bigint"));
         assert!(q.sql.contains("r.checksum IS NOT NULL"));
         assert!(q.sql.contains("ORDER BY r.size_bytes DESC, d.name ASC"));
         assert!(q.sql.ends_with("LIMIT 25 OFFSET 5"));
@@ -155,7 +163,9 @@ mod tests {
 
         assert!(q.sql.contains("d.name NOT LIKE $1"));
         assert!(q.sql.contains("r.status NOT IN ($2)"));
-        assert!(q.sql.contains("r.size_bytes NOT BETWEEN $3::bigint AND $4::bigint"));
+        assert!(q
+            .sql
+            .contains("r.size_bytes NOT BETWEEN $3::bigint AND $4::bigint"));
         assert!(q.sql.contains("r.checksum IS NULL"));
         assert!(q.sql.ends_with("LIMIT 15"));
     }
@@ -199,8 +209,12 @@ mod tests {
         .unwrap();
 
         assert!(q.sql.contains("FROM data_objects d"));
-        assert!(q.sql.contains("JOIN collections c ON d.collection_id = c.collection_id"));
-        assert!(q.sql.contains("JOIN avus av_d ON av_d.target_kind = 'object' AND av_d.target_id = d.object_id"));
+        assert!(q
+            .sql
+            .contains("JOIN collections c ON d.collection_id = c.collection_id"));
+        assert!(q.sql.contains(
+            "JOIN avus av_d ON av_d.target_kind = 'object' AND av_d.target_id = d.object_id"
+        ));
         assert!(q.sql.contains("JOIN avus av_c ON av_c.target_kind = 'collection' AND av_c.target_id = c.collection_id"));
         assert!(q.sql.contains("av_d.attribute = $1"));
         assert!(q.sql.contains("av_c.attribute = $2"));
@@ -215,7 +229,9 @@ mod tests {
         )
         .unwrap();
         assert!(q_resc.sql.contains("FROM resources res"));
-        assert!(q_resc.sql.contains("JOIN avus av_r ON av_r.target_kind = 'resource' AND av_r.target_id = res.resource_id"));
+        assert!(q_resc.sql.contains(
+            "JOIN avus av_r ON av_r.target_kind = 'resource' AND av_r.target_id = res.resource_id"
+        ));
 
         let q_user = compile(
             "SELECT USER_NAME, USER_TYPE, USER_ZONE, META_USER_ATTR_NAME, META_USER_ATTR_VALUE \
@@ -224,8 +240,12 @@ mod tests {
         )
         .unwrap();
         assert!(q_user.sql.contains("FROM principals u"));
-        assert!(q_user.sql.contains("JOIN zones uz ON u.zone_id = uz.zone_id"));
-        assert!(q_user.sql.contains("JOIN avus av_u ON av_u.target_kind = 'principal' AND av_u.target_id = u.principal_id"));
+        assert!(q_user
+            .sql
+            .contains("JOIN zones uz ON u.zone_id = uz.zone_id"));
+        assert!(q_user.sql.contains(
+            "JOIN avus av_u ON av_u.target_kind = 'principal' AND av_u.target_id = u.principal_id"
+        ));
 
         let q_dcr = compile(
             "SELECT COLL_NAME, DATA_NAME, DATA_RESC_NAME, RESC_STATUS",
@@ -233,9 +253,15 @@ mod tests {
         )
         .unwrap();
         assert!(q_dcr.sql.contains("FROM data_objects d"));
-        assert!(q_dcr.sql.contains("JOIN collections c ON d.collection_id = c.collection_id"));
-        assert!(q_dcr.sql.contains("JOIN replicas r ON r.object_id = d.object_id"));
-        assert!(q_dcr.sql.contains("JOIN resources res ON r.resource_id = res.resource_id"));
+        assert!(q_dcr
+            .sql
+            .contains("JOIN collections c ON d.collection_id = c.collection_id"));
+        assert!(q_dcr
+            .sql
+            .contains("JOIN replicas r ON r.object_id = d.object_id"));
+        assert!(q_dcr
+            .sql
+            .contains("JOIN resources res ON r.resource_id = res.resource_id"));
     }
 
     #[test]
@@ -262,9 +288,19 @@ mod tests {
         let ctx = user_ctx();
         let q = compile("SELECT COUNT(DATA_ID), SUM(DATA_SIZE)", &ctx).unwrap();
 
-        assert!(q.sql.contains("EXISTS (SELECT 1 FROM acls a_d"), "expected EXISTS ACL: {}", q.sql);
-        assert!(!q.sql.contains("JOIN acls"), "must NOT join acls when *_ACCESS_* not projected: {}", q.sql);
-        assert!(q.sql.contains("principal_memberships pm WHERE pm.member_id = $1::uuid"));
+        assert!(
+            q.sql.contains("EXISTS (SELECT 1 FROM acls a_d"),
+            "expected EXISTS ACL: {}",
+            q.sql
+        );
+        assert!(
+            !q.sql.contains("JOIN acls"),
+            "must NOT join acls when *_ACCESS_* not projected: {}",
+            q.sql
+        );
+        assert!(q
+            .sql
+            .contains("principal_memberships pm WHERE pm.member_id = $1::uuid"));
     }
 
     #[test]
@@ -275,8 +311,12 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert!(q_data.sql.contains("JOIN acls da ON da.target_kind = 'object' AND da.target_id = d.object_id"));
-        assert!(q_data.sql.contains("JOIN principals dau ON da.principal_id = dau.principal_id"));
+        assert!(q_data
+            .sql
+            .contains("JOIN acls da ON da.target_kind = 'object' AND da.target_id = d.object_id"));
+        assert!(q_data
+            .sql
+            .contains("JOIN principals dau ON da.principal_id = dau.principal_id"));
         assert!(q_data.sql.contains("CASE da.permission_level"));
         assert!(q_data.sql.contains("da.permission_level >= 1020"));
         assert!(!q_data.sql.contains("EXISTS (SELECT 1 FROM acls"));
@@ -287,8 +327,12 @@ mod tests {
         )
         .unwrap();
         assert!(q_coll.sql.contains("FROM collections c"));
-        assert!(q_coll.sql.contains("JOIN acls ca ON ca.target_kind = 'collection' AND ca.target_id = c.collection_id"));
-        assert!(q_coll.sql.contains("JOIN principals cau ON ca.principal_id = cau.principal_id"));
+        assert!(q_coll.sql.contains(
+            "JOIN acls ca ON ca.target_kind = 'collection' AND ca.target_id = c.collection_id"
+        ));
+        assert!(q_coll
+            .sql
+            .contains("JOIN principals cau ON ca.principal_id = cau.principal_id"));
         assert!(q_coll.sql.contains("CASE ca.permission_level"));
     }
 
@@ -307,17 +351,30 @@ mod tests {
         assert_eq!(q_repl.params, vec![SqlParam::Int64(2)]);
 
         let id = "33333333-3333-3333-3333-333333333333";
-        let q_uuid = compile(&format!("SELECT DATA_NAME WHERE DATA_ID = '{id}'"), &admin_ctx()).unwrap();
+        let q_uuid = compile(
+            &format!("SELECT DATA_NAME WHERE DATA_ID = '{id}'"),
+            &admin_ctx(),
+        )
+        .unwrap();
         assert!(q_uuid.sql.contains("d.object_id = $1::uuid"));
-        assert_eq!(q_uuid.params, vec![SqlParam::Uuid(Uuid::parse_str(id).unwrap())]);
+        assert_eq!(
+            q_uuid.params,
+            vec![SqlParam::Uuid(Uuid::parse_str(id).unwrap())]
+        );
 
         // Invalid numeric / UUID literals must be rejected
         assert!(matches!(
-            compile("SELECT DATA_NAME WHERE DATA_SIZE > 'not_a_number'", &admin_ctx()),
+            compile(
+                "SELECT DATA_NAME WHERE DATA_SIZE > 'not_a_number'",
+                &admin_ctx()
+            ),
             Err(GenQueryError::InvalidLiteral { .. })
         ));
         assert!(matches!(
-            compile("SELECT DATA_NAME WHERE DATA_ID = 'not-a-uuid'", &admin_ctx()),
+            compile(
+                "SELECT DATA_NAME WHERE DATA_ID = 'not-a-uuid'",
+                &admin_ctx()
+            ),
             Err(GenQueryError::InvalidLiteral { .. })
         ));
     }
@@ -400,7 +457,10 @@ mod tests {
         assert_eq!(cols.len(), 58, "expected all 58 catalog columns");
 
         for &c in cols {
-            assert!(catalog::lookup_column(c).is_some(), "missing catalog column {c}");
+            assert!(
+                catalog::lookup_column(c).is_some(),
+                "missing catalog column {c}"
+            );
         }
 
         for ctx in [admin_ctx(), user_ctx()] {
@@ -435,13 +495,21 @@ mod tests {
         // Collection + Resource promotes to DataObjects and joins collections, replicas, resources
         let q_cr = compile("SELECT COLL_NAME, RESC_NAME", &admin_ctx()).unwrap();
         assert!(q_cr.sql.contains("FROM data_objects d"));
-        assert!(q_cr.sql.contains("JOIN collections c ON d.collection_id = c.collection_id"));
-        assert!(q_cr.sql.contains("JOIN replicas r ON r.object_id = d.object_id"));
-        assert!(q_cr.sql.contains("JOIN resources res ON r.resource_id = res.resource_id"));
+        assert!(q_cr
+            .sql
+            .contains("JOIN collections c ON d.collection_id = c.collection_id"));
+        assert!(q_cr
+            .sql
+            .contains("JOIN replicas r ON r.object_id = d.object_id"));
+        assert!(q_cr
+            .sql
+            .contains("JOIN resources res ON r.resource_id = res.resource_id"));
 
         let q_cmr = compile("SELECT COLL_NAME, META_RESC_ATTR_NAME", &admin_ctx()).unwrap();
         assert!(q_cmr.sql.contains("FROM data_objects d"));
-        assert!(q_cmr.sql.contains("JOIN avus av_r ON av_r.target_kind = 'resource' AND av_r.target_id = res.resource_id"));
+        assert!(q_cmr.sql.contains(
+            "JOIN avus av_r ON av_r.target_kind = 'resource' AND av_r.target_id = res.resource_id"
+        ));
 
         // Disconnected Resource + Principal combinations return SemanticError
         assert!(matches!(
@@ -468,7 +536,9 @@ mod tests {
         .unwrap();
 
         assert!(q.sql.contains("FROM data_objects d"));
-        assert!(q.sql.contains("JOIN acls ca ON ca.target_kind = 'collection' AND ca.target_id = c.collection_id"));
+        assert!(q.sql.contains(
+            "JOIN acls ca ON ca.target_kind = 'collection' AND ca.target_id = c.collection_id"
+        ));
         assert!(q.sql.contains("d.owner_id = $1::uuid"));
         assert!(
             q.sql.contains("c.owner_id = $1::uuid OR (ca.permission_level >= 1020 AND (ca.principal_id = $1::uuid"),
@@ -501,8 +571,7 @@ mod tests {
             vec![SqlParam::Int64(1), SqlParam::Int64(1), SqlParam::Int64(2)]
         );
 
-        let q_between =
-            compile("SELECT DATA_NAME WHERE 1 BETWEEN 0 AND 10", &admin_ctx()).unwrap();
+        let q_between = compile("SELECT DATA_NAME WHERE 1 BETWEEN 0 AND 10", &admin_ctx()).unwrap();
         assert!(
             q_between
                 .sql
@@ -557,11 +626,18 @@ mod tests {
         ));
         // CAST around aggregate and aggregate around CAST(column) remain valid
         assert!(compile("SELECT CAST(COUNT(DATA_ID) AS TEXT)", &admin_ctx()).is_ok());
-        assert!(compile("SELECT COUNT(CAST(META_DATA_ATTR_VALUE AS BIGINT))", &admin_ctx()).is_ok());
+        assert!(compile(
+            "SELECT COUNT(CAST(META_DATA_ATTR_VALUE AS BIGINT))",
+            &admin_ctx()
+        )
+        .is_ok());
 
         // NUL byte inside string literal rejected by lexer
         assert!(matches!(
-            compile("SELECT DATA_NAME WHERE DATA_NAME = 'abc\0def'", &admin_ctx()),
+            compile(
+                "SELECT DATA_NAME WHERE DATA_NAME = 'abc\0def'",
+                &admin_ctx()
+            ),
             Err(GenQueryError::LexError { .. })
         ));
     }

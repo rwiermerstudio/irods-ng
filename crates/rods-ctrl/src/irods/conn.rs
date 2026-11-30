@@ -63,7 +63,6 @@ pub(super) struct QueryCursor {
     pub next_offset: i32,
 }
 
-
 pub(super) struct OpenCollection {
     pub entries: std::collections::VecDeque<packed::CollEnt>,
 }
@@ -106,9 +105,18 @@ impl ConnState {
     }
 
     /// The service-layer context for a request on this connection.
-    pub(super) fn op_ctx<'a>(&'a self, state: &'a AppState) -> Result<crate::ctx::OpCtx<'a>, IrodsError> {
+    pub(super) fn op_ctx<'a>(
+        &'a self,
+        state: &'a AppState,
+    ) -> Result<crate::ctx::OpCtx<'a>, IrodsError> {
         let claims = require_auth(self)?;
-        Ok(crate::ctx::OpCtx::from_wire(state, claims, self.native_prot, self.pep_scope(), self.ticket.as_deref()))
+        Ok(crate::ctx::OpCtx::from_wire(
+            state,
+            claims,
+            self.native_prot,
+            self.pep_scope(),
+            self.ticket.as_deref(),
+        ))
     }
 
     /// The connection's identity for PEP contexts. For an `OpCtx` that must not borrow the

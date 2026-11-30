@@ -24,7 +24,10 @@ pub(crate) struct FakeMover {
 impl FakeMover {
     /// Store `data` as the replica's file.
     pub(crate) fn put(&self, loc: &ReplicaLoc, data: &[u8]) {
-        self.files.lock().unwrap().insert(loc.replica_id, data.to_vec());
+        self.files
+            .lock()
+            .unwrap()
+            .insert(loc.replica_id, data.to_vec());
     }
 
     pub(crate) fn get(&self, loc: &ReplicaLoc) -> Option<Vec<u8>> {
@@ -37,7 +40,12 @@ impl FakeMover {
 
     /// Non-empty chunk writes the replica received.
     pub(crate) fn chunk_writes(&self, loc: &ReplicaLoc) -> usize {
-        self.chunk_writes.lock().unwrap().get(&loc.replica_id).copied().unwrap_or(0)
+        self.chunk_writes
+            .lock()
+            .unwrap()
+            .get(&loc.replica_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Replicas whose file was deleted, in order.
@@ -77,7 +85,12 @@ impl FakeMover {
 impl Mover for FakeMover {
     async fn truncate(&self, loc: &ReplicaLoc, size: u64) -> Result<()> {
         self.maybe_fail("truncate")?;
-        self.files.lock().unwrap().entry(loc.replica_id).or_default().resize(size as usize, 0);
+        self.files
+            .lock()
+            .unwrap()
+            .entry(loc.replica_id)
+            .or_default()
+            .resize(size as usize, 0);
         Ok(())
     }
 
@@ -91,7 +104,12 @@ impl Mover for FakeMover {
                 f.resize(end, 0);
             }
             f[offset as usize..end].copy_from_slice(&body);
-            *self.chunk_writes.lock().unwrap().entry(loc.replica_id).or_default() += 1;
+            *self
+                .chunk_writes
+                .lock()
+                .unwrap()
+                .entry(loc.replica_id)
+                .or_default() += 1;
         }
         Ok(())
     }
@@ -131,22 +149,44 @@ impl Mover for FakeMover {
         Ok(())
     }
 
-    async fn restore(&self, _loc: &ReplicaLoc, _days: Option<u32>, _tier: Option<&str>) -> Result<MoverReply> {
+    async fn restore(
+        &self,
+        _loc: &ReplicaLoc,
+        _days: Option<u32>,
+        _tier: Option<&str>,
+    ) -> Result<MoverReply> {
         self.maybe_fail("restore")?;
-        Ok(MoverReply { status: 200, body: Some(serde_json::json!({ "status": "available" })) })
+        Ok(MoverReply {
+            status: 200,
+            body: Some(serde_json::json!({ "status": "available" })),
+        })
     }
 
     async fn restore_status(&self, _loc: &ReplicaLoc) -> Result<MoverReply> {
         self.maybe_fail("restore_status")?;
-        Ok(MoverReply { status: 200, body: Some(serde_json::json!({ "status": "available" })) })
+        Ok(MoverReply {
+            status: 200,
+            body: Some(serde_json::json!({ "status": "available" })),
+        })
     }
 
-    async fn vault(&self, _mover_url: &str, _op: VaultOp, _path: &str) -> Result<serde_json::Value> {
+    async fn vault(
+        &self,
+        _mover_url: &str,
+        _op: VaultOp,
+        _path: &str,
+    ) -> Result<serde_json::Value> {
         self.maybe_fail("vault")?;
         Ok(serde_json::json!({}))
     }
 
-    fn client_ticket(&self, loc: &ReplicaLoc, op: TicketOp, max_bytes: u64, _ttl_secs: i64) -> Result<String> {
+    fn client_ticket(
+        &self,
+        loc: &ReplicaLoc,
+        op: TicketOp,
+        max_bytes: u64,
+        _ttl_secs: i64,
+    ) -> Result<String> {
         Ok(format!("fake-ticket:{}:{op:?}:{max_bytes}", loc.replica_id))
     }
 }

@@ -180,7 +180,7 @@ impl Profile {
         overwrite: Overwrite::NewReplica,
         new_replica: ReplicaStatus::Intermediate,
         copy_replica: ReplicaStatus::Intermediate,
-        physical_path: PhysPath::WithZone,
+        physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
         mkdir_existing_is_error: true,
@@ -432,7 +432,7 @@ mod tests {
         assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));
         assert_eq!(w.new_replica, ReplicaStatus::Good);
         assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
-        assert_eq!(h.physical_path, PhysPath::WithZone);
+        assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
         assert!(!h.put_post_pep && w.put_post_pep && !i.put_post_pep);

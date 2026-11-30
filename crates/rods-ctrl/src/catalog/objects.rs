@@ -133,17 +133,6 @@ pub(crate) async fn touch(c: &mut PgConnection, id: Uuid) -> Result<(), OpError>
     Ok(())
 }
 
-/// Delete the object if no replica is left (after a failed first write).
-pub(crate) async fn delete_if_empty(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
-    sqlx::query(
-        "DELETE FROM data_objects d WHERE object_id = $1 AND NOT EXISTS (SELECT 1 FROM replicas r WHERE r.object_id = d.object_id)",
-    )
-    .bind(id)
-    .execute(c)
-    .await?;
-    Ok(())
-}
-
 /// Lock the object's row for the rest of the transaction; `false` if it is gone.
 pub(crate) async fn lock(c: &mut PgConnection, id: Uuid) -> Result<bool, OpError> {
     Ok(sqlx::query_scalar::<_, Uuid>("SELECT object_id FROM data_objects WHERE object_id = $1 FOR UPDATE")

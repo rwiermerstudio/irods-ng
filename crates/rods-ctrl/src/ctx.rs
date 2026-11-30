@@ -26,15 +26,6 @@ pub(crate) enum Frontend {
     Internal { privileged: bool },
 }
 
-/// How an existing object's data is replaced.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Overwrite {
-    /// Write a new replica; the old ones are `write_locked` meanwhile and `stale` after.
-    NewReplica,
-    /// Truncate and rewrite the existing replica.
-    InPlace,
-}
-
 /// Layout of the vault-relative physical path of a new replica.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PhysPath {
@@ -129,7 +120,6 @@ pub(crate) struct Profile {
     pub fanout: bool,
     /// Insert an `outbox_events` row on put.
     pub outbox: bool,
-    pub overwrite: Overwrite,
     /// Status of a new replica while its data is in flight (write/open).
     pub new_replica: ReplicaStatus,
     /// Status of a new replica while a copy into it is in flight.
@@ -177,7 +167,6 @@ impl Profile {
         post_peps: true,
         fanout: true,
         outbox: true,
-        overwrite: Overwrite::NewReplica,
         new_replica: ReplicaStatus::Intermediate,
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
@@ -209,7 +198,6 @@ impl Profile {
         post_peps: true,
         fanout: true,
         outbox: true,
-        overwrite: Overwrite::InPlace,
         new_replica: ReplicaStatus::Intermediate,
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
@@ -241,7 +229,6 @@ impl Profile {
         post_peps: true,
         fanout: true,
         outbox: true,
-        overwrite: Overwrite::InPlace,
         new_replica: ReplicaStatus::Intermediate,
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
@@ -429,7 +416,6 @@ mod tests {
         assert!(h.post_peps && w.post_peps && i.post_peps);
         assert!(h.fanout && w.fanout && i.fanout);
         assert!(h.outbox && w.outbox && i.outbox);
-        assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));
         assert!([h, w, i].iter().all(|p| p.new_replica == ReplicaStatus::Intermediate));
         assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));

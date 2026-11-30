@@ -1108,11 +1108,15 @@ async fn http_upload_new_and_overwrite(pool: PgPool) {
         .unwrap();
     assert_eq!(outbox, 1);
 
-    // Without force an existing object is a conflict; with it a new replica replaces the old.
+    // Without force an existing object is a conflict; with it the replica is rewritten in
+    // place (decision D1).
     let err = http_put(&e, &path, b"again", false).await.unwrap_err();
     assert_eq!(err.0, StatusCode::CONFLICT, "{}", err.1);
     http_put(&e, &path, b"again", true).await.expect("overwrite");
-    assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Stale), (1, Good)]);
+    assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Good)]);
+    let (rid, _) = good_replicas(&e.state.pool, &path).await[0];
+    assert_eq!(rid, first, "the same replica");
+    assert_eq!(e.mover.get_id(rid).unwrap(), b"again");
 
     // While an upload is in flight the object is locked against another one.
     let Json(_) = crate::http::transfers::initiate_upload(
@@ -1152,13 +1156,13 @@ async fn http_copy_commits_or_cleans_up(pool: PgPool) {
     let (rid, _) = good_replicas(&e.state.pool, &dst).await[0];
     assert_eq!(e.mover.get_id(rid).unwrap(), b"hello");
 
-    // A failed copy onto a new name leaves no object; onto an existing one (force), the old
-    // replica is good again.
+    // A failed copy onto a new name leaves no object; onto an existing one (force), the
+    // replica it was rewriting is stale, as in iRODS.
     e.mover.fail_next("copy");
     let fresh = format!("{HOME}/fresh.txt");
     assert_eq!(copy(fresh.clone(), false).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
     assert!(!obj_exists(&e.state.pool, &fresh).await);
     e.mover.fail_next("copy");
     assert_eq!(copy(dst.clone(), true).await.unwrap_err().0, StatusCode::BAD_GATEWAY);
-    assert_eq!(replica_statuses(&e.state.pool, &dst).await, vec![(0, Good)]);
+    assert_eq!(replica_statuses(&e.state.pool, &dst).await, vec![(0, Stale)]);
 }

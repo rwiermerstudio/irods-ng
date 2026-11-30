@@ -508,6 +508,10 @@ pub(super) async fn close_data_obj(state: &AppState, conn: &mut ConnState, fd: i
     // A descriptor opened with another descriptor's replica token (a python-irodsclient
     // transfer thread) has no write handle: finalizing is left to the one that owns the token.
     let Some(h) = f.write.as_ref().filter(|_| f.dirty) else {
+        // Opened for writing and closed unchanged: the replica is as it was.
+        if let Some(h) = f.write.as_ref() {
+            ops::write::release(state, h).await;
+        }
         return Ok(0);
     };
     // Make sure a zero-byte object has a file before finalize, without touching data

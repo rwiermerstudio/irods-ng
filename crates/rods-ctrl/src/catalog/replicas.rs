@@ -86,11 +86,12 @@ pub(crate) struct WriteTarget {
     pub mover_url: String,
     pub size_bytes: i64,
     pub resc_name: String,
+    pub status: rods_core::ReplicaStatus,
 }
 
 pub(crate) async fn write_target(c: &mut PgConnection, coll_id: Uuid, name: &str) -> Result<Option<WriteTarget>, OpError> {
     Ok(sqlx::query_as(
-        "SELECT d.object_id, r.replica_id, r.resource_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name \
+        "SELECT d.object_id, r.replica_id, r.resource_id, r.physical_path, res.mover_url, r.size_bytes, res.name AS resc_name, r.status \
          FROM data_objects d \
          JOIN replicas r ON r.object_id = d.object_id \
          JOIN resources res ON res.resource_id = r.resource_id \
@@ -150,16 +151,6 @@ pub(crate) async fn next_num(c: &mut PgConnection, object_id: Uuid) -> Result<i3
         .await?)
 }
 
-/// Set the status of every replica of an object.
-pub(crate) async fn set_status_all(c: &mut PgConnection, object_id: Uuid, status: rods_core::ReplicaStatus) -> Result<(), OpError> {
-    sqlx::query("UPDATE replicas SET status = $2, modified_at = NOW() WHERE object_id = $1")
-        .bind(object_id)
-        .bind(status)
-        .execute(c)
-        .await?;
-    Ok(())
-}
-
 /// Like [`commit`], but only for a replica that is still `intermediate`. `false` if there
 /// was none.
 pub(crate) async fn commit_intermediate(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64, checksum: &str) -> Result<bool, OpError> {
@@ -214,12 +205,14 @@ pub(crate) struct InFlight {
     pub mover_url: String,
     pub coll_path: String,
     pub name: String,
+    /// Never committed or claimed since it was inserted: the write created it.
+    pub fresh: bool,
 }
 
 pub(crate) async fn in_flight(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<InFlight>, OpError> {
     Ok(sqlx::query_as(
         "SELECT r.object_id, r.resource_id, res.name AS resc_name, r.physical_path, res.mover_url, \
-                c.path AS coll_path, d.name \
+                c.path AS coll_path, d.name, (r.modified_at = r.created_at) AS fresh \
          FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
          JOIN data_objects d ON d.object_id = r.object_id \
          JOIN collections c ON c.collection_id = d.collection_id \
@@ -420,19 +413,3 @@ pub(crate) async fn size_of(c: &mut PgConnection, replica_id: Uuid) -> Result<i6
         .unwrap_or(0))
 }
 
-/// The largest size among the object's other replicas in `status` (0 if none).
-pub(crate) async fn max_sibling_size(
-    c: &mut PgConnection,
-    object_id: Uuid,
-    except: Uuid,
-    status: rods_core::ReplicaStatus,
-) -> Result<i64, OpError> {
-    Ok(sqlx::query_scalar(
-        "SELECT COALESCE(MAX(size_bytes), 0)::bigint FROM replicas WHERE object_id = $1 AND replica_id <> $2 AND status = $3",
-    )
-    .bind(object_id)
-    .bind(except)
-    .bind(status)
-    .fetch_one(c)
-    .await?)
-}

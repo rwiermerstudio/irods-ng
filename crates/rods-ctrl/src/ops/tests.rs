@@ -484,6 +484,12 @@ async fn write_lifecycle_under_wire_and_internal(pool: PgPool) {
         assert!(!again.created_object && !again.was_truncated);
         assert_eq!(again.size, 5);
         assert_eq!(e.mover.get(&h.replica).unwrap(), b"hello");
+        // In flight it is intermediate and refuses a second writer; closed unchanged it is
+        // good again.
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.0, ReplicaStatus::Intermediate);
+        assert!(matches!(begin(&ctx, wreq(&path, true, true)).await, Err(OpError::Locked)));
+        super::write::release(&e.state, &again).await;
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.0, ReplicaStatus::Good);
         let trunc = begin(&ctx, wreq(&path, true, true)).await.unwrap();
         assert_eq!((trunc.size, trunc.was_truncated), (0, true));
         assert_eq!(e.mover.get(&h.replica).unwrap(), b"");
@@ -1170,10 +1176,6 @@ async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool:
             .await
             .unwrap();
             on.sort();
-            // `NewReplica` (HTTP) keeps the replaced replica as a stale row until D1.
-            if prof.overwrite == crate::ctx::Overwrite::NewReplica {
-                on.retain(|r| r.1 == "good");
-            }
             let n = data.len() as i64;
             assert_eq!(on, [("fanA".into(), "good".into(), n), ("fanB".into(), "good".into(), n)], "{}", prof.name);
         }
@@ -1272,4 +1274,37 @@ async fn physical_paths_leave_out_the_zone_under_every_profile(pool: PgPool) {
         assert_eq!(h.replica.physical_path, format!("home/{ALICE}/{}/f", prof.name));
         assert_eq!(replica_row(&e, h.replica.replica_id).await.3, h.replica.physical_path);
     }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn an_http_upload_resumes_in_place_and_knows_whether_it_created_the_object(pool: PgPool) {
+    use super::write::resume;
+    let e = env(pool).await;
+    add_resource(&e, "hResc").await;
+    let alice = claims(&e, ALICE).await;
+    let http = ctx(&e, &alice, &Profile::HTTP);
+    let path = format!("/{ZONE}/home/{ALICE}/up");
+    let put = |data: &'static [u8], force: bool| {
+        let http = &http;
+        let e = &e;
+        let path = path.clone();
+        async move {
+            let mut req = wreq(&path, true, false);
+            req.force = force;
+            let h = begin(http, req).await?;
+            e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(data)).await.unwrap();
+            let written = e.state.mover.finalize(&h.replica).await.unwrap();
+            let resumed = resume(http, h.replica.replica_id).await?;
+            commit(http, &resumed, &written, None).await?;
+            Ok::<_, OpError>((h, resumed))
+        }
+    };
+    let (first, resumed) = put(b"one", false).await.unwrap();
+    assert!(resumed.created_object);
+    assert!(matches!(put(b"two", false).await, Err(OpError::AlreadyExists(_))));
+    let (second, resumed) = put(b"three", true).await.unwrap();
+    assert_eq!(second.replica.replica_id, first.replica.replica_id, "rewritten in place");
+    assert!(!resumed.created_object);
+    assert_eq!(e.mover.get(&first.replica).unwrap(), b"three");
+    assert_eq!(replica_row(&e, first.replica.replica_id).await.0, ReplicaStatus::Good);
 }

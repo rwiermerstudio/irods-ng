@@ -16,7 +16,7 @@ pub(crate) struct CopyReq {
     pub dst: LogicalPath,
     /// Resource for a new destination replica.
     pub resource: Option<String>,
-    /// Replace an existing destination (`Overwrite::NewReplica` only, as for a write).
+    /// Replace an existing destination (`icp -f`), as for a write.
     pub force: bool,
     /// Create missing collections above the destination (the internal RPC).
     pub parents: bool,

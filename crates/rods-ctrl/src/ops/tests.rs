@@ -582,7 +582,7 @@ fn creq(src: &str, dst: &str) -> CopyReq {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn read_pick_follows_the_profile(pool: PgPool) {
+async fn every_profile_reads_a_good_replica_on_an_up_resource(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
@@ -611,26 +611,29 @@ async fn read_pick_follows_the_profile(pool: PgPool) {
         async move { sqlx::query(sql).execute(&pool).await.unwrap() }
     };
 
-    // Both good and up: the lowest replica number, under both profiles.
-    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
-    assert_eq!(pick(&http, &path).await.unwrap(), first.replica.replica_id);
+    // Both good and up: the lowest replica number.
+    for prof in PROFILES {
+        assert_eq!(pick(&ctx(&e, &alice, prof), &path).await.unwrap(), first.replica.replica_id, "{}", prof.name);
+    }
     let h = open(&http, ReadReq { path: p(&path), resource: None }).await.unwrap();
     assert_eq!((h.size, h.irods_checksum.is_some()), (3, true));
 
-    // The first resource down: only HTTP skips it.
+    // The first resource down: it is skipped. A reader can be pointed at a resource.
     set("UPDATE resources SET status = 'down' WHERE name = 'aResc'").await;
-    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
-    assert_eq!(pick(&http, &path).await.unwrap(), second);
-
-    // HTTP can be pointed at a resource.
+    for prof in PROFILES {
+        assert_eq!(pick(&ctx(&e, &alice, prof), &path).await.unwrap(), second, "{}", prof.name);
+    }
     set("UPDATE resources SET status = 'up' WHERE name = 'aResc'").await;
-    let on_b = open(&http, ReadReq { path: p(&path), resource: Some("bResc".into()) }).await.unwrap();
-    assert_eq!(on_b.replica.replica_id, second);
+    for prof in PROFILES {
+        let on_b = open(&ctx(&e, &alice, prof), ReadReq { path: p(&path), resource: Some("bResc".into()) }).await.unwrap();
+        assert_eq!(on_b.replica.replica_id, second, "{}", prof.name);
+    }
 
-    // No good replica: the wire still reads the first one, HTTP finds nothing.
+    // No good replica: nothing to read, as in iRODS.
     set("UPDATE replicas SET status = 'stale'").await;
-    assert_eq!(pick(&wire, &path).await.unwrap(), first.replica.replica_id);
-    assert!(matches!(pick(&http, &path).await, Err(OpError::NotFound(_))));
+    for prof in PROFILES {
+        assert!(matches!(pick(&ctx(&e, &alice, prof), &path).await, Err(OpError::NotFound(_))), "{}", prof.name);
+    }
 
     // A missing object, and no ReadObject on someone else's object.
     assert!(matches!(open(&wire, ReadReq { path: p(&format!("{path}.no")), resource: None }).await, Err(OpError::NotFound(_))));

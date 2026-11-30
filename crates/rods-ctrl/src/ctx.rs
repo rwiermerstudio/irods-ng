@@ -54,16 +54,6 @@ pub(crate) enum TrashLayout {
     Flat,
 }
 
-/// Which replica a reader (and the source of a copy) gets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadPick {
-    /// The first replica, a good one if there is one, whatever its resource's status.
-    FirstPreferGood,
-    /// The first good replica on an `up` resource (a random one under a `random`
-    /// resource), and the access time is recorded.
-    GoodOnUp,
-}
-
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -100,7 +90,6 @@ pub(crate) struct Profile {
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
     /// the destination name.
     pub rename_into_existing_coll: bool,
-    pub read_pick: ReadPick,
 }
 
 impl Profile {
@@ -122,7 +111,6 @@ impl Profile {
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
-        read_pick: ReadPick::GoodOnUp,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -143,7 +131,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        read_pick: ReadPick::FirstPreferGood,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -164,7 +151,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        read_pick: ReadPick::FirstPreferGood,
     };
 }
 
@@ -329,10 +315,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert_eq!(
-            (h.read_pick, w.read_pick, i.read_pick),
-            (ReadPick::GoodOnUp, ReadPick::FirstPreferGood, ReadPick::FirstPreferGood)
-        );
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

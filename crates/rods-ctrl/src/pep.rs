@@ -282,6 +282,7 @@ impl YodaLockCache {
         Ok(count)
     }
 
+    #[cfg(test)]
     pub fn add_lock(&self, root: &str) {
         let norm = root.trim_end_matches('/');
         if !norm.is_empty() {
@@ -289,6 +290,7 @@ impl YodaLockCache {
         }
     }
 
+    #[cfg(test)]
     pub fn remove_lock(&self, root: &str) {
         let norm = root.trim_end_matches('/');
         self.locks.write().unwrap().remove(norm);
@@ -641,6 +643,14 @@ pub struct PepDispatcher {
 }
 
 impl PepDispatcher {
+    /// AVUs with these attributes were just changed (and committed) somewhere. Keeps the
+    /// Yoda `org_lock` cache current; it moves behind an observer in its own module next.
+    pub async fn avus_changed(&self, pool: &sqlx::PgPool, attributes: &[&str]) {
+        if attributes.contains(&"org_lock") {
+            crate::best_effort::log_and_continue(self.lock_cache.refresh_from_db(pool).await, "org_lock cache refresh");
+        }
+    }
+
     /// Build a `PepDispatcher` from an optional rule-engine URL (`http://...` or `unix:///...`).
     /// When `RODS_PEPS_ENABLED=0` or `engine_url` is `None`, all PEP checks are no-ops (~1 ns).
     #[allow(dead_code)]

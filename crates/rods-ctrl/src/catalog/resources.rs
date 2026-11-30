@@ -30,3 +30,11 @@ pub(crate) async fn pick_leaf(c: &mut PgConnection, hint: Option<&str>) -> Resul
     .fetch_optional(c)
     .await?)
 }
+
+/// The resource called `name`.
+pub(crate) async fn find_id(c: &mut PgConnection, name: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
+        .bind(name)
+        .fetch_optional(c)
+        .await?)
+}

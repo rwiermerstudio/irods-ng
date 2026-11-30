@@ -217,21 +217,6 @@ pub async fn internal_msi(
     }
 }
 
-/// AVU changes: the level on a data object or collection; users and resources are admin-only.
-async fn require_avu_permission(
-    state: &AppState,
-    claims: &SessionClaims,
-    kind: &str,
-    id: Uuid,
-    need: PermissionLevel,
-) -> Result<(), ApiError> {
-    match kind.parse::<TargetKind>() {
-        Ok(kind) => acl::require_permission(&state.pool, claims, kind, id, need).await,
-        Err(_) if claims.is_admin => Ok(()),
-        Err(_) => Err(ApiError(StatusCode::FORBIDDEN, "metadata on users and resources requires admin".into())),
-    }
-}
-
 async fn msi_op(
     state: AppState,
     claims: SessionClaims,
@@ -340,168 +325,41 @@ async fn msi_op(
             }
         }
         "mod_avu" => {
-            let action = s("action");
-            let obj_type = s("obj_type");
-            let target = s("target");
-            let attr = s("attr");
-            let val = s("val");
-            let unit = s("unit");
-            let Some((tkind, tid)) = resolve_target_id(&state, &obj_type, &target).await? else {
-                return Ok(Json(InternalMsiResp {
-                    status: err::USER_FILE_DOES_NOT_EXIST,
-                    data: serde_json::json!({ "error": "target not found" }),
-                }));
-            };
-            // As for `imeta` over the wire. Metadata on users and resources is admin-only.
-            let need = match action.as_str() {
-                "add" | "adda" => PermissionLevel::CreateMetadata,
-                "rm" | "rmi" => PermissionLevel::DeleteMetadata,
-                _ => PermissionLevel::ModifyMetadata,
-            };
-            require_avu_permission(&state, &claims, tkind, tid, need).await?;
-            match action.as_str() {
-                "add" | "adda" => {
-                    sqlx::query(
-                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
-                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
-                    )
-                    .bind(Uuid::new_v4())
-                    .bind(tkind)
-                    .bind(tid)
-                    .bind(&attr)
-                    .bind(&val)
-                    .bind(&unit)
-                    .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
-                "set" => {
-                    sqlx::query("DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3")
-                        .bind(tkind)
-                        .bind(tid)
-                        .bind(&attr)
-                        .execute(&state.pool)
-                        .await
-                        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                    sqlx::query(
-                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
-                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
-                    )
-                    .bind(Uuid::new_v4())
-                    .bind(tkind)
-                    .bind(tid)
-                    .bind(&attr)
-                    .bind(&val)
-                    .bind(&unit)
-                    .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
-                "rm" | "rmi" => {
-                    sqlx::query(
-                        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND ($4 = '' OR value = $4) AND ($5 = '' OR unit = $5)",
-                    )
-                    .bind(tkind)
-                    .bind(tid)
-                    .bind(&attr)
-                    .bind(&val)
-                    .bind(&unit)
-                    .execute(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                }
+            use crate::ops::metadata::AvuOp;
+            let (action, attr, value, unit) = (s("action"), s("attr"), s("val"), s("unit"));
+            let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
+            let op = match action.as_str() {
+                "add" | "adda" => AvuOp::Add { attr, value, unit },
+                "set" => AvuOp::Set { attr, value, unit },
+                "rm" | "rmi" => AvuOp::Remove { attr, value: opt(&value), unit: opt(&unit), like: false },
                 other => {
                     return Ok(Json(InternalMsiResp {
                         status: err::CAT_INVALID_ARGUMENT,
                         data: serde_json::json!({ "error": format!("unsupported mod_avu action: {other:?}") }),
                     }));
                 }
-            }
-            if attr == "org_lock" {
-                match action.as_str() {
-                    "add" | "adda" | "set" => state.pep.lock_cache.add_lock(&val),
-                    "rm" | "rmi" => {
-                        if !val.is_empty() {
-                            state.pep.lock_cache.remove_lock(&val);
-                        } else {
-                            crate::best_effort::log_and_continue(
-                                state.pep.lock_cache.refresh_from_db(&state.pool).await,
-                                "org_lock cache refresh",
-                            );
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Json(InternalMsiResp {
-                status: 0,
-                data: serde_json::json!({}),
-            }))
+            };
+            rule_apply_metadata(&state, &claims, &s("obj_type"), &s("target"), vec![op], "target not found").await
         }
         "atomic_apply_metadata" => {
-            let entity_name = s("entity_name");
-            let entity_type = s("entity_type");
-            let Some((tkind, tid)) = resolve_target_id(&state, &entity_type, &entity_name).await? else {
-                return Ok(Json(InternalMsiResp {
-                    status: err::USER_FILE_DOES_NOT_EXIST,
-                    data: serde_json::json!({ "error": "entity not found" }),
-                }));
-            };
-            let ops = p.get("operations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-            let need = ops
-                .iter()
-                .map(|item| match item.get("operation").and_then(|v| v.as_str()) {
-                    Some("remove") => PermissionLevel::DeleteMetadata,
-                    _ => PermissionLevel::CreateMetadata,
-                })
-                .max()
-                .unwrap_or(PermissionLevel::CreateMetadata);
-            require_avu_permission(&state, &claims, tkind, tid, need).await?;
-            let mut tx = state.pool.begin().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            for item in ops {
-                let op = item.get("operation").and_then(|v| v.as_str()).unwrap_or("");
-                let attr = item.get("attribute").and_then(|v| v.as_str()).unwrap_or("");
-                let val = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                let unit = item.get("units").and_then(|v| v.as_str()).unwrap_or("");
-                if op == "add" {
-                    sqlx::query(
-                        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
-                         VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
-                    )
-                    .bind(Uuid::new_v4())
-                    .bind(tkind)
-                    .bind(tid)
-                    .bind(attr)
-                    .bind(val)
-                    .bind(unit)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                } else if op == "remove" {
-                    sqlx::query(
-                        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND unit = $5",
-                    )
-                    .bind(tkind)
-                    .bind(tid)
-                    .bind(attr)
-                    .bind(val)
-                    .bind(unit)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                } else {
-                    // Dropping the transaction rolls back the operations already applied.
-                    return Ok(Json(InternalMsiResp {
-                        status: err::CAT_INVALID_ARGUMENT,
-                        data: serde_json::json!({ "error": format!("unsupported metadata operation: {op:?}") }),
-                    }));
-                }
+            use crate::ops::metadata::AvuOp;
+            let items = p.get("operations").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+            let mut ops = Vec::with_capacity(items.len());
+            for item in items {
+                let f = |k: &str| item.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let (attr, value, unit) = (f("attribute"), f("value"), f("units"));
+                ops.push(match f("operation").as_str() {
+                    "add" => AvuOp::Add { attr, value, unit },
+                    "remove" => AvuOp::Remove { attr, value: Some(value), unit: Some(unit), like: false },
+                    other => {
+                        return Ok(Json(InternalMsiResp {
+                            status: err::CAT_INVALID_ARGUMENT,
+                            data: serde_json::json!({ "error": format!("unsupported metadata operation: {other:?}") }),
+                        }));
+                    }
+                });
             }
-            tx.commit().await.map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            Ok(Json(InternalMsiResp {
-                status: 0,
-                data: serde_json::json!({}),
-            }))
+            rule_apply_metadata(&state, &claims, &s("entity_type"), &s("entity_name"), ops, "entity not found").await
         }
         "coll_create" => {
             let path = s("path");
@@ -857,6 +715,42 @@ async fn begin_rule_write(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Opt
     };
     let req = ops::write::WriteReq { path, purpose: ops::write::Purpose::Write, resource: None, create: true, truncate: false, parents: true, open_flags: 0, force: true, size_hint: 0 };
     Ok(Some(ops::write::begin(ctx, req).await?))
+}
+
+/// msiModAVUMetadata and msi_atomic_apply_metadata_operations: `kind_flag` as
+/// `resolve_target_id` reads it.
+async fn rule_apply_metadata(
+    state: &AppState,
+    claims: &SessionClaims,
+    kind_flag: &str,
+    target: &str,
+    ops: Vec<ops::metadata::AvuOp>,
+    missing: &str,
+) -> Result<Json<InternalMsiResp>, ApiError> {
+    use crate::ops::metadata::{ApplyReq, AvuTarget};
+    let t = target.trim_end_matches('/');
+    let path = crate::path::LogicalPath::parse(t);
+    let target = match (kind_flag, path) {
+        ("-d" | "-D" | "data_object" | "object", Ok(p)) => Some(AvuTarget::Object(p)),
+        ("-C" | "-c" | "collection", Ok(p)) => Some(AvuTarget::Collection(p)),
+        ("-u" | "-U" | "user" | "principal", _) => {
+            Some(AvuTarget::Principal { name: t.split('#').next().unwrap_or(t).to_string(), zone: None })
+        }
+        ("-R" | "-r" | "resource", _) => Some(AvuTarget::Resource(t.to_string())),
+        ("-d" | "-D" | "data_object" | "object" | "-C" | "-c" | "collection", Err(_)) => None,
+        (_, Ok(p)) => Some(AvuTarget::Path(p)),
+        (_, Err(_)) => None,
+    };
+    let not_found = || Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": missing }) }));
+    let Some(target) = target else {
+        return not_found();
+    };
+    let ctx = crate::ctx::OpCtx::from_internal(state, claims, claims.is_admin);
+    match ops::metadata::apply(&ctx, ApplyReq { target, ops, pep: Default::default() }).await {
+        Ok(()) => Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) })),
+        Err(OpError::NotFound(_)) => not_found(),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn create_coll_internal(

@@ -18,3 +18,10 @@ the service layer (`ops/`) and a non-Yoda case turns out to be unimplemented.
   (`crates/rods-rule-engine`), not in the core.
 - **API depth.** Several APIs are implemented only as far as Yoda and the iCommands need
   them. The iCommands compatibility report lists the open ones.
+- **AVU PEPs.** `acPreProcForModifyAVUMetadata` and `acPostProcForModifyAVUMetadata` fire
+  for `imeta` over the wire only. msiModAVUMetadata, msi_atomic_apply_metadata_operations
+  and `/v1/avus` change AVUs without them (`Profile::avu_post_pep`), so a rule set that
+  guards metadata through these PEPs is bypassed there.
+- **ACL changes from rules.** The internal `set_acl` RPC takes the first principal with a
+  given name in any zone and revokes on an access level it does not know
+  (`Profile::principal_zone`, `crates/rods-ctrl/src/internal_api.rs`).

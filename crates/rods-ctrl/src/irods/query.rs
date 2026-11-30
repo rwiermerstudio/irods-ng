@@ -12,7 +12,6 @@ use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_inx_ival_pair, xml_inx_val_pair,
     xml_tag, IrodsStream,
 };
-use crate::acl;
 use crate::AppState;
 use rods_core::PermissionLevel;
 
@@ -390,7 +389,6 @@ pub(super) async fn handle_mod_avu(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
     let args = decode_mod_avu_args(conn.native_prot, xml, raw);
     let op = args[0].clone();
     let obj_type = args[1].clone();
@@ -406,212 +404,50 @@ pub(super) async fn handle_mod_avu(
         (args[5].clone(), args[6..].iter().filter(|a| !a.is_empty()).cloned().collect())
     };
 
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::AcPreProcForModifyAVUMetadata, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.option = op.clone();
-            ctx.target_type = obj_type.clone();
-            ctx.obj_path = target.clone();
-            ctx.attr = attr.clone();
-            ctx.val = val.clone();
-            ctx.unit = unit.clone();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-
-    let (tkind, tid) = match obj_type.as_str() {
-        "-d" | "-D" => {
-            let Some((cp, n)) = target.trim_end_matches('/').rsplit_once('/') else {
-                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-            };
-            let id: Option<Uuid> = crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, cp, n)
-            .await?;
-            ("object", id)
-        }
-        "-C" | "-c" => {
-            let id: Option<Uuid> = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, target.trim_end_matches('/'))
-                .await?;
-            ("collection", id)
-        }
-        "-u" | "-U" => {
-            let uname = target.split('#').next().unwrap_or(&target);
-            let id: Option<Uuid> = sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 LIMIT 1")
-                .bind(uname)
-                .fetch_optional(&state.pool)
-                .await?;
-            ("principal", id)
-        }
-        "-R" | "-r" => {
-            let id: Option<Uuid> = sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
-                .bind(&target)
-                .fetch_optional(&state.pool)
-                .await?;
-            ("resource", id)
-        }
-        _ => ("", None),
+    use crate::ops::metadata::{ApplyReq, AvuOp, AvuPepNames, AvuTarget};
+    let ctx = conn.op_ctx(state)?;
+    let path = || crate::path::LogicalPath::parse(&target).map_err(|_| IrodsError::new(USER_FILE_DOES_NOT_EXIST, "target does not exist"));
+    let avu_target = match obj_type.as_str() {
+        "-d" | "-D" => AvuTarget::Object(path()?),
+        "-C" | "-c" => AvuTarget::Collection(path()?),
+        "-u" | "-U" => AvuTarget::Principal { name: target.split('#').next().unwrap_or(&target).to_string(), zone: None },
+        "-R" | "-r" => AvuTarget::Resource(target.clone()),
+        _ => return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "target does not exist").into()),
     };
-
-    let Some(tid) = tid else {
-        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "target does not exist").into());
-    };
-
-    // iRODS: AVUs on data objects and collections need the matching metadata permission;
-    // AVUs on users and resources are rodsadmin-only.
-    if !claims.is_admin {
-        let needed = match op.as_str() {
-            "add" | "adda" => PermissionLevel::CreateMetadata,
-            "rm" | "rmi" | "rmw" => PermissionLevel::DeleteMetadata,
-            _ => PermissionLevel::ModifyMetadata,
-        };
-        let allowed = match tkind.parse::<rods_core::TargetKind>() {
-            Ok(kind) => {
-                acl::effective_permission(&state.pool, claims, kind, tid)
-                    .await
-                    .unwrap_or(PermissionLevel::Null)
-                    >= needed
-            }
-            Err(_) => false,
-        };
-        if !allowed {
-            return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no metadata permission").into());
-        }
-    }
-
-    match op.as_str() {
-        "add" | "adda" => {
-            sqlx::query(
-                "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
-            )
-            .bind(Uuid::new_v4())
-            .bind(tkind)
-            .bind(tid)
-            .bind(&attr)
-            .bind(&val)
-            .bind(&unit)
-            .execute(&state.pool)
-            .await?;
-        }
-        "set" => {
-            sqlx::query("DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3")
-                .bind(tkind)
-                .bind(tid)
-                .bind(&attr)
-                .execute(&state.pool)
-                .await?;
-            sqlx::query(
-                "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit, legacy_id) \
-                 VALUES ($1, $2, $3, $4, $5, $6, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
-            )
-            .bind(Uuid::new_v4())
-            .bind(tkind)
-            .bind(tid)
-            .bind(&attr)
-            .bind(&val)
-            .bind(&unit)
-            .execute(&state.pool)
-            .await?;
-        }
-        "rm" | "rmi" => {
-            sqlx::query(
-                "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND ($5 = '' OR unit = $5)",
-            )
-            .bind(tkind)
-            .bind(tid)
-            .bind(&attr)
-            .bind(&val)
-            .bind(&unit)
-            .execute(&state.pool)
-            .await?;
-        }
-        "rmw" => {
-            // `imeta rmw`: attribute, value and unit are SQL LIKE patterns.
-            sqlx::query(
-                "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 AND attribute LIKE $3 AND value LIKE $4 AND ($5 = '' OR unit LIKE $5)",
-            )
-            .bind(tkind)
-            .bind(tid)
-            .bind(&attr)
-            .bind(&val)
-            .bind(&unit)
-            .execute(&state.pool)
-            .await?;
-        }
+    let opt = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let op_ = match op.as_str() {
+        "add" | "adda" => AvuOp::Add { attr: attr.clone(), value: val.clone(), unit: unit.clone() },
+        "set" => AvuOp::Set { attr: attr.clone(), value: val.clone(), unit: unit.clone() },
+        "rm" | "rmi" => AvuOp::Remove { attr: attr.clone(), value: Some(val.clone()), unit: opt(&unit), like: false },
+        // `imeta rmw`: attribute, value and unit are SQL LIKE patterns.
+        "rmw" => AvuOp::Remove { attr: attr.clone(), value: Some(val.clone()), unit: opt(&unit), like: true },
         "mod" => {
-            let mut new_attr = attr.clone();
-            let mut new_val = val.clone();
-            let mut new_unit = unit.clone();
-            for c in &changes {
-                if let Some(v) = c.strip_prefix("n:") {
-                    new_attr = v.to_string();
-                } else if let Some(v) = c.strip_prefix("v:") {
-                    new_val = v.to_string();
-                } else if let Some(v) = c.strip_prefix("u:") {
-                    new_unit = v.to_string();
-                }
-            }
             if changes.is_empty() {
                 return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "imeta mod needs n:, v: or u:").into());
             }
-            let updated = sqlx::query(
-                "UPDATE avus SET attribute = $6, value = $7, unit = $8, modified_at = NOW()                  WHERE target_kind = $1 AND target_id = $2 AND attribute = $3 AND value = $4 AND unit = $5",
-            )
-            .bind(tkind)
-            .bind(tid)
-            .bind(&attr)
-            .bind(&val)
-            .bind(&unit)
-            .bind(&new_attr)
-            .bind(&new_val)
-            .bind(&new_unit)
-            .execute(&state.pool)
-            .await?
-            .rows_affected();
-            if updated == 0 {
-                return Err(IrodsError::new(CAT_SUCCESS_BUT_WITH_NO_INFO, "no matching AVU").into());
+            let mut new = (attr.clone(), val.clone(), unit.clone());
+            for c in &changes {
+                if let Some(v) = c.strip_prefix("n:") {
+                    new.0 = v.to_string();
+                } else if let Some(v) = c.strip_prefix("v:") {
+                    new.1 = v.to_string();
+                } else if let Some(v) = c.strip_prefix("u:") {
+                    new.2 = v.to_string();
+                }
             }
+            AvuOp::Modify { attr: attr.clone(), value: val.clone(), unit: unit.clone(), new }
         }
         other => {
             warn!(op = other, "unsupported imeta operation");
             return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "unsupported metadata operation").into());
         }
-    }
-
-    if attr == "org_lock" {
-        match op.as_str() {
-            "add" | "adda" | "set" => state.pep.lock_cache.add_lock(&val),
-            "rm" | "rmi" => {
-                if !val.is_empty() {
-                    state.pep.lock_cache.remove_lock(&val);
-                } else {
-                    crate::best_effort::log_and_continue(
-                        state.pep.lock_cache.refresh_from_db(&state.pool).await,
-                        "org_lock cache refresh",
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
-
-    state
-        .pep
-        .fire_post(crate::pep::PepId::AcPostProcForModifyAVUMetadata, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.option = op.clone();
-            ctx.target_type = obj_type.clone();
-            ctx.obj_path = target.clone();
-            ctx.attr = attr.clone();
-            ctx.val = val.clone();
-            ctx.unit = unit.clone();
-            ctx
-        })
-        .await;
-
+    };
+    let req = ApplyReq {
+        target: avu_target,
+        ops: vec![op_],
+        pep: AvuPepNames { option: op.clone(), target_type: obj_type.clone(), target: target.clone() },
+    };
+    crate::ops::metadata::apply(&ctx, req).await?;
     write_api_ok(stream, conn).await?;
     Ok(())
 }

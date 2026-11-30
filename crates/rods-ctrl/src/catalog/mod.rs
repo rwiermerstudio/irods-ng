@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub(crate) mod acls;
+pub(crate) mod avus;
 pub(crate) mod collections;
 pub(crate) mod objects;
 pub(crate) mod principals;

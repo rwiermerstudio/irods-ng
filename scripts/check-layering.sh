@@ -21,6 +21,12 @@ SQL_ALLOWED=(
   auth.rs
   delay.rs
   genquery1.rs
+  http/avus.rs
+  http/collections.rs
+  http/mod.rs
+  http/objects.rs
+  http/resources.rs
+  http/users.rs
   irods/coll.rs
   irods/data_obj.rs
   irods/fd_info.rs

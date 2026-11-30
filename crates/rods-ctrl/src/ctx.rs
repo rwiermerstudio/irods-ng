@@ -142,9 +142,6 @@ pub(crate) struct Profile {
     pub leaf: LeafPick,
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
-    /// A copy needs `CreateObject` on the destination collection even when the destination
-    /// object exists.
-    pub copy_checks_dst_coll: bool,
     pub copy_post_pep: CopyPostPep,
     /// A stat needs `ReadMetadata` on its target (msiObjStat runs without the check).
     pub stat_checks_acl: bool,
@@ -180,7 +177,6 @@ impl Profile {
         leaf: LeafPick::Hierarchy,
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
-        copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
         stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
@@ -211,7 +207,6 @@ impl Profile {
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
-        copy_checks_dst_coll: true,
         copy_post_pep: CopyPostPep::AcPostProcForCopy,
         stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
@@ -242,7 +237,6 @@ impl Profile {
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
-        copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
         stat_checks_acl: false,
         principal_zone: PrincipalZone::Any,
@@ -435,7 +429,6 @@ mod tests {
             (h.read_pick, w.read_pick, i.read_pick),
             (ReadPick::GoodOnUp, ReadPick::FirstPreferGood, ReadPick::FirstPreferGood)
         );
-        assert!(!h.copy_checks_dst_coll && w.copy_checks_dst_coll && !i.copy_checks_dst_coll);
         assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
         assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
         assert!(h.stat_checks_acl && w.stat_checks_acl && !i.stat_checks_acl);

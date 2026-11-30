@@ -1,11 +1,8 @@
 //! `copy::copy` (icp, msiDataObjCopy, `POST /v1/objects/copy`): a data object's bytes
 //! streamed from one replica to another by the movers, never through rods-ctrl's memory.
 
-use rods_core::{PermissionLevel, TargetKind};
-
 use super::write::{self, Purpose, WriteOut, WriteReq};
-use super::{read, require_permission};
-use crate::catalog::collections;
+use super::read;
 use crate::ctx::OpCtx;
 use crate::error::OpError;
 use crate::path::LogicalPath;
@@ -36,12 +33,8 @@ pub(crate) async fn copy(ctx: &OpCtx<'_>, req: CopyReq) -> Result<WriteOut, OpEr
     }
     let src = read::open(ctx, read::ReadReq { path: req.src.clone(), resource: None }).await?;
 
-    if ctx.profile.copy_checks_dst_coll {
-        let coll = req.dst.parent().ok_or_else(|| OpError::Invalid("cannot copy to the root collection".into()))?;
-        let mut c = ctx.state.pool.acquire().await?;
-        let coll_id = collections::find_id(&mut c, &coll).await?.ok_or_else(|| OpError::NotFound(coll.to_string()))?;
-        require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
-    }
+    // As in iRODS, the destination is authorised as for any write: `CreateObject` on the
+    // collection for a new object, `ModifyObject` on an existing one.
     let h = write::begin(
         ctx,
         WriteReq {

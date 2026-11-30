@@ -63,15 +63,6 @@ pub(crate) enum PepRescName {
     Actual,
 }
 
-/// Which resource a new replica goes to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeafPick {
-    /// Resolve the requested resource through the composable hierarchy (`resc`).
-    Hierarchy,
-    /// The requested resource if it has a mover, else the first `up` one by name.
-    FirstUp,
-}
-
 /// How a replica checksum is written to the catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChecksumForm {
@@ -128,7 +119,6 @@ pub(crate) struct Profile {
     /// the destination name.
     pub rename_into_existing_coll: bool,
     pub pep_resc_name: PepRescName,
-    pub leaf: LeafPick,
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
 }
@@ -153,7 +143,6 @@ impl Profile {
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
         pep_resc_name: PepRescName::Actual,
-        leaf: LeafPick::Hierarchy,
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
     };
@@ -177,7 +166,6 @@ impl Profile {
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
         pep_resc_name: PepRescName::Requested,
-        leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
@@ -201,7 +189,6 @@ impl Profile {
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
         pep_resc_name: PepRescName::Actual,
-        leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
@@ -372,7 +359,6 @@ mod tests {
             (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),
             (PepRescName::Actual, PepRescName::Requested, PepRescName::Actual)
         );
-        assert_eq!((h.leaf, w.leaf, i.leaf), (LeafPick::Hierarchy, LeafPick::FirstUp, LeafPick::FirstUp));
         assert_eq!(
             (h.checksum_form, w.checksum_form, i.checksum_form),
             (ChecksumForm::Hex, ChecksumForm::Irods, ChecksumForm::Irods)

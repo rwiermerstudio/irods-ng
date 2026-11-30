@@ -13,25 +13,6 @@ pub(crate) struct Leaf {
     pub mover_url: String,
 }
 
-/// The resource a new replica goes to: `hint` if it names a resource with a mover (whatever
-/// its status), else the first `up` resource with a mover by name. `None` if there is none.
-pub(crate) async fn pick_leaf(c: &mut PgConnection, hint: Option<&str>) -> Result<Option<Leaf>, OpError> {
-    if let Some(name) = hint.filter(|s| !s.is_empty()) {
-        let leaf = sqlx::query_as("SELECT resource_id, name, mover_url FROM resources WHERE name = $1 AND mover_url <> ''")
-            .bind(name)
-            .fetch_optional(&mut *c)
-            .await?;
-        if leaf.is_some() {
-            return Ok(leaf);
-        }
-    }
-    Ok(sqlx::query_as(
-        "SELECT resource_id, name, mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
-    )
-    .fetch_optional(c)
-    .await?)
-}
-
 /// The resource called `name`.
 pub(crate) async fn find_id(c: &mut PgConnection, name: &str) -> Result<Option<Uuid>, OpError> {
     Ok(sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")

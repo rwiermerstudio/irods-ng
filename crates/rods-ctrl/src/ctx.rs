@@ -210,7 +210,7 @@ impl Profile {
         fanout: true,
         outbox: true,
         overwrite: Overwrite::InPlace,
-        new_replica: ReplicaStatus::Good,
+        new_replica: ReplicaStatus::Intermediate,
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
@@ -430,7 +430,7 @@ mod tests {
         assert!(h.fanout && w.fanout && i.fanout);
         assert!(h.outbox && w.outbox && i.outbox);
         assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));
-        assert_eq!(w.new_replica, ReplicaStatus::Good);
+        assert!([h, w, i].iter().all(|p| p.new_replica == ReplicaStatus::Intermediate));
         assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);

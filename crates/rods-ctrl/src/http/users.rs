@@ -8,7 +8,7 @@ use chrono::Utc;
 use rods_core::{sign_payload, CreateUserRequest, LoginRequest, LoginResponse, SessionClaims};
 use uuid::Uuid;
 
-use crate::{acl, native_pw};
+use crate::{acl, catalog, native_pw};
 
 use crate::{authenticate, ApiError, AppState};
 
@@ -59,25 +59,14 @@ pub(crate) async fn create_user(
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1")
-        .bind(&claims.zone_name)
-        .fetch_one(&state.pool)
-        .await?;
+    let mut c = state.pool.acquire().await?;
+    let zone_id = catalog::principals::zone_id(&mut c, &claims.zone_name).await?;
     let pw_hash = crate::hash_password(&req.password)
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let uid = Uuid::new_v4();
-    sqlx::query(
-        "INSERT INTO principals (principal_id, zone_id, name, kind, password_hash) \
-         VALUES ($1, $2, $3, $4, $5)",
-    )
-    .bind(uid)
-    .bind(zone_id)
-    .bind(&req.username)
-    .bind(&req.kind)
-    .bind(pw_hash)
-    .execute(&state.pool)
-    .await?;
-    native_pw::store(&state.pool, state.native_pw_key.as_deref().map(|k| &**k), uid, &req.password).await?;
+    catalog::principals::insert_with_password(&mut c, uid, zone_id, &req.username, &req.kind, &pw_hash).await?;
+    native_pw::store(&mut c, state.native_pw_key.as_deref().map(|k| &**k), uid, &req.password).await?;
+    drop(c);
 
     // Create home collection
     acl::ensure_home_collection(&state.pool, &claims.zone_name, uid, &req.username).await?;

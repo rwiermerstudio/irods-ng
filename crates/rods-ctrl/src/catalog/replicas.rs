@@ -414,3 +414,115 @@ pub(crate) async fn size_of(c: &mut PgConnection, replica_id: Uuid) -> Result<i6
         .unwrap_or(0))
 }
 
+/// (replica number, resource name) of the good replicas of the object at `path`, by number.
+pub(crate) async fn good_on_path(c: &mut PgConnection, path: &str) -> Result<Vec<(i32, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_num, res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         JOIN data_objects d ON d.object_id = r.object_id JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path || '/' || d.name = $1 AND r.status = 'good' ORDER BY r.replica_num",
+    )
+    .bind(path)
+    .fetch_all(c)
+    .await?)
+}
+
+/// (replica number, resource name, the object's legacy data id or 0) of a replica.
+pub(crate) async fn number_resource_data_id(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<(i32, String, i64)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_num, res.name, COALESCE(d.legacy_id, 0)::bigint \
+         FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         JOIN data_objects d ON d.object_id = r.object_id WHERE r.replica_id = $1",
+    )
+    .bind(replica_id)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// A replica's checksum in iRODS form (`sha2:<base64>`), if it has one.
+pub(crate) async fn irods_checksum(c: &mut PgConnection, replica_id: Uuid) -> Result<Option<String>, OpError> {
+    Ok(sqlx::query_scalar::<_, Option<String>>("SELECT irods_checksum(checksum) FROM replicas WHERE replica_id = $1")
+        .bind(replica_id)
+        .fetch_optional(c)
+        .await?
+        .flatten())
+}
+
+/// The replica a wire open uses.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct OpenTarget {
+    pub object_id: Uuid,
+    pub replica_id: Uuid,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub size_bytes: i64,
+}
+
+/// The replica `replica` of object `name` in `coll_id`, or without one its best replica
+/// (good first, then by number).
+pub(crate) async fn open_target(
+    c: &mut PgConnection,
+    coll_id: Uuid,
+    name: &str,
+    replica: Option<Uuid>,
+) -> Result<Option<OpenTarget>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes \
+         FROM data_objects d \
+         JOIN replicas r ON r.object_id = d.object_id \
+         JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE d.collection_id = $1 AND d.name = $2 AND ($3::uuid IS NULL OR r.replica_id = $3) \
+         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(coll_id)
+    .bind(name)
+    .bind(replica)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Insert a `good` replica for a file already in the vault (`ireg`).
+pub(crate) async fn insert_registered(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource_id: Uuid,
+    replica_num: i32,
+    physical_path: &str,
+    size_bytes: i64,
+    checksum: Option<&str>,
+) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO replicas \
+         (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, checksum, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(object_id)
+    .bind(resource_id)
+    .bind(replica_num)
+    .bind(physical_path)
+    .bind(size_bytes)
+    .bind(checksum)
+    .bind(rods_core::ReplicaStatus::Good)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// The good replica to restore from archive: `(replica_id, physical_path, mover_url)` of
+/// the one on the resource `resource`, or else preferring S3.
+pub(crate) async fn restore_source(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource: Option<&str>,
+) -> Result<Option<(Uuid, String, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_id, r.physical_path, res.mover_url \
+         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+         WHERE r.object_id = $1 AND r.status = 'good' AND ($2::text IS NULL OR res.name = $2) \
+         ORDER BY (res.kind = 's3') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(object_id)
+    .bind(resource)
+    .fetch_optional(c)
+    .await?)
+}

@@ -244,3 +244,43 @@ pub(crate) async fn set_inheritance(c: &mut PgConnection, root: &LogicalPath, re
         .await?
         .rows_affected())
 }
+
+/// Set the collection's modification time (seconds since the epoch).
+pub(crate) async fn set_mtime(c: &mut PgConnection, id: Uuid, secs: i64) -> Result<(), OpError> {
+    sqlx::query("UPDATE collections SET modified_at = to_timestamp($1) WHERE collection_id = $2")
+        .bind(secs as f64)
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// The collection's modification time in seconds since the epoch.
+pub(crate) async fn mtime(c: &mut PgConnection, id: Uuid) -> Result<i64, OpError> {
+    Ok(sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM collections WHERE collection_id = $1")
+        .bind(id)
+        .fetch_one(c)
+        .await?)
+}
+
+/// Whether the collection at `path` exists and has a sub-collection or a data object.
+pub(crate) async fn occupied_at(c: &mut PgConnection, path: &str) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM collections p WHERE p.path = $1 AND (\
+           EXISTS (SELECT 1 FROM collections c WHERE c.parent_id = p.collection_id) OR \
+           EXISTS (SELECT 1 FROM data_objects d WHERE d.collection_id = p.collection_id)))",
+    )
+    .bind(path)
+    .fetch_one(c)
+    .await?)
+}
+
+/// Delete the collection at `path` if `owner` owns it.
+pub(crate) async fn delete_owned_at(c: &mut PgConnection, path: &str, owner: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM collections WHERE path = $1 AND owner_id = $2")
+        .bind(path)
+        .bind(owner)
+        .execute(c)
+        .await?;
+    Ok(())
+}

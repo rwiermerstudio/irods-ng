@@ -3,10 +3,10 @@
 //! catalog schema, which irods-ng does not have, so only these aliases are known.
 use anyhow::Result;
 
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
+use super::packed::{write_reply, Decode, GenQueryOut, SpecificQueryInp};
 use super::*;
 
 
@@ -49,18 +49,12 @@ async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -
         "findQueryByAlias" => pairs(&|a| a == args[0]),
         "ShowCollAcls" => {
             let Some(claims) = conn.claims.as_ref() else { return Ok(Some(Vec::new())) };
-            let rows: Vec<(String, String, i16, String)> = sqlx::query_as(
-                "SELECT p.name, z.name, a.permission_level, p.kind FROM acls a \
-                 JOIN collections c ON a.target_kind = 'collection' AND a.target_id = c.collection_id \
-                 JOIN principals p ON p.principal_id = a.principal_id JOIN zones z ON z.zone_id = p.zone_id \
-                 WHERE c.path = $1 AND ($2 OR c.owner_id = $3 OR EXISTS (SELECT 1 FROM acls m \
-                   WHERE m.target_kind = 'collection' AND m.target_id = c.collection_id AND m.principal_id = $3)) \
-                 ORDER BY p.name",
+            let rows = crate::catalog::acls::collection_entries(
+                &mut *state.pool.acquire().await?,
+                &args[0],
+                claims.is_admin,
+                claims.principal_id,
             )
-            .bind(&args[0])
-            .bind(claims.is_admin)
-            .bind(claims.principal_id)
-            .fetch_all(&state.pool)
             .await?;
             rows.into_iter()
                 .map(|(user, zone, level, kind)| {
@@ -82,45 +76,11 @@ async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -
 
 async fn write_rows(stream: &mut IrodsStream, conn: &ConnState, rows: &[Vec<String>]) -> Result<()> {
     if rows.is_empty() {
-        return super::query::write_genquery_no_rows(stream, conn).await;
+        return super::genquery::write_genquery_no_rows(stream, conn).await;
     }
-    let cols = rows[0].len();
-    let width = |c: usize| rows.iter().map(|r| r[c].len()).max().unwrap_or(0) + 1;
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i32(rows.len() as i32);
-        b.put_i32(cols as i32);
-        b.put_i32(0);
-        b.put_i32(rows.len() as i32);
-        for c in 0..cols {
-            b.put_i32(c as i32);
-            b.put_i32(width(c) as i32);
-            for r in rows {
-                b.put_cstr(&r[c]);
-            }
-        }
-        for _ in cols..50 {
-            b.put_i32(0);
-            b.put_i32(0);
-            b.put_null_ptr();
-        }
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await
-    } else {
-        let mut out = format!(
-            "<GenQueryOut_PI>\n<rowCnt>{}</rowCnt>\n<attriCnt>{cols}</attriCnt>\n<continueInx>0</continueInx>\n<totalRowCount>{}</totalRowCount>\n",
-            rows.len(),
-            rows.len()
-        );
-        for c in 0..cols {
-            out.push_str(&format!("<SqlResult_PI>\n<attriInx>{c}</attriInx>\n<reslen>{}</reslen>\n", width(c)));
-            for r in rows {
-                out.push_str(&format!("<value>{}</value>\n", xml_escape(&r[c])));
-            }
-            out.push_str("</SqlResult_PI>\n");
-        }
-        out.push_str("</GenQueryOut_PI>\n");
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await
-    }
+    let cols: Vec<i32> = (0..rows[0].len() as i32).collect();
+    let out = GenQueryOut { cols: &cols, rows, continue_inx: 0, total_row_count: rows.len() as i32 };
+    write_reply(stream, conn, 0, &out).await
 }
 
 pub(super) async fn handle_specific_query(
@@ -131,16 +91,7 @@ pub(super) async fn handle_specific_query(
     raw: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let (sql, args): (String, Vec<String>) = if conn.native_prot {
-        let mut r = NativeReader::new(raw);
-        let sql = r.get_str_ptr();
-        (sql, (0..10).map(|_| r.get_str_ptr()).collect())
-    } else {
-        (
-            xml_tag(xml, "sql").unwrap_or_default(),
-            (1..=10).map(|i| xml_tag(xml, &format!("arg{i}")).unwrap_or_default()).collect(),
-        )
-    };
+    let SpecificQueryInp { sql, args } = SpecificQueryInp::decode(conn, xml, raw)?;
     match run(state, conn, sql.trim(), &args).await? {
         Some(rows) => write_rows(stream, conn, &rows).await,
         None => Err(IrodsError::new(CAT_UNKNOWN_SPECIFIC_QUERY, "unknown specific query").into()),

@@ -79,6 +79,11 @@ pub struct NativeReader<'a> {
 }
 
 impl<'a> NativeReader<'a> {
+    /// The bytes not read yet.
+    pub fn rest(&self) -> &'a [u8] {
+        &self.data[self.pos.min(self.data.len())..]
+    }
+
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }

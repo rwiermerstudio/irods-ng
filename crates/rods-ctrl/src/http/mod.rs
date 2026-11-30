@@ -43,10 +43,9 @@ pub(crate) async fn healthz() -> &'static str {
 }
 
 pub(crate) async fn readyz(State(state): State<AppState>) -> Result<&'static str, ApiError> {
-    sqlx::query_scalar::<_, i32>("SELECT 1")
-        .fetch_one(&state.pool)
-        .await
-        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("db not ready: {e}")))?;
+    let not_ready = |e: String| ApiError(StatusCode::SERVICE_UNAVAILABLE, format!("db not ready: {e}"));
+    let mut c = state.pool.acquire().await.map_err(|e| not_ready(e.to_string()))?;
+    crate::catalog::ping(&mut c).await.map_err(|e| not_ready(e.to_string()))?;
     Ok("ready")
 }
 

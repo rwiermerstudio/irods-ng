@@ -28,7 +28,7 @@ pub(crate) async fn modify(ctx: &OpCtx<'_>, username: &str, field: &str, value: 
             let hash = crate::hash_password(value)?;
             principals::set_password_hash(&mut c, user.principal_id, &hash).await?;
             let key = ctx.state.native_pw_key.as_deref().map(|k| &**k);
-            crate::native_pw::store(&mut *c, key, user.principal_id, value).await?;
+            crate::native_pw::store(&mut c, key, user.principal_id, value).await?;
         }
         "type" | "kind" => {
             let kind = match value.trim().to_ascii_lowercase().as_str() {

@@ -5,11 +5,13 @@ use rods_core::{
     AclEntry, CreateGroupRequest, GroupInfo, GroupMemberRequest, ListAclsResponse,
     ModifyUserRequest, PermissionLevel, SessionClaims, SetAclRequest, TargetKind, UserInfo,
 };
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
+
+use crate::catalog::{acls, principals};
 use uuid::Uuid;
 
 use crate::{
-    authenticate, normalize_path, split_logical_path, ApiError, AppState, PathQuery,
+    authenticate, normalize_path, ApiError, AppState, PathQuery,
 };
 
 /// Compute the caller's effective 10-level permission on a collection or data object
@@ -27,38 +29,11 @@ pub(crate) async fn effective_permission_conn(
         return Ok(PermissionLevel::Own);
     }
 
-    let owner_id: Option<Uuid> = match target_kind {
-        TargetKind::Collection => {
-            sqlx::query_scalar("SELECT owner_id FROM collections WHERE collection_id = $1")
-                .bind(target_id)
-                .fetch_optional(&mut *conn)
-                .await?
-        }
-        TargetKind::Object => {
-            sqlx::query_scalar("SELECT owner_id FROM data_objects WHERE object_id = $1")
-                .bind(target_id)
-                .fetch_optional(&mut *conn)
-                .await?
-        }
-    };
-
+    let owner_id = acls::owner_of(&mut *conn, target_kind, target_id).await?;
     if owner_id == Some(claims.principal_id) {
         return Ok(PermissionLevel::Own);
     }
-
-    let max_level: i16 = sqlx::query_scalar(
-        "SELECT COALESCE(MAX(permission_level), 0)::smallint \
-         FROM acls \
-         WHERE target_kind = $1 AND target_id = $2 \
-           AND (principal_id = $3 \
-                OR principal_id IN (SELECT group_id FROM principal_memberships WHERE member_id = $3))",
-    )
-    .bind(target_kind)
-    .bind(target_id)
-    .bind(claims.principal_id)
-    .fetch_one(&mut *conn)
-    .await?;
-
+    let max_level = acls::max_level(conn, target_kind, target_id, claims.principal_id).await?;
     Ok(permission_from_i16_floor(max_level))
 }
 
@@ -121,33 +96,15 @@ pub(crate) async fn resolve_target_path(
     path: &str,
 ) -> Result<(TargetKind, Uuid, String), ApiError> {
     let norm = normalize_path(path)?;
-
-    if let Some(row) = sqlx::query(
-        "SELECT c.collection_id, p.name AS owner \
-         FROM collections c JOIN principals p ON c.owner_id = p.principal_id \
-         WHERE c.path = $1",
-    )
-    .bind(&norm)
-    .fetch_optional(pool)
-    .await?
-    {
-        return Ok((TargetKind::Collection, row.get("collection_id"), row.get("owner")));
-    }
-
-    if let Ok((coll_path, obj_name)) = split_logical_path(&norm) {
-        if let Some(row) = sqlx::query(
-            "SELECT o.object_id, p.name AS owner \
-             FROM data_objects o \
-             JOIN collections c ON o.collection_id = c.collection_id \
-             JOIN principals p ON o.owner_id = p.principal_id \
-             WHERE c.path = $1 AND o.name = $2",
-        )
-        .bind(&coll_path)
-        .bind(&obj_name)
-        .fetch_optional(pool)
-        .await?
-        {
-            return Ok((TargetKind::Object, row.get("object_id"), row.get("owner")));
+    let mut c = pool.acquire().await?;
+    if let Ok(lp) = crate::path::LogicalPath::parse(&norm) {
+        if let Some(t) = crate::catalog::resolve::resolve(&mut c, &lp).await? {
+            let kind = match t {
+                crate::catalog::resolve::Target::Collection(_) => TargetKind::Collection,
+                crate::catalog::resolve::Target::Object(_) => TargetKind::Object,
+            };
+            let owner = principals::name_of(&mut c, t.owner_id()).await?.unwrap_or_default();
+            return Ok((kind, t.id(), owner));
         }
     }
 
@@ -167,14 +124,7 @@ pub(crate) async fn resolve_principal(
         Some((n, z)) if !n.is_empty() && !z.is_empty() => (n.trim(), z.trim()),
         _ => (spec.trim(), default_zone),
     };
-    sqlx::query_scalar(
-        "SELECT p.principal_id \
-         FROM principals p JOIN zones z ON p.zone_id = z.zone_id \
-         WHERE z.name = $1 AND p.name = $2",
-    )
-    .bind(zone)
-    .bind(name)
-    .fetch_optional(pool)
+    principals::find_id(&mut *pool.acquire().await?, name, zone)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -225,30 +175,17 @@ pub(crate) async fn list_acls(
     )
     .await?;
 
-    let rows = sqlx::query(
-        "SELECT p.name AS principal_name, p.kind AS principal_kind, \
-                z.name AS zone_name, a.permission_level \
-         FROM acls a \
-         JOIN principals p ON a.principal_id = p.principal_id \
-         JOIN zones z ON p.zone_id = z.zone_id \
-         WHERE a.target_kind = $1 AND a.target_id = $2 \
-         ORDER BY p.name",
-    )
-    .bind(target_kind)
-    .bind(target_id)
-    .fetch_all(&state.pool)
-    .await?;
+    let rows = acls::entries(&mut *state.pool.acquire().await?, target_kind, target_id).await?;
 
     let acls = rows
         .into_iter()
         .map(|r| {
-            let lvl: i16 = r.get("permission_level");
-            let name = permission_from_i16_floor(lvl).canonical_name().to_string();
+            let name = permission_from_i16_floor(r.permission_level).canonical_name().to_string();
             AclEntry {
-                principal_name: r.get("principal_name"),
-                principal_kind: r.get("principal_kind"),
-                zone_name: r.get("zone_name"),
-                permission_level: lvl,
+                principal_name: r.principal_name,
+                principal_kind: r.principal_kind,
+                zone_name: r.zone_name,
+                permission_level: r.permission_level,
                 permission_name: name,
             }
         })
@@ -282,31 +219,12 @@ pub(crate) async fn create_group(
             "group name cannot be empty".into(),
         ));
     }
-    let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1")
-        .bind(&claims.zone_name)
-        .fetch_one(&state.pool)
-        .await?;
-
-    let res = sqlx::query(
-        "INSERT INTO principals (principal_id, zone_id, name, kind) \
-         VALUES ($1, $2, $3, 'group')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(zone_id)
-    .bind(group_name)
-    .execute(&state.pool)
-    .await;
-
-    match res {
-        Ok(_) => Ok(StatusCode::CREATED),
-        Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
-            Err(ApiError(
-                StatusCode::CONFLICT,
-                format!("principal already exists: {group_name}"),
-            ))
-        }
-        Err(e) => Err(e.into()),
+    let mut c = state.pool.acquire().await?;
+    let zone_id = principals::zone_id(&mut c, &claims.zone_name).await?;
+    if principals::insert(&mut c, zone_id, group_name, "group").await?.is_none() {
+        return Err(ApiError(StatusCode::CONFLICT, format!("principal already exists: {group_name}")));
     }
+    Ok(StatusCode::CREATED)
 }
 
 async fn resolve_group_and_member(
@@ -315,14 +233,7 @@ async fn resolve_group_and_member(
     group_name: &str,
     username: &str,
 ) -> Result<(Uuid, Uuid), ApiError> {
-    let group_id: Uuid = sqlx::query_scalar(
-        "SELECT p.principal_id \
-         FROM principals p JOIN zones z ON p.zone_id = z.zone_id \
-         WHERE z.name = $1 AND p.name = $2 AND p.kind = 'group'",
-    )
-    .bind(zone_name)
-    .bind(group_name.trim())
-    .fetch_optional(pool)
+    let group_id = principals::find_group_id(&mut *pool.acquire().await?, group_name.trim(), zone_name)
     .await?
     .ok_or_else(|| {
         ApiError(
@@ -352,14 +263,7 @@ pub(crate) async fn add_group_member(
         resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
             .await?;
 
-    sqlx::query(
-        "INSERT INTO principal_memberships (group_id, member_id) \
-         VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(group_id)
-    .bind(member_id)
-    .execute(&state.pool)
-    .await?;
+    principals::add_member(&mut *state.pool.acquire().await?, group_id, member_id).await?;
 
     Ok(StatusCode::OK)
 }
@@ -381,11 +285,7 @@ pub(crate) async fn remove_group_member(
         resolve_group_and_member(&state.pool, &claims.zone_name, &req.group_name, &req.username)
             .await?;
 
-    sqlx::query("DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2")
-        .bind(group_id)
-        .bind(member_id)
-        .execute(&state.pool)
-        .await?;
+    principals::remove_member(&mut *state.pool.acquire().await?, group_id, member_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -407,13 +307,10 @@ pub(crate) async fn is_groupadmin_or_admin(pool: &PgPool, claims: &SessionClaims
     if claims.is_admin {
         return true;
     }
-    let kind: Option<String> =
-        sqlx::query_scalar("SELECT kind FROM principals WHERE principal_id = $1")
-            .bind(claims.principal_id)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
+    let kind = match pool.acquire().await {
+        Ok(mut c) => principals::kind_of(&mut c, claims.principal_id).await.ok().flatten(),
+        Err(_) => None,
+    };
     kind.as_deref() == Some("groupadmin")
 }
 
@@ -440,24 +337,10 @@ pub(crate) async fn list_users(
     headers: HeaderMap,
 ) -> Result<Json<Vec<UserInfo>>, ApiError> {
     let _claims = authenticate(&headers, &state)?;
-    let rows = sqlx::query(
-        "SELECT p.principal_id, p.name, p.kind, z.name AS zone \
-         FROM principals p \
-         JOIN zones z ON z.zone_id = p.zone_id \
-         WHERE p.kind <> 'group' \
-         ORDER BY p.name",
-    )
-    .fetch_all(&state.pool)
-    .await?;
-
+    let rows = principals::list_users(&mut *state.pool.acquire().await?).await?;
     let users = rows
         .into_iter()
-        .map(|r| UserInfo {
-            principal_id: r.get("principal_id"),
-            name: r.get("name"),
-            kind: r.get("kind"),
-            zone: r.get("zone"),
-        })
+        .map(|r| UserInfo { principal_id: r.principal_id, name: r.name, kind: r.kind, zone: r.zone })
         .collect();
     Ok(Json(users))
 }
@@ -497,11 +380,8 @@ pub(crate) async fn delete_user(
             format!("cannot delete protected or current user '{uname}'"),
         ));
     }
-    let res = sqlx::query("DELETE FROM principals WHERE name = $1 AND kind <> 'group'")
-        .bind(uname)
-        .execute(&state.pool)
-        .await?;
-    if res.rows_affected() == 0 {
+    let removed = principals::remove_user(&mut *state.pool.acquire().await?, uname).await?;
+    if removed == 0 {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("user not found: {uname}"),
@@ -516,38 +396,22 @@ pub(crate) async fn list_groups(
     headers: HeaderMap,
 ) -> Result<Json<Vec<GroupInfo>>, ApiError> {
     let _claims = authenticate(&headers, &state)?;
-    let group_rows = sqlx::query(
-        "SELECT principal_id, name FROM principals WHERE kind = 'group' ORDER BY name",
-    )
-    .fetch_all(&state.pool)
-    .await?;
-
-    let member_rows = sqlx::query(
-        "SELECT pm.group_id, u.name \
-         FROM principal_memberships pm \
-         JOIN principals u ON u.principal_id = pm.member_id \
-         ORDER BY u.name",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let mut c = state.pool.acquire().await?;
+    let group_rows = principals::list_groups(&mut c).await?;
+    let member_rows = principals::all_memberships(&mut c).await?;
 
     let mut members_by_group: std::collections::HashMap<Uuid, Vec<String>> =
         std::collections::HashMap::new();
-    for r in member_rows {
-        let gid: Uuid = r.get("group_id");
-        let uname: String = r.get("name");
+    for (gid, uname) in member_rows {
         members_by_group.entry(gid).or_default().push(uname);
     }
 
     let groups = group_rows
         .into_iter()
-        .map(|r| {
-            let gid: Uuid = r.get("principal_id");
-            GroupInfo {
-                principal_id: gid,
-                name: r.get("name"),
-                members: members_by_group.remove(&gid).unwrap_or_default(),
-            }
+        .map(|(gid, name)| GroupInfo {
+            principal_id: gid,
+            name,
+            members: members_by_group.remove(&gid).unwrap_or_default(),
         })
         .collect();
     Ok(Json(groups))
@@ -563,11 +427,8 @@ pub(crate) async fn delete_group(
     if !claims.is_admin {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let res = sqlx::query("DELETE FROM principals WHERE name = $1 AND kind = 'group'")
-        .bind(name.trim())
-        .execute(&state.pool)
-        .await?;
-    if res.rows_affected() == 0 {
+    let removed = principals::remove_group(&mut *state.pool.acquire().await?, name.trim()).await?;
+    if removed == 0 {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("group not found: {name}"),

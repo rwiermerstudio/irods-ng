@@ -123,3 +123,78 @@ pub(crate) async fn subtree_object_ids(c: &mut PgConnection, root: &LogicalPath)
     .fetch_all(c)
     .await?)
 }
+
+/// The ACL entries on the collection at `path` as (name, zone, level, kind), sorted by name,
+/// if `viewer` may see them: an admin, the owner, or a principal with an entry of its own.
+pub(crate) async fn collection_entries(
+    c: &mut PgConnection,
+    path: &str,
+    is_admin: bool,
+    viewer: Uuid,
+) -> Result<Vec<(String, String, i16, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.name, z.name, a.permission_level, p.kind FROM acls a \
+         JOIN collections c ON a.target_kind = 'collection' AND a.target_id = c.collection_id \
+         JOIN principals p ON p.principal_id = a.principal_id JOIN zones z ON z.zone_id = p.zone_id \
+         WHERE c.path = $1 AND ($2 OR c.owner_id = $3 OR EXISTS (SELECT 1 FROM acls m \
+           WHERE m.target_kind = 'collection' AND m.target_id = c.collection_id AND m.principal_id = $3)) \
+         ORDER BY p.name",
+    )
+    .bind(path)
+    .bind(is_admin)
+    .bind(viewer)
+    .fetch_all(c)
+    .await?)
+}
+
+/// The owner of the collection or data object `id`.
+pub(crate) async fn owner_of(c: &mut PgConnection, kind: TargetKind, id: Uuid) -> Result<Option<Uuid>, OpError> {
+    let sql = match kind {
+        TargetKind::Collection => "SELECT owner_id FROM collections WHERE collection_id = $1",
+        TargetKind::Object => "SELECT owner_id FROM data_objects WHERE object_id = $1",
+    };
+    Ok(sqlx::query_scalar(sql).bind(id).fetch_optional(c).await?)
+}
+
+/// The highest level granted on the target to `principal` directly or through a group (0
+/// for none).
+pub(crate) async fn max_level(c: &mut PgConnection, kind: TargetKind, id: Uuid, principal: Uuid) -> Result<i16, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(MAX(permission_level), 0)::smallint \
+         FROM acls \
+         WHERE target_kind = $1 AND target_id = $2 \
+           AND (principal_id = $3 \
+                OR principal_id IN (SELECT group_id FROM principal_memberships WHERE member_id = $3))",
+    )
+    .bind(kind)
+    .bind(id)
+    .bind(principal)
+    .fetch_one(c)
+    .await?)
+}
+
+/// An explicit ACL entry with its principal.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct EntryRow {
+    pub principal_name: String,
+    pub principal_kind: String,
+    pub zone_name: String,
+    pub permission_level: i16,
+}
+
+/// The target's explicit ACL entries, by principal name.
+pub(crate) async fn entries(c: &mut PgConnection, kind: TargetKind, id: Uuid) -> Result<Vec<EntryRow>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.name AS principal_name, p.kind AS principal_kind, \
+                z.name AS zone_name, a.permission_level \
+         FROM acls a \
+         JOIN principals p ON a.principal_id = p.principal_id \
+         JOIN zones z ON p.zone_id = z.zone_id \
+         WHERE a.target_kind = $1 AND a.target_id = $2 \
+         ORDER BY p.name",
+    )
+    .bind(kind)
+    .bind(id)
+    .fetch_all(c)
+    .await?)
+}

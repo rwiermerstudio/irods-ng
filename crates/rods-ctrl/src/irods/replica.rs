@@ -2,15 +2,14 @@
 //! (`iphymv`), on top of the HTTP API's replicate and trim.
 use anyhow::Result;
 use rods_core::{ReplicateRequest, TrimRequest};
-use sqlx::Row;
 
 use crate::ctx::OpCtx;
 use crate::error::OpError;
-use crate::irods_native::NativeBuf;
-use crate::irods_wire::{write_msg, write_msg_bytes, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::{ops, AppState};
 
 use super::transfer::parse_inp;
+use super::packed::{write_reply, write_status, TransferStat};
 use super::*;
 
 /// iRODS keywords in `DataObjInp.condInput`.
@@ -37,18 +36,7 @@ fn wire_err(e: OpError) -> anyhow::Error {
 /// `TransferStat_PI`: `int numThreads; double bytesWritten; int flags;` ("double" is a
 /// 64-bit integer in iRODS pack instructions).
 async fn write_transfer_stat(stream: &mut IrodsStream, conn: &ConnState, bytes: i64) -> Result<()> {
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i32(0);
-        b.put_i64(bytes);
-        b.put_i32(0);
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await
-    } else {
-        let xml = format!(
-            "<TransferStat_PI>\n<numThreads>0</numThreads>\n<bytesWritten>{bytes}</bytesWritten>\n<flags>0</flags>\n</TransferStat_PI>\n"
-        );
-        write_msg(stream, "RODS_API_REPLY", 0, &xml, "", &[]).await
-    }
+    write_reply(stream, conn, 0, &TransferStat(bytes)).await
 }
 
 fn kw<'a>(kvp: &'a std::collections::HashMap<String, String>, k: &str) -> Option<&'a str> {
@@ -104,11 +92,7 @@ pub(super) async fn handle_data_obj_trim(
     match ops::replica::trim(&conn.op_ctx(state)?, &req, replica_num).await {
         Ok(r) => {
             let n = r.trimmed_replicas.len() as i32;
-            if conn.native_prot {
-                write_msg_bytes(stream, "RODS_API_REPLY", n, &[], &[], &[]).await
-            } else {
-                write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await
-            }
+            write_status(stream, n).await
         }
         Err(e) => Err(wire_err(e)),
     }
@@ -128,17 +112,10 @@ pub(super) async fn handle_data_obj_phymv(
         return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
     };
     // The source replica: -n, else -S, else the first good replica not on the destination.
-    let rows = sqlx::query(
-        "SELECT r.replica_num, res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
-         JOIN data_objects d ON d.object_id = r.object_id JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path || '/' || d.name = $1 AND r.status = 'good' ORDER BY r.replica_num",
-    )
-    .bind(&inp.path)
-    .fetch_all(&state.pool)
-    .await?;
+    let rows = crate::catalog::replicas::good_on_path(&mut *state.pool.acquire().await?, &inp.path).await?;
     let want_num: Option<i32> = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let want_resc = kw(&inp.kvp, RESC_NAME_KW);
-    let src = rows.iter().map(|r| (r.get::<i32, _>(0), r.get::<String, _>(1))).find(|(n, res)| match (want_num, want_resc) {
+    let src = rows.into_iter().find(|(n, res)| match (want_num, want_resc) {
         (Some(w), _) => *n == w,
         (None, Some(w)) => res == w,
         (None, None) => *res != dest,

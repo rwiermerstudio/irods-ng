@@ -5,10 +5,10 @@ use base64::Engine;
 use chrono::Utc;
 use rods_core::SessionClaims;
 
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
+use super::packed::{write_reply, AuthPlugReqInp, AuthResponseInp, BinBytes, BinBytesOut, Decode, PamAuthRequestInp, TempPasswordOut};
 use super::*;
 
 /// Issue the temporary password returned to the client after a successful PAM login.
@@ -75,33 +75,11 @@ pub(super) async fn handle_pam_auth(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (user, password) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        if api_num == PAM_AUTH_REQUEST_AN {
-            let u = r.get_cstr().unwrap_or_else(|| conn.client_user.clone());
-            let p = r.get_cstr().unwrap_or_default();
-            (u, p)
-        } else {
-            let _scheme = r.get_cstr().unwrap_or_default();
-            let ctx = r.get_cstr().unwrap_or_default();
-            let mut u = conn.client_user.clone();
-            let mut p = String::new();
-            for part in ctx.split(';') {
-                if let Some(v) = part.strip_prefix("a_user=") {
-                    u = v.to_string();
-                } else if let Some(v) = part.strip_prefix("a_pw=") {
-                    p = v.replace("\\;", ";").replace("\\=", "=").replace("\\\\", "\\");
-                }
-            }
-            (u, p)
-        }
-    } else if api_num == PAM_AUTH_REQUEST_AN {
-        (
-            xml_tag(xml, "pamUser").unwrap_or_else(|| conn.client_user.clone()),
-            xml_tag(xml, "pamPassword").unwrap_or_default(),
-        )
+    let (user, password) = if api_num == PAM_AUTH_REQUEST_AN {
+        let inp = PamAuthRequestInp::decode(conn, xml, raw_bytes)?;
+        (inp.user.unwrap_or_else(|| conn.client_user.clone()), inp.password)
     } else {
-        let ctx = xml_tag(xml, "context_").unwrap_or_default();
+        let ctx = AuthPlugReqInp::decode(conn, xml, raw_bytes)?.context;
         let mut u = conn.client_user.clone();
         let mut p = String::new();
         for part in ctx.split(';') {
@@ -130,18 +108,8 @@ pub(super) async fn handle_pam_auth(
     conn.auth_passwords.push(password.clone());
     let temp_pw = issue_temp_password(state, &principal).await?;
 
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_cstr(&temp_pw);
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-    } else {
-        let reply_xml = if api_num == PAM_AUTH_REQUEST_AN {
-            format!("<pamAuthRequestOut_PI>\n<irodsPamPassword>{temp_pw}</irodsPamPassword>\n</pamAuthRequestOut_PI>\n")
-        } else {
-            format!("<authPlugReqOut_PI>\n<result_>{temp_pw}</result_>\n</authPlugReqOut_PI>\n")
-        };
-        write_msg(stream, "RODS_API_REPLY", 0, &reply_xml, "", &[]).await?;
-    }
+    let out = TempPasswordOut { password: &temp_pw, plugin: api_num != PAM_AUTH_REQUEST_AN };
+    write_reply(stream, conn, 0, &out).await?;
     Ok(())
 }
 
@@ -152,14 +120,7 @@ pub(super) async fn handle_auth_plugin_json(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let raw = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let len = r.get_i32().unwrap_or(0).max(0) as usize;
-        r.get_bytes(len).unwrap_or(&[]).to_vec()
-    } else {
-        let b64 = xml_tag(xml, "buf").unwrap_or_default();
-        B64.decode(b64.trim()).unwrap_or_default()
-    };
+    let BinBytes(raw) = BinBytes::decode(conn, xml, raw_bytes)?;
     let req_json: serde_json::Value =
         serde_json::from_slice(&raw).unwrap_or_else(|_| serde_json::json!({}));
     let scheme = req_json
@@ -287,19 +248,7 @@ pub(super) async fn handle_auth_plugin_json(
         .to_string()
     };
 
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i32(resp_json.len() as i32);
-        b.put_bytes(resp_json.as_bytes());
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-    } else {
-        let resp_b64 = B64.encode(resp_json.as_bytes());
-        let out = format!(
-            "<BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{resp_b64}</buf>\n</BinBytesBuf_PI>\n",
-            resp_json.len()
-        );
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
-    }
+    write_reply(stream, conn, 0, &BinBytesOut(resp_json.as_bytes())).await?;
     Ok(())
 }
 
@@ -311,18 +260,8 @@ pub(super) async fn handle_auth_response(
     raw_bytes: &[u8],
 ) -> Result<()> {
     // authResponseInp_PI: `bin *response(RESPONSE_LEN); str *username;`
-    let (response, raw_user) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let resp = r.get_bytes(crate::pam_temp::RESPONSE_LEN).map(<[u8]>::to_vec);
-        let user = r
-            .get_cstr()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| conn.client_user.clone());
-        (resp, user)
-    } else {
-        let resp = xml_tag(xml, "response").and_then(|b| B64.decode(b.trim()).ok());
-        (resp, xml_tag(xml, "username").unwrap_or_else(|| conn.client_user.clone()))
-    };
+    let AuthResponseInp { response, username } = AuthResponseInp::decode(conn, xml, raw_bytes)?;
+    let raw_user = username.unwrap_or_else(|| conn.client_user.clone());
     let (user, zone) = match raw_user.split_once('#') {
         Some((u, z)) => (u.to_string(), z.to_string()),
         None => (raw_user, conn.client_zone.clone()),
@@ -345,7 +284,7 @@ pub(super) async fn handle_auth_response(
         is_admin: principal.is_admin(),
         exp: Utc::now().timestamp() + 86400,
     });
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 

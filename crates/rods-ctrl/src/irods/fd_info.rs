@@ -2,30 +2,20 @@
 //! python-irodsclient needs for multi-threaded put/get (its default above 32 MiB). See
 //! `replica_tokens` for how the extra streams find the replica.
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
 use super::data_obj::close_data_obj;
 use super::replica_tokens;
+use super::packed::{write_reply, BinBytes, BinBytesOut, Decode};
 use super::*;
 
 /// The JSON document of a `BinBytesBuf_PI` request, in either protocol.
-pub(super) fn json_input(conn: &ConnState, xml: &str, raw: &[u8]) -> serde_json::Value {
-    let bytes: Vec<u8> = if conn.native_prot {
-        let mut r = NativeReader::new(raw);
-        let n = r.get_i32().unwrap_or(0).max(0) as usize;
-        r.get_bytes(n).map(<[u8]>::to_vec).unwrap_or_default()
-    } else {
-        xml_tag(xml, "buf")
-            .and_then(|b| B64.decode(b.trim()).ok())
-            .unwrap_or_default()
-    };
+pub(super) fn json_input(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<serde_json::Value, IrodsError> {
+    let BinBytes(bytes) = BinBytes::decode(conn, xml, raw)?;
     let text = String::from_utf8_lossy(&bytes);
-    serde_json::from_str(text.trim_end_matches('\0')).unwrap_or(serde_json::Value::Null)
+    Ok(serde_json::from_str(text.trim_end_matches('\0')).unwrap_or(serde_json::Value::Null))
 }
 
 async fn write_json_reply(
@@ -43,19 +33,7 @@ pub(super) async fn write_json_reply_status(
     status: i32,
     v: &serde_json::Value,
 ) -> Result<()> {
-    let json = v.to_string();
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_bin_bytes_buf(json.as_bytes());
-        write_msg_bytes(stream, "RODS_API_REPLY", status, &b.into_bytes(), &[], &[]).await
-    } else {
-        let out = format!(
-            "<BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{}</buf>\n</BinBytesBuf_PI>\n",
-            json.len(),
-            B64.encode(json.as_bytes())
-        );
-        write_msg(stream, "RODS_API_REPLY", status, &out, "", &[]).await
-    }
+    write_reply(stream, conn, status, &BinBytesOut(v.to_string().as_bytes())).await
 }
 
 fn fd_of(v: &serde_json::Value) -> i32 {
@@ -70,7 +48,7 @@ pub(super) async fn handle_get_file_descriptor_info(
     raw: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let fd = fd_of(&json_input(conn, xml, raw));
+    let fd = fd_of(&json_input(conn, xml, raw)?);
     match describe_fd(state, conn, fd).await? {
         Some(reply) => write_json_reply(stream, conn, &reply).await,
         None => Err(IrodsError::new(SYS_FILE_DESC_OUT_OF_RANGE, "no such file descriptor").into()),
@@ -93,15 +71,10 @@ async fn describe_fd(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<
         }
         (None, true) => String::new(),
     };
-    let (replica_num, resc_name, data_id): (i32, String, i64) = sqlx::query_as(
-        "SELECT r.replica_num, res.name, COALESCE(d.legacy_id, 0)::bigint \
-         FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
-         JOIN data_objects d ON d.object_id = r.object_id WHERE r.replica_id = $1",
-    )
-    .bind(f.replica_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .unwrap_or((0, f.resc_name.clone(), 0));
+    let (replica_num, resc_name, data_id) =
+        crate::catalog::replicas::number_resource_data_id(&mut *state.pool.acquire().await?, f.replica_id)
+            .await?
+            .unwrap_or((0, f.resc_name.clone(), 0));
     let reply = serde_json::json!({
         "l1desc_index": fd,
         "operation_type": if f.writable { 1 } else { 2 },
@@ -151,7 +124,7 @@ pub(super) async fn handle_replica_close(
     raw: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let inp = json_input(conn, xml, raw);
+    let inp = json_input(conn, xml, raw)?;
     let fd = fd_of(&inp);
     let flag = |k: &str| inp.get(k).and_then(|x| x.as_bool()).unwrap_or(true);
     let finalize = flag("update_size") || flag("update_status") || flag("compute_checksum");
@@ -170,6 +143,9 @@ pub(super) async fn handle_replica_close(
 
 #[cfg(test)]
 mod tests {
+    use base64::engine::general_purpose::STANDARD as B64;
+    use base64::Engine;
+
     use super::*;
 
     #[test]
@@ -181,7 +157,7 @@ mod tests {
             json.len(),
             B64.encode(json)
         );
-        let v = json_input(&conn, &xml, &[]);
+        let v = json_input(&conn, &xml, &[]).unwrap();
         assert_eq!(fd_of(&v), 3);
         assert_eq!(v["update_size"], serde_json::json!(false));
     }

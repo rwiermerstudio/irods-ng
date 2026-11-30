@@ -185,6 +185,9 @@ pub(crate) struct Tuning {
     /// Idle timeout of a native iRODS connection in seconds
     #[arg(long, env = "RODS_IRODS_IDLE_TIMEOUT_SECS", default_value = "300", value_parser = lenient_untrimmed::<u64, 300>)]
     pub irods_idle_timeout_secs: u64,
+    /// How long `outbox_events` rows are kept, in hours (0: forever)
+    #[arg(long, env = "RODS_OUTBOX_RETENTION_HOURS", default_value = "168", value_parser = lenient_trimmed::<168>)]
+    pub outbox_retention_hours: u64,
     /// iRODS version the native port reports (without `rods`)
     #[arg(long, env = "RODS_IRODS_VERSION", default_value = "4.3.3", value_parser = irods_version)]
     pub irods_version: String,

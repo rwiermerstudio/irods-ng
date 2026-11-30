@@ -14,11 +14,13 @@
 //! changing a user's password invalidates all their outstanding temporary passwords.
 
 use anyhow::{Context, Result};
+
+use crate::catalog::temp_passwords;
 use hmac::{Hmac, Mac};
 use md5::{Digest as _, Md5};
 use rand::RngCore;
 use sha2::Sha256;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 
 use crate::auth::PrincipalRecord;
 
@@ -92,38 +94,22 @@ pub async fn issue(
     ttl_secs: i64,
 ) -> Result<String> {
     let ttl = ttl_secs.max(60) as f64;
-    sqlx::query("DELETE FROM auth_temp_passwords WHERE principal_id = $1 AND expires_at <= now()")
-        .bind(principal.principal_id)
-        .execute(pool)
+    let mut c = pool.acquire().await?;
+    temp_passwords::prune_expired(&mut c, principal.principal_id)
         .await
         .context("prune expired PAM temporary passwords")?;
-
-    let existing: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT nonce FROM auth_temp_passwords \
-         WHERE principal_id = $1 AND expires_at > now() + make_interval(secs => $2) \
-         ORDER BY expires_at DESC LIMIT 1",
-    )
-    .bind(principal.principal_id)
-    .bind(ttl / 2.0)
-    .fetch_optional(pool)
-    .await
-    .context("look up PAM temporary password")?;
+    let existing = temp_passwords::fresh_nonce(&mut c, principal.principal_id, ttl / 2.0)
+        .await
+        .context("look up PAM temporary password")?;
 
     let nonce = match existing {
         Some(n) => n,
         None => {
             let mut n = vec![0u8; 16];
             rand::rngs::OsRng.fill_bytes(&mut n);
-            sqlx::query(
-                "INSERT INTO auth_temp_passwords (nonce, principal_id, expires_at) \
-                 VALUES ($1, $2, now() + make_interval(secs => $3))",
-            )
-            .bind(&n)
-            .bind(principal.principal_id)
-            .bind(ttl)
-            .execute(pool)
-            .await
-            .context("store PAM temporary password")?;
+            temp_passwords::insert(&mut c, &n, principal.principal_id, ttl)
+                .await
+                .context("store PAM temporary password")?;
             n
         }
     };
@@ -141,21 +127,13 @@ pub async fn verify(
     if response.len() != RESPONSE_LEN || principal.password_hash.is_none() {
         return Ok(None);
     }
-    let rows = sqlx::query(
-        "SELECT nonce FROM auth_temp_passwords \
-         WHERE principal_id = $1 AND expires_at > now() \
-         ORDER BY expires_at DESC LIMIT $2",
-    )
-    .bind(principal.principal_id)
-    .bind(MAX_CANDIDATES)
-    .fetch_all(pool)
-    .await
-    .context("load PAM temporary passwords")?;
+    let nonces = temp_passwords::live_nonces(&mut *pool.acquire().await?, principal.principal_id, MAX_CANDIDATES)
+        .await
+        .context("load PAM temporary passwords")?;
     // Returns the matching temporary password: it is the key the client uses to
     // obfuscate passwords it sends later in the session (iadmin moduser password).
     let mut matched = None;
-    for row in rows {
-        let nonce: Vec<u8> = row.get("nonce");
+    for nonce in nonces {
         let candidate = derive(key, principal, &nonce);
         let expected = native_response(challenge, &candidate);
         if rods_core::ct_eq(&expected, response) {

@@ -249,29 +249,9 @@ async fn execute_compiled(
     state: &AppState,
     compiled: &rods_genquery2::CompiledQuery,
 ) -> Result<Vec<Vec<Value>>, ApiError> {
-    let mut tx = state.pool.begin().await?;
-    sqlx::query("SET LOCAL TRANSACTION READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query(&format!(
-        "SET LOCAL statement_timeout = '{}ms'",
-        state.query_timeout_ms
-    ))
-    .execute(&mut *tx)
-    .await?;
-
-    let mut q = sqlx::query(&compiled.sql);
-    for p in &compiled.params {
-        q = match p {
-            SqlParam::Text(s) => q.bind(s),
-            SqlParam::Int64(v) => q.bind(*v),
-            SqlParam::Float64(f) => q.bind(*f),
-            SqlParam::Bool(b) => q.bind(*b),
-            SqlParam::Uuid(u) => q.bind(*u),
-        };
-    }
-
-    let pg_rows = match q.fetch_all(&mut *tx).await {
+    let mut c = state.pool.acquire().await?;
+    let run = crate::catalog::dynamic::read_only_rows(&mut c, &compiled.sql, &compiled.params, state.query_timeout_ms);
+    let pg_rows = match run.await {
         Ok(rows) => rows,
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("57014") => {
             return Err(ApiError(
@@ -291,8 +271,6 @@ async fn execute_compiled(
         }
         rows.push(cells);
     }
-
-    tx.commit().await?;
     Ok(rows)
 }
 

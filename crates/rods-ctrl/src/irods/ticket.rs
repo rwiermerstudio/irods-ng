@@ -6,22 +6,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rods_core::PermissionLevel;
 use uuid::Uuid;
 
-use crate::irods_native::NativeReader;
-use crate::irods_wire::{xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::{acl, AppState};
 
+use super::packed::{Decode, TicketAdminInp};
 use super::*;
 
-
-/// `ticketAdminInp_PI`: `str *arg1; .. str *arg6; struct KeyValPair_PI condInput;`.
-fn parse_args(conn: &ConnState, xml: &str, raw: &[u8]) -> [String; 6] {
-    if conn.native_prot {
-        let mut r = NativeReader::new(raw);
-        std::array::from_fn(|_| r.get_str_ptr())
-    } else {
-        std::array::from_fn(|i| xml_tag(xml, &format!("arg{}", i + 1)).unwrap_or_default())
-    }
-}
 
 /// iRODS expiry formats: `0`/empty (none), seconds since the epoch, `YYYY-MM-DD`,
 /// `YYYY-MM-DD.hh:mm` or `YYYY-MM-DD.hh:mm:ss` (server local time).
@@ -42,14 +32,8 @@ pub(super) fn parse_expiry(v: &str) -> Option<Option<DateTime<Utc>>> {
 
 /// A ticket by string or numeric id: `(ticket_id, owner_id)`.
 async fn find_ticket(state: &AppState, s: &str) -> Result<Option<(Uuid, Uuid)>> {
-    let id: Option<i64> = s.trim().parse().ok();
-    Ok(sqlx::query_as(
-        "SELECT ticket_id, owner_id FROM tickets WHERE ticket_string = $1 OR ($2::bigint IS NOT NULL AND legacy_id = $2)",
-    )
-    .bind(s)
-    .bind(id)
-    .fetch_optional(&state.pool)
-    .await?)
+    let mut c = state.pool.acquire().await?;
+    Ok(crate::catalog::tickets::find(&mut c, s, s.trim().parse().ok()).await.map_err(IrodsError::from)?)
 }
 
 pub(super) async fn handle_ticket_admin(
@@ -60,7 +44,7 @@ pub(super) async fn handle_ticket_admin(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let a = parse_args(conn, xml, raw);
+    let TicketAdminInp(a) = TicketAdminInp::decode(conn, xml, raw)?;
     match a[0].as_str() {
         "session" => {
             if find_ticket(state, &a[1]).await?.is_none() {
@@ -76,7 +60,8 @@ pub(super) async fn handle_ticket_admin(
             if owner != claims.principal_id && !claims.is_admin {
                 return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "not the ticket owner").into());
             } else if a[0] == "delete" {
-                sqlx::query("DELETE FROM tickets WHERE ticket_id = $1").bind(tid).execute(&state.pool).await?;
+                let mut c = state.pool.acquire().await?;
+                crate::catalog::tickets::delete(&mut c, tid).await.map_err(IrodsError::from)?;
             } else {
                 modify(state, tid, &a[2], &a[3]).await?
             }
@@ -111,38 +96,42 @@ async fn create(
     if !claims.is_admin && have < need {
         return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission on the target").into());
     }
-    let res = sqlx::query(
-        "INSERT INTO tickets (ticket_id, ticket_string, ticket_type, target_kind, target_id, owner_id) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (ticket_string) DO NOTHING",
+    let mut c = state.pool.acquire().await?;
+    let created = crate::catalog::tickets::insert(
+        &mut c,
+        &crate::catalog::tickets::NewTicket {
+            id: Uuid::new_v4(),
+            string: ticket,
+            ticket_type: &ttype,
+            target_kind: kind,
+            target_id,
+            owner: claims.principal_id,
+            uses_limit: 0,
+            write_file_limit: 10,
+            write_byte_limit: 0,
+            expires_at: None,
+        },
     )
-    .bind(Uuid::new_v4())
-    .bind(ticket)
-    .bind(&ttype)
-    .bind(kind)
-    .bind(target_id)
-    .bind(claims.principal_id)
-    .execute(&state.pool)
-    .await?;
-    if res.rows_affected() == 0 {
+    .await
+    .map_err(IrodsError::from)?;
+    if !created {
         return Err(IrodsError::new(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "ticket exists").into());
     }
     Ok(())
 }
 
 async fn modify(state: &AppState, tid: Uuid, field: &str, value: &str) -> Result<()> {
-    let col = match field {
-        "uses" => "uses_limit",
-        "write-file" | "write_file" => "write_file_limit",
-        "write-byte" | "write-bytes" | "write_byte" | "write_bytes" => "write_byte_limit",
+    use crate::catalog::tickets::{self, Limit};
+    let mut c = state.pool.acquire().await?;
+    let limit = match field {
+        "uses" => Limit::Uses,
+        "write-file" | "write_file" => Limit::WriteFile,
+        "write-byte" | "write-bytes" | "write_byte" | "write_bytes" => Limit::WriteByte,
         "expire" => {
             let Some(exp) = parse_expiry(value) else {
                 return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("invalid expiry '{value}'")).into());
             };
-            sqlx::query("UPDATE tickets SET expires_at = $1 WHERE ticket_id = $2")
-                .bind(exp)
-                .bind(tid)
-                .execute(&state.pool)
-                .await?;
+            tickets::set_expiry(&mut c, tid, exp).await.map_err(IrodsError::from)?;
             return Ok(());
         }
         "add" | "remove" => {
@@ -153,11 +142,7 @@ async fn modify(state: &AppState, tid: Uuid, field: &str, value: &str) -> Result
     let Ok(v) = value.trim().parse::<i64>() else {
         return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("invalid number '{value}'")).into());
     };
-    sqlx::query(&format!("UPDATE tickets SET {col} = $1 WHERE ticket_id = $2"))
-        .bind(v.max(0))
-        .bind(tid)
-        .execute(&state.pool)
-        .await?;
+    tickets::set_limit(&mut c, tid, limit, v.max(0)).await.map_err(IrodsError::from)?;
     Ok(())
 }
 
@@ -175,28 +160,11 @@ pub(super) async fn ticket_allows(
     let Some(ticket) = conn.ticket.as_deref() else {
         return Ok(false);
     };
-    let tid: Option<Uuid> = sqlx::query_scalar(
-        "SELECT t.ticket_id FROM tickets t \
-         LEFT JOIN collections tc ON t.target_kind = 'collection' AND tc.collection_id = t.target_id \
-         WHERE t.ticket_string = $1 \
-           AND (t.expires_at IS NULL OR t.expires_at > now()) \
-           AND (t.uses_limit = 0 OR t.uses_count < t.uses_limit) \
-           AND (NOT $2 OR t.ticket_type = 'write') \
-           AND ((t.target_kind = 'object' AND t.target_id = $3) \
-             OR (t.target_kind = 'collection' AND ($4 = tc.path OR left($4, length(tc.path) + 1) = tc.path || '/')))",
-    )
-    .bind(ticket)
-    .bind(write)
-    .bind(object_id)
-    .bind(path)
-    .fetch_optional(&state.pool)
-    .await?;
+    let mut c = state.pool.acquire().await?;
+    let tid = crate::catalog::tickets::usable(&mut c, ticket, write, object_id, path).await.map_err(IrodsError::from)?;
     let Some(tid) = tid else { return Ok(false) };
     if count_use {
-        sqlx::query("UPDATE tickets SET uses_count = uses_count + 1 WHERE ticket_id = $1")
-            .bind(tid)
-            .execute(&state.pool)
-            .await?;
+        crate::catalog::tickets::count_use(&mut c, tid).await.map_err(IrodsError::from)?;
     }
     Ok(true)
 }

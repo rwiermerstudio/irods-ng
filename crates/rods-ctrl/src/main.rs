@@ -148,31 +148,18 @@ async fn run_migrations_and_bootstrap(
     info!("Running PostgreSQL catalog migrations...");
     MIGRATOR.run(pool).await.context("run sqlx migrations")?;
 
-    let existing_zone: Option<Uuid> =
-        sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1")
-            .bind(zone_name)
-            .fetch_optional(pool)
-            .await?;
-
-    let zone_id = if let Some(id) = existing_zone {
+    use catalog::principals;
+    let mut c = pool.acquire().await?;
+    let zone_id = if let Some(id) = principals::find_zone_id(&mut c, zone_name).await? {
         id
     } else {
         let id = Uuid::new_v4();
-        sqlx::query("INSERT INTO zones (zone_id, name, is_local) VALUES ($1, $2, TRUE)")
-            .bind(id)
-            .bind(zone_name)
-            .execute(pool)
-            .await?;
+        principals::insert_local_zone(&mut c, id, zone_name).await?;
         info!(zone = zone_name, "Bootstrapped default zone");
         id
     };
 
-    let existing_admin: Option<Uuid> =
-        sqlx::query_scalar("SELECT principal_id FROM principals WHERE zone_id = $1 AND name = $2")
-            .bind(zone_id)
-            .bind(admin_user)
-            .fetch_optional(pool)
-            .await?;
+    let existing_admin = principals::find_id_in_zone(&mut c, zone_id, admin_user).await?;
 
     let admin_id = if let Some(id) = existing_admin {
         id
@@ -186,45 +173,19 @@ async fn run_migrations_and_bootstrap(
         };
         let id = Uuid::new_v4();
         let pw_hash = hash_password(admin_password)?;
-        sqlx::query(
-            "INSERT INTO principals (principal_id, zone_id, name, kind, password_hash) \
-             VALUES ($1, $2, $3, 'admin', $4)",
-        )
-        .bind(id)
-        .bind(zone_id)
-        .bind(admin_user)
-        .bind(pw_hash)
-        .execute(pool)
-        .await?;
-        native_pw::store(pool, native_key, id, admin_password).await?;
+        principals::insert_with_password(&mut c, id, zone_id, admin_user, "admin", &pw_hash).await?;
+        native_pw::store(&mut c, native_key, id, admin_password).await?;
         info!(admin = admin_user, "Bootstrapped admin user");
         id
     };
 
     // Ensure /<zone>, /<zone>/home, /<zone>/home/<admin> collections exist
     let admin_home = path::LogicalPath::parse(&format!("/{zone_name}/home/{admin_user}"))?;
-    catalog::collections::ensure_chain(&mut *pool.acquire().await?, &admin_home, admin_id).await?;
+    catalog::collections::ensure_chain(&mut c, &admin_home, admin_id).await?;
 
     // The built-in `public` group, with every existing user of the zone as member
     // (migration 0008 adds users created later).
-    sqlx::query(
-        "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
-         VALUES ($1, $2, 'public', 'group', nextval('rods_legacy_id_seq')) \
-         ON CONFLICT (zone_id, name) DO NOTHING",
-    )
-    .bind(Uuid::new_v4())
-    .bind(zone_id)
-    .execute(pool)
-    .await?;
-    sqlx::query(
-        "INSERT INTO principal_memberships (group_id, member_id) \
-         SELECT g.principal_id, u.principal_id FROM principals g JOIN principals u ON u.zone_id = g.zone_id \
-         WHERE g.zone_id = $1 AND g.name = 'public' AND g.kind = 'group' AND u.kind <> 'group' \
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(zone_id)
-    .execute(pool)
-    .await?;
+    principals::ensure_public_group(&mut c, zone_id).await?;
 
     Ok(())
 }
@@ -288,19 +249,12 @@ async fn main() -> Result<()> {
             let native_key = native_pw_key_for_cli(&native_pw)?;
             let pool = connect_db(&database_url, 2, false).await?;
             let pw_hash = hash_password(&password)?;
-            let updated: Option<Uuid> = sqlx::query_scalar(
-                "UPDATE principals p SET password_hash = $1 FROM zones z \
-                 WHERE z.zone_id = p.zone_id AND p.name = $2 AND z.name = $3 RETURNING p.principal_id",
-            )
-            .bind(pw_hash)
-            .bind(&user)
-            .bind(&zone_name)
-            .fetch_optional(&pool)
-            .await?;
+            let mut c = pool.acquire().await?;
+            let updated = catalog::principals::set_password_hash_by_name(&mut c, &user, &zone_name, &pw_hash).await?;
             let Some(pid) = updated else {
                 anyhow::bail!("no such user {user}#{zone_name}");
             };
-            native_pw::store(&pool, native_key.as_deref(), pid, &password).await?;
+            native_pw::store(&mut c, native_key.as_deref(), pid, &password).await?;
             info!(user = %user, zone = %zone_name, "password updated");
         }
         Command::Migrate {
@@ -566,6 +520,7 @@ async fn main() -> Result<()> {
             }
 
             delay::spawn_delay_server(state.clone());
+            spawn_outbox_pruner(state.clone(), tuning.outbox_retention_hours);
 
             let app = http::router(state);
 
@@ -578,4 +533,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Every ten minutes, drop `outbox_events` rows older than the retention (in batches, so a
+/// large backlog does not hold one long transaction). Nothing consumes the outbox yet.
+fn spawn_outbox_pruner(state: AppState, retention_hours: u64) {
+    const BATCH: i64 = 10_000;
+    if retention_hours == 0 {
+        return;
+    }
+    let older_than = i64::try_from(retention_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            loop {
+                let pruned = match state.pool.acquire().await {
+                    Ok(mut c) => catalog::prune_outbox(&mut c, older_than, BATCH).await.map_err(anyhow::Error::from),
+                    Err(e) => Err(e.into()),
+                };
+                match pruned {
+                    Ok(n) if n as i64 == BATCH => continue,
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "outbox prune failed");
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }

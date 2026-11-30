@@ -6,7 +6,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use rods_core::{AvuItem, AvuMutationRequest, ListAvusResponse, PermissionLevel, SessionClaims};
 use serde::Deserialize;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::{acl, ctx, ops, path};
@@ -33,9 +33,7 @@ pub(crate) async fn resolve_avu_target(
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, "data object not found".into()))
         }
         "resource" => {
-            sqlx::query_scalar("SELECT resource_id FROM resources WHERE name = $1")
-                .bind(logical_path.trim())
-                .fetch_optional(pool)
+            crate::catalog::resources::find_id(&mut *pool.acquire().await?, logical_path.trim())
                 .await?
                 .ok_or_else(|| {
                     ApiError(
@@ -149,23 +147,8 @@ pub(crate) async fn list_avus(
         true,
     )
     .await?;
-    let rows = sqlx::query(
-        "SELECT attribute, value, unit FROM avus \
-         WHERE target_kind = $1 AND target_id = $2 ORDER BY attribute, value",
-    )
-    .bind(&q.target_kind)
-    .bind(target_id)
-    .fetch_all(&state.pool)
-    .await?;
-
-    let avus = rows
-        .into_iter()
-        .map(|r| AvuItem {
-            attribute: r.get("attribute"),
-            value: r.get("value"),
-            unit: r.get("unit"),
-        })
-        .collect();
+    let rows = crate::catalog::avus::list(&mut *state.pool.acquire().await?, &q.target_kind, target_id).await?;
+    let avus = rows.into_iter().map(|(attribute, value, unit)| AvuItem { attribute, value, unit }).collect();
 
     Ok(Json(ListAvusResponse {
         logical_path: q.path,

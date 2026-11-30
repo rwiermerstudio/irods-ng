@@ -8,36 +8,16 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use rods_core::{LogicalQuotaInfo, SetLogicalQuotaRequest};
 use serde::Deserialize;
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::catalog::quotas;
 use crate::{authenticate, normalize_path, ApiError, AppState};
 
 #[derive(Deserialize)]
 pub(crate) struct QuotaPathQuery {
     #[serde(default)]
     pub path: Option<String>,
-}
-
-/// Recompute exact current object count and byte total under `coll_path` (including subcollections).
-async fn compute_collection_usage(pool: &PgPool, coll_path: &str) -> Result<(i64, i64), ApiError> {
-    let prefix = format!("{}/%", crate::like_escape(coll_path));
-    let row = sqlx::query(
-        "SELECT COUNT(DISTINCT d.object_id)::BIGINT AS obj_cnt, \
-                COALESCE(SUM(sub.max_size), 0)::BIGINT AS byte_cnt \
-         FROM data_objects d \
-         JOIN collections c ON c.collection_id = d.collection_id \
-         LEFT JOIN LATERAL ( \
-             SELECT COALESCE(MAX(r.size_bytes), 0) AS max_size \
-             FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' \
-         ) sub ON TRUE \
-         WHERE c.path = $1 OR c.path LIKE $2",
-    )
-    .bind(coll_path)
-    .bind(&prefix)
-    .fetch_one(pool)
-    .await?;
-    Ok((row.get("obj_cnt"), row.get("byte_cnt")))
 }
 
 /// The error for `qpath` when `cur + delta` goes over `limit` (only growth is refused).
@@ -60,20 +40,10 @@ pub(crate) async fn check_logical_quota_for_write(
     delta_objects: i64,
     delta_bytes: i64,
 ) -> Result<(), ApiError> {
-    let rows = sqlx::query(
-        "SELECT c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
-         FROM logical_quotas q \
-         JOIN collections c ON c.collection_id = q.collection_id \
-         WHERE $1 = c.path OR starts_with($1, c.path || '/')",
-    )
-    .bind(target_collection_path)
-    .fetch_all(pool)
-    .await?;
-
+    let rows = quotas::covering(&mut *pool.acquire().await?, target_collection_path, false).await?;
     for r in rows {
-        let qpath: String = r.get("path");
-        over_limit(&qpath, "objects", r.get("current_objects"), delta_objects, r.get("max_objects"))?;
-        over_limit(&qpath, "bytes", r.get("current_bytes"), delta_bytes, r.get("max_bytes"))?;
+        over_limit(&r.path, "objects", r.current_objects, delta_objects, r.max_objects)?;
+        over_limit(&r.path, "bytes", r.current_bytes, delta_bytes, r.max_bytes)?;
     }
     Ok(())
 }
@@ -87,39 +57,16 @@ pub(crate) async fn apply_logical_quota_delta(
     delta_objects: i64,
     delta_bytes: i64,
 ) -> Result<(), ApiError> {
-    let rows = sqlx::query(
-        "SELECT q.collection_id, c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
-         FROM logical_quotas q \
-         JOIN collections c ON c.collection_id = q.collection_id \
-         WHERE $1 = c.path OR starts_with($1, c.path || '/') \
-         ORDER BY q.collection_id \
-         FOR UPDATE OF q",
-    )
-    .bind(coll_path)
-    .fetch_all(&mut *conn)
-    .await?;
+    let rows = quotas::covering(&mut *conn, coll_path, true).await?;
     if rows.is_empty() {
         return Ok(());
     }
-    let mut ids = Vec::with_capacity(rows.len());
     for r in &rows {
-        let qpath: String = r.get("path");
-        over_limit(&qpath, "objects", r.get("current_objects"), delta_objects, r.get("max_objects"))?;
-        over_limit(&qpath, "bytes", r.get("current_bytes"), delta_bytes, r.get("max_bytes"))?;
-        ids.push(r.get::<Uuid, _>("collection_id"));
+        over_limit(&r.path, "objects", r.current_objects, delta_objects, r.max_objects)?;
+        over_limit(&r.path, "bytes", r.current_bytes, delta_bytes, r.max_bytes)?;
     }
-    sqlx::query(
-        "UPDATE logical_quotas \
-         SET current_objects = GREATEST(0, current_objects + $1), \
-             current_bytes = GREATEST(0, current_bytes + $2), \
-             updated_at = NOW() \
-         WHERE collection_id = ANY($3)",
-    )
-    .bind(delta_objects)
-    .bind(delta_bytes)
-    .bind(&ids)
-    .execute(&mut *conn)
-    .await?;
+    let ids: Vec<Uuid> = rows.iter().map(|r| r.collection_id).collect();
+    quotas::add_delta(conn, &ids, delta_objects, delta_bytes).await?;
     Ok(())
 }
 
@@ -129,22 +76,8 @@ pub(crate) async fn record_logical_quota_delta(
     coll_path: &str,
     delta_objects: i64,
     delta_bytes: i64,
-) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "UPDATE logical_quotas q \
-         SET current_objects = GREATEST(0, q.current_objects + $1), \
-             current_bytes = GREATEST(0, q.current_bytes + $2), \
-             updated_at = NOW() \
-         FROM collections c \
-         WHERE q.collection_id = c.collection_id \
-           AND ($3 = c.path OR starts_with($3, c.path || '/'))",
-    )
-    .bind(delta_objects)
-    .bind(delta_bytes)
-    .bind(coll_path)
-    .execute(pool)
-    .await?;
-    Ok(())
+) -> Result<(), crate::error::OpError> {
+    quotas::add_delta_under(&mut *pool.acquire().await?, coll_path, delta_objects, delta_bytes).await
 }
 
 /// `POST /v1/quotas` (admin-only) — start monitoring or update logical quota on a collection.
@@ -168,24 +101,9 @@ pub(crate) async fn set_logical_quota(
                 )
             })?;
 
-    let (cur_objects, cur_bytes) = compute_collection_usage(&state.pool, &coll_path).await?;
-    sqlx::query(
-        "INSERT INTO logical_quotas (collection_id, max_objects, max_bytes, current_objects, current_bytes, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, NOW()) \
-         ON CONFLICT (collection_id) DO UPDATE \
-         SET max_objects = EXCLUDED.max_objects, \
-             max_bytes = EXCLUDED.max_bytes, \
-             current_objects = EXCLUDED.current_objects, \
-             current_bytes = EXCLUDED.current_bytes, \
-             updated_at = NOW()",
-    )
-    .bind(coll_id)
-    .bind(req.max_objects)
-    .bind(req.max_bytes)
-    .bind(cur_objects)
-    .bind(cur_bytes)
-    .execute(&state.pool)
-    .await?;
+    let mut c = state.pool.acquire().await?;
+    let (cur_objects, cur_bytes) = quotas::usage(&mut c, &coll_path).await?;
+    quotas::upsert(&mut c, coll_id, req.max_objects, req.max_bytes, (cur_objects, cur_bytes)).await?;
 
     Ok(Json(LogicalQuotaInfo {
         collection_path: coll_path,
@@ -203,37 +121,16 @@ pub(crate) async fn list_logical_quotas(
     Query(q): Query<QuotaPathQuery>,
 ) -> Result<Json<Vec<LogicalQuotaInfo>>, ApiError> {
     let _claims = authenticate(&headers, &state)?;
-    let rows = if let Some(p) = q.path {
-        let norm = normalize_path(&p)?;
-        sqlx::query(
-            "SELECT c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
-             FROM logical_quotas q \
-             JOIN collections c ON c.collection_id = q.collection_id \
-             WHERE c.path = $1 \
-             ORDER BY c.path",
-        )
-        .bind(&norm)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT c.path, q.max_objects, q.max_bytes, q.current_objects, q.current_bytes \
-             FROM logical_quotas q \
-             JOIN collections c ON c.collection_id = q.collection_id \
-             ORDER BY c.path",
-        )
-        .fetch_all(&state.pool)
-        .await?
-    };
-
+    let path = q.path.as_deref().map(normalize_path).transpose()?;
+    let rows = quotas::list(&mut *state.pool.acquire().await?, path.as_deref()).await?;
     let list = rows
         .into_iter()
         .map(|r| LogicalQuotaInfo {
-            collection_path: r.get("path"),
-            max_objects: r.get("max_objects"),
-            max_bytes: r.get("max_bytes"),
-            current_objects: r.get("current_objects"),
-            current_bytes: r.get("current_bytes"),
+            collection_path: r.path,
+            max_objects: r.max_objects,
+            max_bytes: r.max_bytes,
+            current_objects: r.current_objects,
+            current_bytes: r.current_bytes,
         })
         .collect();
     Ok(Json(list))
@@ -253,14 +150,7 @@ pub(crate) async fn delete_logical_quota(
         .path
         .ok_or_else(|| ApiError(StatusCode::BAD_REQUEST, "path query parameter required".into()))?;
     let norm = normalize_path(&raw)?;
-    let res = sqlx::query(
-        "DELETE FROM logical_quotas q USING collections c \
-         WHERE q.collection_id = c.collection_id AND c.path = $1",
-    )
-    .bind(&norm)
-    .execute(&state.pool)
-    .await?;
-    if res.rows_affected() == 0 {
+    if !quotas::delete_at(&mut *state.pool.acquire().await?, &norm).await? {
         return Err(ApiError(
             StatusCode::NOT_FOUND,
             format!("no logical quota set on '{norm}'"),

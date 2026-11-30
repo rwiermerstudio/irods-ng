@@ -31,12 +31,12 @@ async fn resolve(state: &AppState, path: &str) -> Result<Option<(&'static str, U
     .map(|id| ("object", id)))
 }
 
-async fn permitted(state: &AppState, claims: &rods_core::SessionClaims, kind: &str, id: Uuid, need: PermissionLevel) -> bool {
-    claims.is_admin
+async fn permitted(state: &AppState, claims: &rods_core::SessionClaims, kind: &str, id: Uuid, need: PermissionLevel) -> Result<bool> {
+    Ok(claims.is_admin
         || match kind.parse::<rods_core::TargetKind>() {
-            Ok(kind) => acl::effective_permission(&state.pool, claims, kind, id).await.unwrap_or(PermissionLevel::Null) >= need,
+            Ok(kind) => acl::effective_permission(&state.pool, claims, kind, id).await.map_err(super::error::IrodsError::from)? >= need,
             Err(_) => false,
-        }
+        })
 }
 
 async fn set_mtime(state: &AppState, kind: &str, id: Uuid, secs: i64, replica: Option<i64>) -> Result<()> {
@@ -121,7 +121,7 @@ pub(super) async fn handle_touch(
             }
         }
     };
-    if !permitted(state, &claims, target.0, target.1, PermissionLevel::ModifyMetadata).await {
+    if !permitted(state, &claims, target.0, target.1, PermissionLevel::ModifyMetadata).await? {
         return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission").into());
     }
     set_mtime(state, target.0, target.1, secs, opts["replica_number"].as_i64()).await?;
@@ -182,7 +182,7 @@ pub(super) async fn handle_data_object_modify_info(
     let Some(("object", oid)) = resolve(state, &path).await? else {
         return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
-    if !permitted(state, &claims, "object", oid, PermissionLevel::ModifyMetadata).await {
+    if !permitted(state, &claims, "object", oid, PermissionLevel::ModifyMetadata).await? {
         return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission").into());
     }
     for (k, v) in &kvp {

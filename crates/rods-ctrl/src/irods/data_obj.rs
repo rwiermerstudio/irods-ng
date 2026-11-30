@@ -272,7 +272,7 @@ pub(super) async fn open_data_obj(
     if !claims.is_admin
         && acl::effective_permission(&state.pool, &claims, TargetKind::Object, object_id)
             .await
-            .unwrap_or(PermissionLevel::Null)
+            .map_err(IrodsError::from)?
             < req_perm
         // A session ticket (iget -t) grants reads; write tickets are not supported here.
         && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(object_id), false, true).await?)

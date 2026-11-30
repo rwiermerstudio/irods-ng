@@ -140,21 +140,12 @@ pub(crate) async fn register_object(
     .bind(ReplicaStatus::Good)
     .execute(&mut *tx)
     .await?;
+    quota::apply_logical_quota_delta(&mut tx, &coll_path, if is_new { 1 } else { 0 }, req.size_bytes.max(0)).await?;
     tx.commit().await?;
 
     if is_new {
         acl::inherit_parent_acls(&state.pool, coll_id, TargetKind::Object, object_id).await?;
     }
-    crate::best_effort::log_and_continue(
-        quota::record_logical_quota_delta(
-            &state.pool,
-            &coll_path,
-            if is_new { 1 } else { 0 },
-            req.size_bytes.max(0),
-        )
-        .await,
-        "logical quota counter update",
-    );
 
     Ok(StatusCode::CREATED)
 }

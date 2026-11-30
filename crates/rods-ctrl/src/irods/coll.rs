@@ -90,7 +90,7 @@ pub(super) async fn handle_open_collection(
     if !claims.is_admin
         && acl::effective_permission(&state.pool, &claims, TargetKind::Collection, coll_id)
             .await
-            .unwrap_or(PermissionLevel::Null)
+            .map_err(IrodsError::from)?
             < PermissionLevel::ReadMetadata
     {
         return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());

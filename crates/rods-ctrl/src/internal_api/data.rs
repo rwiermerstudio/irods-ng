@@ -79,7 +79,7 @@ pub(super) async fn check_access(state: &AppState, claims: &SessionClaims, p: Ch
             let kind = tkind
                 .parse()
                 .map_err(|e: rods_core::UnknownValue| ApiError(StatusCode::BAD_REQUEST, e.to_string()))?;
-            acl::effective_permission(&state.pool, claims, kind, tid).await.unwrap_or(PermissionLevel::Null) >= needed
+            acl::effective_permission(&state.pool, claims, kind, tid).await? >= needed
         }
         None => false,
     };

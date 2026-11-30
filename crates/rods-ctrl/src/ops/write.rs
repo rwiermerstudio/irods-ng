@@ -283,20 +283,16 @@ pub(crate) async fn commit(
         "actor": ctx.claims.username,
     });
     crate::catalog::outbox(&mut tx, "object.put", payload).await?;
-    tx.commit().await?;
-
+    // The quota check that holds: in this transaction, on the committed size.
     if let Some(coll) = h.path.parent() {
-        crate::best_effort::log_and_continue(
-            crate::quota::record_logical_quota_delta(
-                &ctx.state.pool,
-                coll.as_str(),
-                i64::from(h.created_object),
-                written.bytes as i64 - old_size,
-            )
-            .await,
-            "logical quota counter update",
-        );
+        let delta = (i64::from(h.created_object), written.bytes as i64 - old_size);
+        if let Err(e) = crate::quota::apply_logical_quota_delta(&mut tx, coll.as_str(), delta.0, delta.1).await {
+            drop(tx);
+            abandon(ctx, h).await;
+            return Err(e.into());
+        }
     }
+    tx.commit().await?;
 
     let fill = |p: &mut crate::pep::PepContext| {
         p.obj_path = h.path.to_string();

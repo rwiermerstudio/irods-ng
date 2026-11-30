@@ -15,14 +15,12 @@ pub(crate) struct Stat {
 }
 
 /// The collection or data object at `path` (a collection wins). `NotFound` if there is
-/// neither, and `Denied` without `ReadMetadata` on it when `Profile::stat_checks_acl` is
-/// set; front ends that hide existence report `Denied` as not found.
+/// neither, and `Denied` without `ReadMetadata` on it (msiObjStat too, as in iRODS); front
+/// ends that hide existence report `Denied` as not found.
 pub(crate) async fn stat(ctx: &OpCtx<'_>, path: &LogicalPath) -> Result<Stat, OpError> {
     let s = lookup(ctx, path).await?.ok_or_else(|| OpError::NotFound(path.to_string()))?;
-    if ctx.profile.stat_checks_acl {
-        let mut c = ctx.state.pool.acquire().await?;
-        require_permission(ctx, &mut c, s.kind, s.row.id, PermissionLevel::ReadMetadata).await?;
-    }
+    let mut c = ctx.state.pool.acquire().await?;
+    require_permission(ctx, &mut c, s.kind, s.row.id, PermissionLevel::ReadMetadata).await?;
     Ok(s)
 }
 

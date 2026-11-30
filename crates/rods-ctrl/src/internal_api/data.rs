@@ -65,7 +65,8 @@ pub(super) async fn obj_stat(state: &AppState, claims: &SessionClaims, path: &st
                 }),
             )
         }
-        Err(OpError::NotFound(_) | OpError::Invalid(_)) => missing(),
+        // iRODS hides what the caller may not see: USER_FILE_DOES_NOT_EXIST.
+        Err(OpError::NotFound(_) | OpError::Invalid(_) | OpError::Denied(_)) => missing(),
         Err(e) => Err(e.into()),
     }
 }

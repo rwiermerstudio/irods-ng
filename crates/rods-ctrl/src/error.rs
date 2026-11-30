@@ -27,6 +27,10 @@ pub(crate) enum OpError {
     Invalid(String),
     #[error("collection not empty")]
     NotEmpty,
+    /// The target is in a state that forbids the change (a resource with children, a
+    /// child that already has a parent).
+    #[error("{0}")]
+    Conflict(String),
     #[error("object is locked")]
     Locked,
     #[error("quota exceeded: {0}")]
@@ -54,7 +58,7 @@ impl OpError {
     pub(crate) fn http_status(&self) -> StatusCode {
         match self {
             OpError::NotFound(_) => StatusCode::NOT_FOUND,
-            OpError::AlreadyExists(_) | OpError::NotEmpty => StatusCode::CONFLICT,
+            OpError::AlreadyExists(_) | OpError::NotEmpty | OpError::Conflict(_) => StatusCode::CONFLICT,
             OpError::Denied(_) | OpError::Policy { .. } => StatusCode::FORBIDDEN,
             OpError::Unauthenticated => StatusCode::UNAUTHORIZED,
             OpError::Invalid(_) => StatusCode::BAD_REQUEST,
@@ -71,7 +75,7 @@ impl OpError {
         use code::*;
         match self {
             OpError::NotFound(_) => USER_FILE_DOES_NOT_EXIST,
-            OpError::AlreadyExists(_) => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
+            OpError::AlreadyExists(_) | OpError::Conflict(_) => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
             OpError::Denied(_) => CAT_NO_ACCESS_PERMISSION,
             OpError::Unauthenticated => CAT_INVALID_AUTHENTICATION,
             OpError::Invalid(_) => CAT_INVALID_ARGUMENT,

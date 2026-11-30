@@ -943,3 +943,60 @@ async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
     let seen = observed.0.lock().unwrap().clone();
     assert!(seen.ends_with(&[s("org_lock"), s("org_lock")]), "{seen:?}");
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn resource_admin(pool: PgPool) {
+    use super::resource::{add_child, create, delete, list, modify, remove_child, CreateReq};
+    let e = env(pool).await;
+    let admin = claims(&e, ADMIN).await;
+    let alice = claims(&e, ALICE).await;
+    let ctx = ctx(&e, &admin, &Profile::HTTP);
+    let mk = |name: &'static str, kind: &'static str| CreateReq { name, kind, mover_url: "mover:8443", vault_path: " /v " };
+
+    let denied = create(&super::tests::ctx(&e, &alice, &Profile::HTTP), mk("x", "posix")).await;
+    assert!(matches!(denied, Err(OpError::Denied(_))));
+
+    let leaf = create(&ctx, mk(" leafA ", "POSIX")).await.unwrap();
+    assert_eq!((leaf.name.as_str(), leaf.kind.as_str(), leaf.vault_path.as_str()), ("leafA", "posix", "/v"));
+    assert!(!leaf.mover_url.is_empty());
+    let repl = create(&ctx, mk("replA", "replication")).await.unwrap();
+    assert_eq!((repl.mover_url.as_str(), repl.vault_path.as_str()), ("", ""), "coordinating kinds have no mover");
+    create(&ctx, mk("pt", "passthru")).await.unwrap();
+    create(&ctx, mk("leafB", "posix")).await.unwrap();
+    assert!(matches!(create(&ctx, mk("leafA", "posix")).await, Err(OpError::AlreadyExists(_))));
+    assert!(matches!(create(&ctx, mk("y", "floppy")).await, Err(OpError::Invalid(_))));
+    assert!(matches!(create(&ctx, mk(" ", "posix")).await, Err(OpError::Invalid(_))));
+
+    // modify
+    assert_eq!(modify(&ctx, "leafA", "Status", " DOWN ").await.unwrap().status, "down");
+    assert!(matches!(modify(&ctx, "leafA", "status", "sideways").await, Err(OpError::Invalid(_))));
+    assert!(matches!(modify(&ctx, "leafA", "name", "leafB").await, Err(OpError::AlreadyExists(_))));
+    assert!(matches!(modify(&ctx, "leafA", "colour", "red").await, Err(OpError::Invalid(_))));
+    assert!(matches!(modify(&ctx, "nope", "status", "up").await, Err(OpError::NotFound(_))));
+    assert_eq!(modify(&ctx, "leafA", "name", "leafC").await.unwrap().name, "leafC");
+    assert_eq!(modify(&ctx, "leafC", "path", " /w ").await.unwrap().vault_path, "/w");
+    assert_eq!(modify(&ctx, "leafC", "rebalance", "").await.unwrap().name, "leafC");
+
+    // hierarchy
+    add_child(&ctx, "replA", "pt").await.unwrap();
+    add_child(&ctx, "pt", "leafC").await.unwrap();
+    assert!(matches!(add_child(&ctx, "pt", "leafB").await, Err(OpError::Conflict(_))), "passthru takes one child");
+    assert!(matches!(add_child(&ctx, "leafB", "replA").await, Err(OpError::Invalid(_))), "a leaf takes no children");
+    assert!(matches!(add_child(&ctx, "replA", "leafC").await, Err(OpError::Conflict(_))), "already has a parent");
+    create(&ctx, mk("rr", "random")).await.unwrap();
+    add_child(&ctx, "replA", "rr").await.unwrap();
+    assert!(matches!(add_child(&ctx, "rr", "replA").await, Err(OpError::Invalid(_))), "cycle");
+    remove_child(&ctx, "replA", "rr").await.unwrap();
+    assert!(matches!(add_child(&ctx, "nope", "leafB").await, Err(OpError::NotFound(_))));
+    let rows = list(&ctx).await.unwrap();
+    let pt = rows.iter().find(|r| r.name == "pt").unwrap();
+    assert_eq!(pt.parent_name.as_deref(), Some("replA"));
+
+    assert!(matches!(delete(&ctx, "pt").await, Err(OpError::Conflict(_))), "still has a child");
+    assert!(matches!(remove_child(&ctx, "replA", "leafC").await, Err(OpError::Invalid(_))), "not a direct child");
+    remove_child(&ctx, "pt", "leafC").await.unwrap();
+    // A childless resource goes, even while it has a parent itself.
+    delete(&ctx, "pt").await.unwrap();
+    assert!(matches!(delete(&ctx, "pt").await, Err(OpError::NotFound(_))));
+    assert!(!list(&ctx).await.unwrap().iter().any(|r| r.name == "pt"));
+}

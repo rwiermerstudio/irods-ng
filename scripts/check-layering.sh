@@ -25,7 +25,6 @@ SQL_ALLOWED=(
   http/collections.rs
   http/mod.rs
   http/objects.rs
-  http/resources.rs
   http/users.rs
   irods/coll.rs
   irods/data_obj.rs
@@ -42,7 +41,6 @@ SQL_ALLOWED=(
   query.rs
   quota.rs
   repl.rs
-  resc.rs
   tickets.rs
 )
 

@@ -12,7 +12,10 @@ pub(crate) mod users;
 use avus::{add_avu, delete_avu, list_avus};
 use collections::{create_collection, list_collection};
 use objects::{delete_object, get_sysmeta, modify_sysmeta, move_path, register_object, restore_object_endpoint, restore_status_endpoint};
-use resources::{create_resource, list_resources};
+use resources::{
+    add_child_to_resource, create_resource, delete_resource, list_resources, modify_resource, rebalance_resource,
+    remove_child_from_resource,
+};
 use transfers::{complete_upload, copy_object_endpoint, initiate_download, initiate_upload};
 use users::{create_user, login};
 
@@ -31,7 +34,7 @@ use serde::Deserialize;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::{acl, audit, delay, internal_api, query, quota, repl, resc, tickets};
+use crate::{acl, audit, delay, internal_api, query, quota, repl, tickets};
 
 use crate::{authenticate, ApiError, AppState};
 
@@ -244,15 +247,15 @@ pub(crate) fn router(state: AppState) -> Router {
         .route("/v1/resources", post(create_resource).get(list_resources))
         .route(
             "/v1/resources/children",
-            post(resc::add_child_to_resource).delete(resc::remove_child_from_resource),
+            post(add_child_to_resource).delete(remove_child_from_resource),
         )
         .route(
             "/v1/resources/:name",
-            patch(resc::modify_resource).delete(resc::delete_resource),
+            patch(modify_resource).delete(delete_resource),
         )
         .route(
             "/v1/resources/:name/rebalance",
-            post(resc::rebalance_resource),
+            post(rebalance_resource),
         )
         .route("/v1/collections", post(create_collection))
         .route("/v1/collections/list", get(list_collection))

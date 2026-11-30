@@ -143,8 +143,6 @@ pub(crate) struct Profile {
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
     pub copy_post_pep: CopyPostPep,
-    /// A recursive `inherit`/`noinherit` needs `own` on every collection below too.
-    pub inherit_checks_subtree: bool,
     /// `metadata::apply` fires `acPostProcForModifyAVUMetadata` (only `imeta` does today).
     pub avu_post_pep: bool,
 }
@@ -174,7 +172,6 @@ impl Profile {
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
         copy_post_pep: CopyPostPep::ResourceModified,
-        inherit_checks_subtree: false,
         avu_post_pep: false,
     };
 
@@ -202,7 +199,6 @@ impl Profile {
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
         copy_post_pep: CopyPostPep::AcPostProcForCopy,
-        inherit_checks_subtree: false,
         avu_post_pep: true,
     };
 
@@ -230,7 +226,6 @@ impl Profile {
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
         copy_post_pep: CopyPostPep::ResourceModified,
-        inherit_checks_subtree: true,
         avu_post_pep: false,
     };
 }
@@ -412,7 +407,6 @@ mod tests {
         );
         assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
         assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
-        assert!(!h.inherit_checks_subtree && !w.inherit_checks_subtree && i.inherit_checks_subtree);
         assert!(!h.avu_post_pep && w.avu_post_pep && !i.avu_post_pep);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));

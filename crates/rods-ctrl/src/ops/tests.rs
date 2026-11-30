@@ -865,15 +865,16 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
     assert!(matches!(set(&wire, grant(&theirs, ALICE, Own, false)).await, Err(OpError::Denied(_))));
     assert!(matches!(set(&wire, inherit(&format!("{home}/f"), true, false)).await, Err(OpError::Invalid(_))));
 
-    // Something below that alice does not own: a recursive grant changes nothing, and only
-    // the internal RPC checks the collections below for a recursive inheritance change.
+    // Something below that alice does not own: a recursive grant changes nothing, while a
+    // recursive inheritance change needs `own` on the top collection only (as in iRODS).
     let admin_ctx = ctx(&e, &admin, &Profile::IRODS_WIRE);
     mkdir(&e, &admin, &format!("{home}/sub/theirs"), false).await.unwrap();
     write_file(&e, &admin_ctx, &format!("{home}/sub/h"), b"h").await;
     assert!(matches!(set(&wire, grant(&home, ADMIN, CreateObject, true)).await, Err(OpError::Denied(_))));
     assert_eq!(rows(CreateObject).await, 0);
-    assert!(matches!(set(&internal, inherit(&home, true, true)).await, Err(OpError::Denied(_))));
-    set(&wire, inherit(&home, true, true)).await.unwrap();
+    for prof in PROFILES {
+        set(&ctx(&e, &alice, prof), inherit(&home, true, true)).await.unwrap();
+    }
     let flags: Vec<String> = sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE path LIKE $1 || '%' ORDER BY path")
         .bind(&home)
         .fetch_all(&e.state.pool)

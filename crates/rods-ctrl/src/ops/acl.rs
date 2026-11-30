@@ -26,8 +26,8 @@ pub(crate) struct SetAclReq {
 }
 
 /// Change an ACL. The caller needs `own` on the target, and on everything a recursive grant
-/// touches; a recursive inheritance change checks the collections below only under
-/// `Profile::inherit_checks_subtree`. All rows change in one transaction.
+/// touches; a recursive inheritance change needs it on the top collection only, as in
+/// iRODS. All rows change in one transaction.
 pub(crate) async fn set(ctx: &OpCtx<'_>, req: SetAclReq) -> Result<(), OpError> {
     let (user, zone) = match &req.change {
         AclChange::Level { principal, .. } => match principal.split_once('#') {
@@ -59,11 +59,7 @@ pub(crate) async fn set(ctx: &OpCtx<'_>, req: SetAclReq) -> Result<(), OpError> 
                 return Err(OpError::Invalid("inherit/noinherit can only be applied to collections".into()));
             }
             require_permission(ctx, &mut c, kind, target.id(), PermissionLevel::Own).await?;
-            if subtree && ctx.profile.inherit_checks_subtree && !ctx.claims.is_admin {
-                for id in collections::descendant_ids(&mut c, &req.path).await? {
-                    require_permission(ctx, &mut c, TargetKind::Collection, id, PermissionLevel::Own).await?;
-                }
-            }
+            // As in iRODS, `own` on the top collection is enough for a recursive change.
             collections::set_inheritance(&mut c, &req.path, req.recursive, on).await?;
         }
         AclChange::Level { principal, level } => {

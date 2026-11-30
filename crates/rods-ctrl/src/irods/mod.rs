@@ -269,21 +269,19 @@ struct RuleEngineExecResp {
     stderr: String,
 }
 
+/// Limits of the native listener (`--irods-max-conns`, `--irods-idle-timeout-secs`).
+pub struct ListenerOpts {
+    pub max_conns: usize,
+    pub idle_timeout: std::time::Duration,
+}
+
 pub async fn serve_irods_protocol(
     bind: SocketAddr,
     state: AppState,
     tls_acceptor: Option<TlsAcceptor>,
+    opts: ListenerOpts,
 ) -> Result<()> {
-    let max_conns: usize = std::env::var("RODS_IRODS_MAX_CONNS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(2048);
-    let idle_timeout = std::time::Duration::from_secs(
-        std::env::var("RODS_IRODS_IDLE_TIMEOUT_SECS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(300),
-    );
+    let ListenerOpts { max_conns, idle_timeout } = opts;
     let sem = Arc::new(tokio::sync::Semaphore::new(max_conns));
     let listener = TcpListener::bind(bind).await?;
     info!(
@@ -721,10 +719,18 @@ pub(crate) async fn handle_connection(
 fn server_version() -> (&'static str, &'static i64) {
     static V: std::sync::OnceLock<(String, i64)> = std::sync::OnceLock::new();
     let v = V.get_or_init(|| {
-        let ver = std::env::var("RODS_IRODS_VERSION").ok().filter(|s| !s.trim().is_empty());
-        (format!("rods{}", ver.as_deref().unwrap_or("4.3.3").trim()), Utc::now().timestamp())
+        let ver = CONFIGURED_VERSION.get().map(String::as_str).unwrap_or("4.3.3");
+        (format!("rods{ver}"), Utc::now().timestamp())
     });
     (v.0.as_str(), &v.1)
+}
+
+static CONFIGURED_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// The version the native port reports (`--irods-version`, without `rods`). Call before the
+/// listener starts; later calls are ignored.
+pub fn set_server_version(version: &str) {
+    let _ = CONFIGURED_VERSION.set(version.to_string());
 }
 
 /// Map an iRODS API number to `(category, action, api_name, is_read)`.

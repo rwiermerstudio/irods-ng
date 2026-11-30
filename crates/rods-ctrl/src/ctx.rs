@@ -182,7 +182,7 @@ impl Profile {
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithZone,
         inherit_acl: InheritAcl::ByFlag,
-        rename_checks_dst: false,
+        rename_checks_dst: true,
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
@@ -246,7 +246,7 @@ impl Profile {
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
-        rename_checks_dst: false,
+        rename_checks_dst: true,
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
@@ -434,7 +434,7 @@ mod tests {
         assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
         assert_eq!(h.physical_path, PhysPath::WithZone);
         assert_eq!(w.inherit_acl, InheritAcl::Always);
-        assert!(!h.rename_checks_dst && w.rename_checks_dst && !i.rename_checks_dst);
+        assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
         assert!(!h.put_post_pep && w.put_post_pep && !i.put_post_pep);
         assert_eq!(
             (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),

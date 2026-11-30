@@ -683,12 +683,25 @@ async fn copy_under_wire_and_internal(pool: PgPool) {
         assert!(matches!(copy(&ctx, creq(&format!("{home}/nope"), &failed)).await, Err(OpError::NotFound(_))));
     }
 
-    // Only the wire checks CreateObject on the destination collection itself; both refuse
-    // to write into someone else's home.
+    // A new destination needs CreateObject on its collection, an existing one only
+    // ModifyObject on the object itself (as in iRODS), under every profile.
+    let admin = claims(&e, ADMIN).await;
     let admin_home = format!("/{ZONE}/home/{ADMIN}");
-    for prof in [&Profile::IRODS_WIRE, &Profile::INTERNAL] {
-        let r = copy(&ctx(&e, &alice, prof), creq(&src, &format!("{admin_home}/x.txt"))).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{r:?}");
+    let theirs = format!("{admin_home}/shared.txt");
+    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"old").await;
+    sqlx::query("INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('object', $1, $2, $3)")
+        .bind(obj_at(&e, &theirs).await.unwrap())
+        .bind(alice.principal_id)
+        .bind(rods_core::PermissionLevel::ModifyObject as i16)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+    for prof in PROFILES {
+        let ctx = ctx(&e, &alice, prof);
+        let r = copy(&ctx, creq(&src, &format!("{admin_home}/x.txt"))).await;
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+        let out = copy(&ctx, CopyReq { force: true, ..creq(&src, &theirs) }).await.unwrap();
+        assert_eq!(out.bytes, 7, "{}", prof.name);
     }
 }
 

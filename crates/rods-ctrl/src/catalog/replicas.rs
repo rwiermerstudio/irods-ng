@@ -389,3 +389,29 @@ pub(crate) async fn trim_candidates(c: &mut PgConnection, object_id: Uuid) -> Re
     .fetch_all(c)
     .await?)
 }
+
+/// The size the catalog records for one replica (0 if it is gone).
+pub(crate) async fn size_of(c: &mut PgConnection, replica_id: Uuid) -> Result<i64, OpError> {
+    Ok(sqlx::query_scalar::<_, i64>("SELECT size_bytes FROM replicas WHERE replica_id = $1")
+        .bind(replica_id)
+        .fetch_optional(c)
+        .await?
+        .unwrap_or(0))
+}
+
+/// The largest size among the object's other replicas in `status` (0 if none).
+pub(crate) async fn max_sibling_size(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    except: Uuid,
+    status: rods_core::ReplicaStatus,
+) -> Result<i64, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT COALESCE(MAX(size_bytes), 0)::bigint FROM replicas WHERE object_id = $1 AND replica_id <> $2 AND status = $3",
+    )
+    .bind(object_id)
+    .bind(except)
+    .bind(status)
+    .fetch_one(c)
+    .await?)
+}

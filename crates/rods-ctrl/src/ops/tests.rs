@@ -1032,3 +1032,47 @@ async fn user_modify_rules(pool: PgPool) {
     assert!(matches!(modify(&as_admin, "nobody", "type", "user").await, Err(OpError::NotFound(_))));
     assert!(matches!(modify(&as_admin, "public", "type", "user").await, Err(OpError::NotFound(_))), "groups are not users");
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn quota_counts_and_limits_under_every_profile(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "qResc").await;
+    let alice = claims(&e, ALICE).await;
+    let counters = || async {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT q.current_objects, q.current_bytes FROM logical_quotas q JOIN collections c USING (collection_id) WHERE c.path = $1",
+        )
+        .bind(format!("/{ZONE}/home/{ALICE}"))
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap()
+    };
+    let home = collections::find_id(&mut e.state.pool.acquire().await.unwrap(), &p(&format!("/{ZONE}/home/{ALICE}")))
+        .await
+        .unwrap()
+        .unwrap();
+    sqlx::query("INSERT INTO logical_quotas (collection_id, max_objects) VALUES ($1, 3)")
+        .bind(home)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+
+    for (i, prof) in PROFILES.iter().enumerate() {
+        sqlx::query("UPDATE logical_quotas SET current_objects = 0, current_bytes = 0").execute(&e.state.pool).await.unwrap();
+        let ctx = ctx(&e, &alice, prof);
+        let base = format!("/{ZONE}/home/{ALICE}/q{i}");
+        write_file(&e, &ctx, &format!("{base}/a"), b"12345").await;
+        assert_eq!(counters().await, (1, 5), "{}", prof.name);
+        // An overwrite changes the byte count, not the object count.
+        write_file(&e, &ctx, &format!("{base}/a"), b"12").await;
+        assert_eq!(counters().await, (1, 2), "{}", prof.name);
+        write_file(&e, &ctx, &format!("{base}/b"), b"x").await;
+        write_file(&e, &ctx, &format!("{base}/c"), b"y").await;
+        assert_eq!(counters().await, (3, 4), "{}", prof.name);
+        let over = begin(&ctx, wreq(&format!("{base}/d"), true, true)).await;
+        assert!(matches!(over, Err(OpError::Quota(_))), "{}: {over:?}", prof.name);
+        // Overwriting an existing object is still allowed at the limit.
+        write_file(&e, &ctx, &format!("{base}/c"), b"yy").await;
+        assert_eq!(counters().await, (3, 5), "{}", prof.name);
+    }
+}

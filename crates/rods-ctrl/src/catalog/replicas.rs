@@ -280,3 +280,23 @@ pub(crate) async fn touch_access(c: &mut PgConnection, replica_id: Uuid) -> Resu
         .await?;
     Ok(())
 }
+
+/// Record a checksum computed over the stored bytes.
+pub(crate) async fn set_checksum(c: &mut PgConnection, replica_id: Uuid, checksum: &str) -> Result<(), OpError> {
+    sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
+        .bind(checksum)
+        .bind(replica_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// Record a new size after the stored bytes changed in place (truncate).
+pub(crate) async fn set_size(c: &mut PgConnection, replica_id: Uuid, size_bytes: i64) -> Result<(), OpError> {
+    sqlx::query("UPDATE replicas SET size_bytes = $1, modified_at = NOW() WHERE replica_id = $2")
+        .bind(size_bytes)
+        .bind(replica_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}

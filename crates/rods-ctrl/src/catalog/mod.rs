@@ -16,6 +16,7 @@ pub(crate) mod objects;
 pub(crate) mod replicas;
 pub(crate) mod resources;
 pub(crate) mod resolve;
+pub(crate) mod stat;
 
 pub(crate) use resolve::{resolve, Target};
 

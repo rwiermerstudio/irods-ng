@@ -65,7 +65,7 @@ except ImportError:
     sys.modules["sqlcipher3.dbapi2"] = _sqlite3
 
 import irods_types  # noqa: E402
-from irl import IRLEngine, IRLFail  # noqa: E402
+from irl import RULE_ERRORS, IRLEngine, IRLFail  # noqa: E402
 from pep_proxies import PepDenied, build_pep_rule_args  # noqa: E402
 
 
@@ -155,6 +155,31 @@ def _make_rei(
 
 
 CAT_INSUFFICIENT_PRIVILEGE_LEVEL = -830000
+RULE_ENGINE_ERROR = -1097000
+
+# What a call to rods-ctrl can raise: RuntimeError for an error response from the
+# genquery endpoints, ValueError for a body that is not JSON, RequestException for a
+# network error or timeout.
+_CTRL_ERRORS = (RuntimeError, ValueError, requests.RequestException)
+
+
+def run_policy(label: str, fn: Any, rule_args: Any, callback: Any, rei: Any) -> Optional[Tuple[int, str]]:
+    """Run a Python policy (PEP) of the ruleset: None if it allows the operation, else
+    (code, reason). A policy says no with msiOprDisallowed (PepDenied), `fail` (IRLFail)
+    or an assert. Any other exception is a bug in the policy, which denies the operation
+    as well (fail closed) with RULE_ENGINE_ERROR."""
+    try:
+        fn(rule_args, callback, rei)
+        return None
+    except PepDenied as d:
+        return d.code, d.reason
+    except IRLFail as f:
+        return f.code, f.msg or callback._last_log
+    except AssertionError:
+        return -130000, callback._last_log or f"{label} denied operation"
+    except Exception as e:  # noqa: BLE001 - policy code belongs to the ruleset and may raise anything
+        sys.stderr.write(f"[rods-rule-engine] {label} error: {e}\n{traceback.format_exc()}\n")
+        return RULE_ENGINE_ERROR, str(e)
 
 
 class Callback:
@@ -383,7 +408,7 @@ class Callback:
                     {"action": action, "obj_type": "-d", "target": f"{row[0]}/{row[1]}", "attr": attr, "val": root, "unit": ""},
                     as_admin=True,
                 )
-        except Exception as e:
+        except _CTRL_ERRORS as e:
             sys.stderr.write(f"[rods-rule-engine] iiFolderLockChange tree error: {e}\n")
             return self._ok(root_coll, lock_it, "1")
         return self._ok(root_coll, lock_it, "0")
@@ -594,18 +619,11 @@ class Callback:
             return None
         self._pep_depth += 1
         try:
-            fn([str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei)
-            return None
-        except PepDenied as d:
-            return d.code
-        except IRLFail as f:
-            return f.code
-        except AssertionError:
-            return -130000
-        except Exception as e:
-            sys.stderr.write(f"[rods-rule-engine] pre-AVU PEP error ({attr} on {target}): {e}\n")
-            traceback.print_exc()
-            return -1097000
+            denied = run_policy(
+                f"pre-AVU PEP ({attr} on {target})", fn,
+                [str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei,
+            )
+            return denied[0] if denied else None
         finally:
             self._pep_depth -= 1
 
@@ -620,7 +638,7 @@ class Callback:
         self._pep_depth += 1
         try:
             fn([str(action), str(obj_type), str(target), str(attr), str(val), str(unit)], self, self._rei)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - like iRODS, a failing post-PEP does not undo the change
             sys.stderr.write(f"[rods-rule-engine] post-AVU PEP error ({attr} on {target}): {e}\n")
             traceback.print_exc()
         finally:
@@ -713,7 +731,7 @@ class Callback:
             if phase == "Post":
                 return None
             return f.code if f.code not in (0, -1) else self._SUDO_DENIED
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - policy code may raise anything; Pre denies, Post is logged
             sys.stderr.write(f"[rods-rule-engine] {name} error: {e}\n")
             traceback.print_exc()
             return None if phase == "Post" else self._SUDO_DENIED
@@ -823,8 +841,9 @@ class Callback:
     def applyAllRules(self, rule_text: str, *rest: Any) -> Dict[str, Any]:
         try:
             self._irl.exec_text(str(rule_text), self, self._rei)
-        except Exception:
-            pass
+        except RULE_ERRORS as e:
+            # The hooks applyAllRules runs are optional: their failures are ignored.
+            sys.stderr.write(f"[rods-rule-engine] applyAllRules: {e}\n")
         return self._ok(rule_text, *rest)
 
     # --- GenQuery MSI family (uuGroupPolicyChecks.r, uuGroupPolicies.r, uuFunctions.r) ---
@@ -882,7 +901,7 @@ class Callback:
             arr = json.loads(str(json_str)) if str(json_str).strip() else []
             if not isinstance(arr, list):
                 arr = [arr]
-        except Exception:
+        except ValueError:
             arr = []
         op = str(ops).lower()
         out_val = val
@@ -976,7 +995,8 @@ class Callback:
             if proc.returncode != 0:
                 return self._err(proc.returncode, cmd, args, host, hint, use_vault, res_out)
             return self._ok(cmd, args, host, hint, use_vault, res_out)
-        except Exception as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
+            # The script could not be started, or ran past the timeout.
             res_out = {"stdout": "", "stderr": str(exc), "returncode": -1}
             return self._err(-1, cmd, args, host, hint, use_vault, res_out)
         finally:
@@ -1190,6 +1210,17 @@ def _rule_input_params(pairs: List[Any]) -> Dict[str, Any]:
     return out
 
 
+def _import_ruleset_module(mod_name: str) -> Any:
+    """Import one module of the ruleset, or None if it does not import. Like the iRODS
+    Python rule engine, a module that fails (missing dependency, bad configuration)
+    is skipped and the rest of the ruleset still loads."""
+    try:
+        return importlib.import_module(mod_name)
+    except Exception as e:  # noqa: BLE001 - ruleset modules may raise anything at import time
+        print(f"[rods-rule-engine] Note: module '{mod_name}' skipped ({e})", flush=True)
+        return None
+
+
 def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine]:
     ruleset_dir = os.path.abspath(ruleset_dir)
     util_dir = os.path.join(ruleset_dir, "util")
@@ -1224,26 +1255,22 @@ def load_stock_yoda_ruleset(ruleset_dir: str) -> Tuple[Dict[str, Any], IRLEngine
         pass
     loaded_mods = 0
     for mod_name in module_names:
-        try:
-            mod = importlib.import_module(mod_name)
-            loaded_mods += 1
-            for attr_name in dir(mod):
-                if attr_name.startswith("_"):
-                    continue
-                obj = getattr(mod, attr_name)
-                if callable(obj):
-                    py_rules[attr_name] = obj
-        except Exception as e:
-            print(f"[rods-rule-engine] Note: module '{mod_name}' skipped ({e})", flush=True)
+        mod = _import_ruleset_module(mod_name)
+        if mod is None:
+            continue
+        loaded_mods += 1
+        for attr_name in dir(mod):
+            if attr_name.startswith("_"):
+                continue
+            obj = getattr(mod, attr_name)
+            if callable(obj):
+                py_rules[attr_name] = obj
 
     # Also register util/api.py's registered API functions (e.g. stage_multipart_request_*)
-    try:
-        import api as yoda_api
-
+    yoda_api = _import_ruleset_module("api")
+    if yoda_api is not None:
         for k, v in getattr(yoda_api, "_api_functions", {}).items():
             py_rules.setdefault(k, v)
-    except Exception:
-        pass
 
     print(
         f"[rods-rule-engine] Loaded {loaded_mods} Python modules ({len(py_rules)} callable rules/APIs)",
@@ -1303,34 +1330,14 @@ def _resolve_internal_secret(file_arg: Optional[str]) -> str:
     return ""
 
 
-def main() -> int:
-    global _INTERNAL_SECRET
-    ap = argparse.ArgumentParser(description="Stock Yoda Rule Engine daemon for rods-ng")
-    ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
-    ap.add_argument("--ctrl-url", default=os.environ.get("RODS_CTRL_URL", "http://127.0.0.1:8080"))
-    ap.add_argument("--ruleset-dir", default=os.environ.get("YODA_RULESET_DIR", "/etc/irods/yoda-ruleset"))
-    ap.add_argument("--internal-secret-file", default=os.environ.get("RODS_INTERNAL_SECRET_FILE"))
-    ap.add_argument(
-        "--workers",
-        type=int,
-        default=int(os.environ.get("RODS_RULE_ENGINE_WORKERS", "1")),
-        help="Number of pre-forked worker processes (default: 1; >1 scales across CPU cores)",
-    )
-    args = ap.parse_args()
-
-    # Load and scrub internal secret BEFORE importing any ruleset modules
-    _INTERNAL_SECRET = _resolve_internal_secret(args.internal_secret_file)
-    os.environ.pop("RODS_INTERNAL_SECRET", None)
-
-    ctrl_url_effective = args.ctrl_url
-    if ctrl_url_effective.startswith("unix://"):
-        _HTTP.configure_uds(ctrl_url_effective[len("unix://"):])
-        ctrl_url_effective = "http+unix://localhost"
-    args.ctrl_url = ctrl_url_effective
-
-    py_rules, irl_engine = load_stock_yoda_ruleset(args.ruleset_dir)
-    registered_peps, pep_version = _discover_peps(py_rules, irl_engine)
-    print(f"[rods-rule-engine] Registered {len(registered_peps)} PEP hooks (rev={pep_version})", flush=True)
+def make_handler(
+    ctrl_url: str,
+    py_rules: Dict[str, Any],
+    irl_engine: IRLEngine,
+    registered_peps: List[str],
+    pep_version: str,
+) -> type:
+    """The HTTP request handler class serving /healthz, /v1/peps, /v1/exec_rule and /v1/exec_pep."""
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -1384,7 +1391,7 @@ def main() -> int:
             rei._operation_type = int(req.get("opr_type", 0))
 
             cb = Callback(
-                ctrl_url=args.ctrl_url,
+                ctrl_url=ctrl_url,
                 session_token=req.get("session_token", ""),
                 rei=rei,
                 py_rules=py_rules,
@@ -1392,27 +1399,11 @@ def main() -> int:
                 pep_depth=int(req.get("pep_depth", 1)),
             )
             rule_args = build_pep_rule_args(pep_name, req, rei)
-            try:
-                fn(rule_args, cb, rei)
+            denied = run_policy(pep_name, fn, rule_args, cb, rei)
+            if denied is None:
                 self._send_json(200, {"allowed": True, "code": 0, "reason": ""})
-            except PepDenied as d:
-                self._send_json(200, {"allowed": False, "code": d.code, "reason": d.reason})
-            except IRLFail as f:
-                self._send_json(200, {"allowed": False, "code": f.code, "reason": f.msg or cb._last_log})
-            except AssertionError:
-                self._send_json(200, {
-                    "allowed": False,
-                    "code": -130000,
-                    "reason": cb._last_log or f"{pep_name} denied operation",
-                })
-            except Exception as e:
-                tb = traceback.format_exc()
-                sys.stderr.write(f"[rods-rule-engine] PEP {pep_name} error: {e}\n{tb}\n")
-                self._send_json(200, {
-                    "allowed": False,
-                    "code": -1097000,
-                    "reason": str(e),
-                })
+            else:
+                self._send_json(200, {"allowed": False, "code": denied[0], "reason": denied[1]})
 
         def do_POST(self) -> None:
             if self.path not in ("/v1/exec_rule", "/v1/exec_pep"):
@@ -1433,7 +1424,7 @@ def main() -> int:
                     is_admin=bool(req.get("is_admin", False)),
                 )
                 cb = Callback(
-                    ctrl_url=args.ctrl_url,
+                    ctrl_url=ctrl_url,
                     session_token=req.get("session_token", ""),
                     rei=rei,
                     py_rules=py_rules,
@@ -1450,17 +1441,51 @@ def main() -> int:
                         "stderr": "".join(cb.stderr_parts),
                     },
                 )
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - every request gets an answer, whatever went wrong
                 tb = traceback.format_exc()
                 sys.stderr.write(f"[rods-rule-engine] rule error: {e}\n{tb}\n")
                 self._send_json(
                     200,
                     {
-                        "status": -1097000,
+                        "status": RULE_ENGINE_ERROR,
                         "stdout": "",
                         "stderr": str(e),
                     },
                 )
+
+    return Handler
+
+
+def main() -> int:
+    global _INTERNAL_SECRET
+    ap = argparse.ArgumentParser(description="Stock Yoda Rule Engine daemon for rods-ng")
+    ap.add_argument("--bind", default=os.environ.get("RODS_RULE_ENGINE_BIND", "127.0.0.1:8090"))
+    ap.add_argument("--ctrl-url", default=os.environ.get("RODS_CTRL_URL", "http://127.0.0.1:8080"))
+    ap.add_argument("--ruleset-dir", default=os.environ.get("YODA_RULESET_DIR", "/etc/irods/yoda-ruleset"))
+    ap.add_argument("--internal-secret-file", default=os.environ.get("RODS_INTERNAL_SECRET_FILE"))
+    ap.add_argument(
+        "--workers",
+        type=int,
+        default=int(os.environ.get("RODS_RULE_ENGINE_WORKERS", "1")),
+        help="Number of pre-forked worker processes (default: 1; >1 scales across CPU cores)",
+    )
+    args = ap.parse_args()
+
+    # Load and scrub internal secret BEFORE importing any ruleset modules
+    _INTERNAL_SECRET = _resolve_internal_secret(args.internal_secret_file)
+    os.environ.pop("RODS_INTERNAL_SECRET", None)
+
+    ctrl_url_effective = args.ctrl_url
+    if ctrl_url_effective.startswith("unix://"):
+        _HTTP.configure_uds(ctrl_url_effective[len("unix://"):])
+        ctrl_url_effective = "http+unix://localhost"
+    args.ctrl_url = ctrl_url_effective
+
+    py_rules, irl_engine = load_stock_yoda_ruleset(args.ruleset_dir)
+    registered_peps, pep_version = _discover_peps(py_rules, irl_engine)
+    print(f"[rods-rule-engine] Registered {len(registered_peps)} PEP hooks (rev={pep_version})", flush=True)
+
+    Handler = make_handler(args.ctrl_url, py_rules, irl_engine, registered_peps, pep_version)
 
     sock_path_to_clean: Optional[str] = None
     if args.bind.startswith("unix://"):

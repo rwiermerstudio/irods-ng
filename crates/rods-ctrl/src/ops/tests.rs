@@ -224,19 +224,20 @@ async fn trash_object_layouts(pool: PgPool) {
     };
     let trash_home = format!("/{ZONE}/trash/home/{ALICE}");
 
-    // HTTP: flat in the trash home, where `rods-cli irmtrash` looks.
+    // The path below the home is kept, as in iRODS, under every profile.
+    for (i, prof) in PROFILES.into_iter().enumerate() {
+        let name = format!("{i}.txt");
+        let id = new_obj(&e, &alice, &format!("{home}/d"), &name).await;
+        super::unlink::trash_object(&ctx(&e, &alice, prof), id, &p(&format!("{home}/d/{name}"))).await.unwrap();
+        assert_eq!(where_is(id).await, format!("{trash_home}/d/{name}"), "{}", prof.name);
+    }
     let a = obj("a.txt").await;
     super::unlink::trash_object(&ctx(&e, &alice, &Profile::HTTP), a, &p(&format!("{home}/d/a.txt"))).await.unwrap();
-    assert_eq!(where_is(a).await, format!("{trash_home}/a.txt"));
-    // Wire: the path below the home is kept.
-    let b = obj("b.txt").await;
-    super::unlink::trash_object(&ctx(&e, &alice, &Profile::IRODS_WIRE), b, &p(&format!("{home}/d/b.txt"))).await.unwrap();
-    assert_eq!(where_is(b).await, format!("{trash_home}/d/b.txt"));
     // A taken name gets a suffix.
     let a2 = obj("a.txt").await;
     super::unlink::trash_object(&ctx(&e, &alice, &Profile::HTTP), a2, &p(&format!("{home}/d/a.txt"))).await.unwrap();
     let moved = where_is(a2).await;
-    assert!(moved.starts_with(&format!("{trash_home}/a.txt.")), "{moved}");
+    assert!(moved.starts_with(&format!("{trash_home}/d/a.txt.")), "{moved}");
 
     super::unlink::purge_object(&ctx(&e, &alice, &Profile::IRODS_WIRE), a).await.unwrap();
     let left: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM data_objects WHERE object_id = $1)")
@@ -245,13 +246,6 @@ async fn trash_object_layouts(pool: PgPool) {
         .await
         .unwrap();
     assert!(!left);
-}
-
-#[test]
-fn trash_layouts() {
-    use crate::ctx::TrashLayout;
-    assert_eq!(Profile::HTTP.trash_layout, TrashLayout::Flat);
-    assert_eq!(Profile::IRODS_WIRE.trash_layout, TrashLayout::Mirror);
 }
 
 async fn new_obj(e: &Env, owner: &SessionClaims, coll: &str, name: &str) -> Uuid {
@@ -361,10 +355,7 @@ async fn unlink_modes(pool: PgPool) {
 
         // Trash, then the trashed copy is purged.
         unlink(&ctx, rm(&format!("{home}/u/{name}"), UnlinkMode::Trash)).await.unwrap();
-        let trashed = match prof.trash_layout {
-            crate::ctx::TrashLayout::Flat => format!("{trash_home}/{name}"),
-            crate::ctx::TrashLayout::Mirror => format!("{trash_home}/u/{name}"),
-        };
+        let trashed = format!("{trash_home}/u/{name}");
         assert_eq!(obj_at(&e, &trashed).await, Some(o), "{}", prof.name);
         unlink(&ctx, rm(&trashed, UnlinkMode::Trash)).await.unwrap();
         assert_eq!(obj_at(&e, &trashed).await, None);

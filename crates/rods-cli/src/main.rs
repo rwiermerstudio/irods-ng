@@ -2748,30 +2748,41 @@ async fn cmd_irmtrash() -> Result<()> {
     let sess = load_session()?;
     let trash_coll = format!("/{}/trash/home/{}", sess.zone_name, sess.username);
     let client = http_client();
-    let resp = client
-        .get(format!("{}/v1/collections/list", sess.endpoint))
-        .bearer_auth(&sess.token)
-        .query(&[("path", trash_coll.as_str())])
-        .send()
-        .await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        println!("Trash is already empty.");
-        return Ok(());
-    }
-    let listing: ListCollectionResponse = check_resp(resp).await?.json().await?;
+    // The trash keeps the path below the home, as in iRODS: walk the whole tree.
+    let mut pending = vec![trash_coll.clone()];
     let mut removed = 0usize;
-    for obj in listing.objects {
-        let full = format!("{trash_coll}/{}", obj.name);
-        check_resp(
-            client
-                .delete(format!("{}/v1/objects", sess.endpoint))
-                .query(&[("path", full.as_str()), ("force", "true")])
-                .bearer_auth(&sess.token)
-                .send()
-                .await?,
-        )
-        .await?;
-        removed += 1;
+    while let Some(coll) = pending.pop() {
+        let resp = client
+            .get(format!("{}/v1/collections/list", sess.endpoint))
+            .bearer_auth(&sess.token)
+            .query(&[("path", coll.as_str())])
+            .send()
+            .await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND && coll == trash_coll {
+            println!("Trash is already empty.");
+            return Ok(());
+        }
+        let listing: ListCollectionResponse = check_resp(resp).await?.json().await?;
+        for obj in listing.objects {
+            let full = format!("{coll}/{}", obj.name);
+            check_resp(
+                client
+                    .delete(format!("{}/v1/objects", sess.endpoint))
+                    .query(&[("path", full.as_str()), ("force", "true")])
+                    .bearer_auth(&sess.token)
+                    .send()
+                    .await?,
+            )
+            .await?;
+            removed += 1;
+        }
+        pending.extend(listing.subcollections.into_iter().map(|sub| {
+            if sub.starts_with('/') {
+                sub
+            } else {
+                format!("{coll}/{sub}")
+            }
+        }));
     }
     println!("Removed {removed} object(s) from {trash_coll}");
     Ok(())

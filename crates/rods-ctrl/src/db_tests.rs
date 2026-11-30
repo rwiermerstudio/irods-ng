@@ -69,6 +69,11 @@ impl Drop for Env {
 /// Bootstrap the zone (admin `rods`), add user `alice`, and build an `AppState` with
 /// native passwords on (so the wire tests can log in) and a JSONL audit file.
 pub(crate) async fn env(pool: PgPool) -> Env {
+    env_with(pool, pep::PepExtensions::default()).await
+}
+
+/// `env` with native policy registered (the core's own tests run without any).
+pub(crate) async fn env_with(pool: PgPool, pep_ext: pep::PepExtensions) -> Env {
     let ctrl_sk = rods_core::generate_signing_key();
     let native_key = native_pw::key_from_signing_key(&ctrl_sk);
     run_migrations_and_bootstrap(&pool, ZONE, ADMIN, Some(ADMIN_PW), Some(&native_key))
@@ -99,7 +104,7 @@ pub(crate) async fn env(pool: PgPool) -> Env {
         query_max_limit: 10_000,
         auth: Arc::new(auth::DefaultAuthProvider),
         resc_cache: resc::RescCache::new(),
-        pep: pep::PepDispatcher::new(None, false),
+        pep: pep::PepDispatcher::new_with_audit(None, false, audit::AuditEmitter::noop(), pep_ext),
         audit,
         ctrl_sk,
     };
@@ -308,6 +313,25 @@ async fn http_avu_add_list_delete(pool: PgPool) {
     assert_eq!(list(&e).await.unwrap().0.avus.len(), 1);
     delete_avu(State(e.state.clone()), e.admin.clone(), Json(req())).await.unwrap();
     assert!(list(&e).await.unwrap().0.avus.is_empty());
+}
+
+/// Yoda's module, when installed, keeps its `org_lock` cache current from AVU changes.
+#[sqlx::test(migrations = false)]
+async fn yoda_lock_cache_follows_avu_changes(pool: PgPool) {
+    let mut ext = pep::PepExtensions::default();
+    let locks = crate::yoda::install(&mut ext, &pool).await;
+    let e = env_with(pool, ext).await;
+    let req = || AvuMutationRequest {
+        target_kind: "collection".into(),
+        logical_path: HOME.into(),
+        avu: AvuItem { attribute: "org_lock".into(), value: HOME.into(), unit: "".into() },
+    };
+    let inside = format!("{HOME}/x");
+    assert!(!locks.is_locked(&inside));
+    add_avu(State(e.state.clone()), e.admin.clone(), Json(req())).await.unwrap();
+    assert!(locks.is_locked(&inside));
+    delete_avu(State(e.state.clone()), e.admin.clone(), Json(req())).await.unwrap();
+    assert!(!locks.is_locked(&inside));
 }
 
 #[sqlx::test(migrations = false)]

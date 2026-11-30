@@ -24,6 +24,7 @@ mod quota;
 mod repl;
 mod resc;
 mod tickets;
+mod yoda;
 
 use rods_core::{ReplicaStatus, TargetKind};
 use std::net::SocketAddr;
@@ -1636,14 +1637,16 @@ async fn main() -> Result<()> {
             let peps_enabled = std::env::var("RODS_PEPS_ENABLED")
                 .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
                 .unwrap_or(true);
+            let mut pep_ext = pep::PepExtensions::default();
+            if yoda::enabled_from_env() {
+                yoda::install(&mut pep_ext, &pool).await;
+            }
             let pep = pep::PepDispatcher::new_with_audit(
                 rule_engine_url.clone(),
                 peps_enabled,
                 audit_emitter.clone(),
+                pep_ext,
             );
-            if let Ok(locks_loaded) = pep.lock_cache.refresh_from_db(&pool).await {
-                info!(locks_loaded, "Hydrated Yoda org_lock fast-path cache");
-            }
             if rule_engine_url.is_some() && peps_enabled {
                 match pep.reload_from_engine().await {
                     Ok(_) => {}

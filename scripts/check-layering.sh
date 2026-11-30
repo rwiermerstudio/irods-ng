@@ -5,6 +5,7 @@
 #   2. Only the mover client (mover/) builds capability tickets or sets x-rods-ticket.
 #   3. ops/ never sees axum, the wire stream, XML or native buffers.
 #   4. catalog/ functions take a connection, never a pool.
+#   5. ops/ and catalog/ know nothing of Yoda (policy goes behind PepHandler / AvuObserver).
 #
 # Rule 1 is being introduced step by step: the files that still break it are listed
 # below. A listed file that no longer breaks the rule also fails the check, so each
@@ -33,7 +34,6 @@ SQL_ALLOWED=(
   main.rs
   native_pw.rs
   pam_temp.rs
-  pep.rs
   query.rs
   quota.rs
   repl.rs
@@ -88,6 +88,14 @@ for f in "${FILES[@]}"; do
     catalog/*)
       if grep -Eq '\bPgPool\b|&Pool<' "$path"; then
         err "$f takes a pool; catalog/ functions take &mut PgConnection (rule 4)"
+      fi
+      ;;
+  esac
+  case $f in
+    ops/tests.rs) ;;
+    ops/*|catalog/*)
+      if grep -Eq 'crate::yoda|org_lock|YodaLockCache' "$path"; then
+        err "$f knows about Yoda; policy goes behind PepHandler / AvuObserver (rule 5)"
       fi
       ;;
   esac

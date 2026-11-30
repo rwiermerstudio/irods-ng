@@ -116,7 +116,9 @@ impl OpError {
 fn status_for_irods_code(c: i32) -> StatusCode {
     use code::*;
     match c {
-        USER_FILE_DOES_NOT_EXIST | CAT_NO_ROWS_FOUND | CAT_INVALID_USER => StatusCode::NOT_FOUND,
+        USER_FILE_DOES_NOT_EXIST | CAT_NO_ROWS_FOUND | CAT_INVALID_USER | SYS_RESC_DOES_NOT_EXIST => {
+            StatusCode::NOT_FOUND
+        }
         CAT_NO_ACCESS_PERMISSION => StatusCode::FORBIDDEN,
         CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME | OVERWRITE_WITHOUT_FORCE_FLAG | CAT_COLLECTION_NOT_EMPTY => {
             StatusCode::CONFLICT

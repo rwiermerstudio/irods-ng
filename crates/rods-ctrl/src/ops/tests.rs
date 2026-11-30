@@ -1442,3 +1442,47 @@ async fn every_profile_fires_the_copy_post_pep_before_resource_modified(pool: Pg
         );
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_resolves_a_new_replica_through_the_resource_hierarchy(pool: PgPool) {
+    use super::resource::{add_child, create as mkresc, CreateReq as RescReq};
+    let e = env(pool).await;
+    let admin = claims(&e, ADMIN).await;
+    let actx = ctx(&e, &admin, &Profile::HTTP);
+    mkresc(&actx, RescReq { name: "aPass", kind: "passthru", mover_url: "", vault_path: "" }).await.unwrap();
+    mkresc(&actx, RescReq { name: "bLeaf", kind: "unixfilesystem", mover_url: "http://bLeaf.invalid", vault_path: "/v" })
+        .await
+        .unwrap();
+    mkresc(&actx, RescReq { name: "zLeaf", kind: "unixfilesystem", mover_url: "http://zLeaf.invalid", vault_path: "/v" })
+        .await
+        .unwrap();
+    add_child(&actx, "aPass", "bLeaf").await.unwrap();
+    let alice = claims(&e, ALICE).await;
+    let leaf_of = |rid: Uuid| {
+        let pool = e.state.pool.clone();
+        async move {
+            sqlx::query_scalar::<_, String>("SELECT res.name FROM replicas r JOIN resources res USING (resource_id) WHERE r.replica_id = $1")
+                .bind(rid)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    for prof in PROFILES {
+        let ctx = ctx(&e, &alice, prof);
+        let home = format!("/{ZONE}/home/{ALICE}");
+        // A coordinating resource by name, and without a name the first root that is up:
+        // both resolve to the leaf below.
+        for (name, hint) in [("named", Some("aPass")), ("default", None)] {
+            let mut req = wreq(&format!("{home}/{}-{name}", prof.name), true, false);
+            req.resource = hint.map(Into::into);
+            let h = begin(&ctx, req).await.unwrap();
+            assert_eq!(leaf_of(h.replica.replica_id).await, "bLeaf", "{} {name}", prof.name);
+            super::write::abandon(&ctx, &h).await;
+        }
+        let mut req = wreq(&format!("{home}/{}-unknown", prof.name), true, false);
+        req.resource = Some("noSuchResc".into());
+        let r = begin(&ctx, req).await.unwrap_err();
+        assert_eq!(r.irods_code(), crate::error::code::SYS_RESC_DOES_NOT_EXIST, "{}", prof.name);
+    }
+}

@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, LeafPick, OpCtx, PepRescName, PhysPath};
-use crate::error::OpError;
+use crate::ctx::{ChecksumForm, OpCtx, PepRescName, PhysPath};
+use crate::error::{code, OpError};
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
 use crate::pep::PepId;
@@ -30,7 +30,7 @@ pub(crate) enum Purpose {
 pub(crate) struct WriteReq {
     pub path: LogicalPath,
     pub purpose: Purpose,
-    /// Resource for a new replica (`destRescName`); see `Profile::leaf`.
+    /// Resource for a new replica (`destRescName`); see `pick_leaf`.
     pub resource: Option<String>,
     /// The request creates the object (DATA_OBJ_CREATE, `O_CREAT`): selects
     /// `pep_api_data_obj_create_pre` over `acPreprocForDataObjOpen`. A missing object is
@@ -192,17 +192,16 @@ async fn check_quota(ctx: &OpCtx<'_>, coll_path: &LogicalPath, new_object: bool,
     Ok(())
 }
 
-/// The resource a new replica goes to (`Profile::leaf`).
+/// The resource a new replica goes to: an `up` leaf under the requested resource, resolved
+/// through the composable hierarchy as iRODS does, or under the first `up` root by name.
+/// An unknown resource is `SYS_RESC_DOES_NOT_EXIST`.
 async fn pick_leaf(ctx: &OpCtx<'_>, hint: Option<&str>) -> Result<resources::Leaf, OpError> {
-    match ctx.profile.leaf {
-        LeafPick::FirstUp => resources::pick_leaf(&mut *ctx.state.pool.acquire().await?, hint)
-            .await?
-            .ok_or_else(|| OpError::Internal(sqlx::Error::RowNotFound.into())),
-        LeafPick::Hierarchy => {
-            let n = crate::resc::resolve_upload_leaf(ctx.state, hint).await?;
-            Ok(resources::Leaf { resource_id: n.resource_id, name: n.name, mover_url: n.mover_url })
-        }
-    }
+    let hint = hint.filter(|s| !s.is_empty());
+    let n = crate::resc::resolve_upload_leaf(ctx.state, hint).await.map_err(|e| match (OpError::from(e), hint) {
+        (OpError::NotFound(m), Some(_)) => OpError::irods(code::SYS_RESC_DOES_NOT_EXIST, m),
+        (e, _) => e,
+    })?;
+    Ok(resources::Leaf { resource_id: n.resource_id, name: n.name, mover_url: n.mover_url })
 }
 
 /// One transaction: the new object and its first replica, with the profile's replica

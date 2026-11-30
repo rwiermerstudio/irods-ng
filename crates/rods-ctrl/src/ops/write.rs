@@ -137,6 +137,7 @@ async fn begin_in_place(
             created_object: false,
             was_truncated: req.truncate,
         };
+        check_quota(ctx, coll_path, false, req.size_hint).await?;
         if req.truncate {
             // The replica keeps its old contents if this fails, so nothing to undo.
             ctx.state.mover.truncate(&h.replica, 0).await.map_err(OpError::Mover)?;
@@ -147,6 +148,7 @@ async fn begin_in_place(
     require_permission(ctx, &mut c, TargetKind::Collection, coll_id, PermissionLevel::CreateObject).await?;
     drop(c);
     let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
+    check_quota(ctx, coll_path, true, req.size_hint).await?;
     let h = create_replica(ctx, req, coll_path, coll_id, name, None, leaf).await?;
     if req.purpose == Purpose::Copy {
         return Ok(h);
@@ -183,21 +185,30 @@ async fn begin_new_replica(
     }
     drop(c);
     let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
-    if ctx.profile.quota {
-        crate::quota::check_logical_quota_for_write(
-            &ctx.state.pool,
-            coll_path.as_str(),
-            i64::from(existing.is_none()),
-            i64::try_from(req.size_hint).unwrap_or(i64::MAX),
-        )
-        .await?;
-    }
+    check_quota(ctx, coll_path, existing.is_none(), req.size_hint).await?;
     if let Some(id) = existing {
         if ctx.profile.locks && replicas::is_locked(&mut *ctx.state.pool.acquire().await?, id).await? {
             return Err(OpError::Locked);
         }
     }
     create_replica(ctx, req, coll_path, coll_id, name, existing, leaf).await
+}
+
+/// Refuse a write that would take a monitored collection over its logical quota: one more
+/// object if `new_object`, `size_hint` more bytes (0 when the size is not known up front,
+/// as on the wire; the counters still follow the committed size).
+async fn check_quota(ctx: &OpCtx<'_>, coll_path: &LogicalPath, new_object: bool, size_hint: u64) -> Result<(), OpError> {
+    if !ctx.profile.quota {
+        return Ok(());
+    }
+    crate::quota::check_logical_quota_for_write(
+        &ctx.state.pool,
+        coll_path.as_str(),
+        i64::from(new_object),
+        i64::try_from(size_hint).unwrap_or(i64::MAX),
+    )
+    .await?;
+    Ok(())
 }
 
 /// The resource a new replica goes to (`Profile::leaf`).
@@ -304,26 +315,31 @@ pub(crate) async fn commit(
         ChecksumForm::Hex => written.sha256_hex.clone(),
     };
     let mut tx = ctx.state.pool.begin().await?;
-    let replaced_old = match ctx.profile.overwrite {
+    // What the object held before this write, for the quota counters: the replica's own
+    // recorded size (in place; the catalog still has it), or the largest replica this
+    // write replaces.
+    let (old_size, replaced_old) = match ctx.profile.overwrite {
         Overwrite::InPlace => {
+            let old = replicas::size_of(&mut tx, h.replica.replica_id).await?;
             replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await?;
             objects::touch(&mut tx, h.object_id).await?;
-            false
+            (old, !h.created_object)
         }
         Overwrite::NewReplica => {
+            let old = replicas::max_sibling_size(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::WriteLocked).await?;
             if !replicas::commit_intermediate(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await? {
                 return Err(OpError::NotFound("intermediate replica".into()));
             }
             // The replicas this write replaces.
-            replicas::set_siblings_status(
+            let replaced = replicas::set_siblings_status(
                 &mut tx,
                 h.object_id,
                 h.replica.replica_id,
                 ReplicaStatus::WriteLocked,
                 ReplicaStatus::Stale,
             )
-            .await?
-                > 0
+            .await?;
+            (old, replaced > 0)
         }
     };
     if ctx.profile.outbox {
@@ -345,7 +361,7 @@ pub(crate) async fn commit(
                     &ctx.state.pool,
                     coll.as_str(),
                     i64::from(!replaced_old),
-                    written.bytes as i64,
+                    written.bytes as i64 - old_size,
                 )
                 .await,
                 "logical quota counter update",

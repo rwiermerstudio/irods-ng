@@ -203,7 +203,7 @@ impl Profile {
     pub(crate) const IRODS_WIRE: Profile = Profile {
         name: "irods_wire",
         acl: true,
-        quota: false,
+        quota: true,
         locks: false,
         pre_peps: true,
         post_peps: true,
@@ -235,7 +235,7 @@ impl Profile {
     pub(crate) const INTERNAL: Profile = Profile {
         name: "internal",
         acl: true,
-        quota: false,
+        quota: true,
         locks: false,
         pre_peps: false,
         post_peps: true,
@@ -422,7 +422,7 @@ mod tests {
         // A convergence PR changes one of these lines and nothing else.
         let (h, w, i) = (&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL);
         assert!(h.acl && w.acl && i.acl);
-        assert!(h.quota && !w.quota && !i.quota);
+        assert!(h.quota && w.quota && i.quota);
         assert!(h.locks && !w.locks && !i.locks);
         assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
         assert!(!h.post_peps && w.post_peps && i.post_peps);

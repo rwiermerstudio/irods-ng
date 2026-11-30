@@ -162,6 +162,7 @@ impl From<ApiError> for OpError {
             StatusCode::FORBIDDEN => OpError::Denied(e.1.trim_start_matches("permission denied: ").to_string()),
             StatusCode::UNAUTHORIZED => OpError::Unauthenticated,
             StatusCode::BAD_REQUEST => OpError::Invalid(e.1),
+            StatusCode::PAYLOAD_TOO_LARGE => OpError::Quota(e.1),
             _ => OpError::Internal(anyhow::anyhow!(e.1)),
         }
     }

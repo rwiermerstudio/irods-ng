@@ -93,29 +93,6 @@ pub(crate) fn permission_from_i16_floor(level: i16) -> PermissionLevel {
     best
 }
 
-/// Enforce that the caller holds at least `required` permission on the target
-/// using an existing PostgreSQL connection or transaction.
-pub(crate) async fn require_permission_conn(
-    conn: &mut sqlx::PgConnection,
-    claims: &SessionClaims,
-    target_kind: TargetKind,
-    target_id: Uuid,
-    required: PermissionLevel,
-) -> Result<(), ApiError> {
-    let eff = effective_permission_conn(conn, claims, target_kind, target_id).await?;
-    if eff < required {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            format!(
-                "permission denied: requires '{}' (have '{}')",
-                required.canonical_name(),
-                eff.canonical_name()
-            ),
-        ));
-    }
-    Ok(())
-}
-
 /// Enforce that the caller holds at least `required` permission on the target.
 pub(crate) async fn require_permission(
     pool: &PgPool,
@@ -207,147 +184,27 @@ pub(crate) async fn resolve_principal(
     })
 }
 
-async fn apply_acl_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    target_kind: TargetKind,
-    target_id: Uuid,
-    principal_id: Uuid,
-    level: PermissionLevel,
-) -> Result<(), ApiError> {
-    if level == PermissionLevel::Null {
-        sqlx::query(
-            "DELETE FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3",
-        )
-        .bind(target_kind)
-        .bind(target_id)
-        .bind(principal_id)
-        .execute(&mut **tx)
-        .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) \
-             VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (target_kind, target_id, principal_id) \
-             DO UPDATE SET permission_level = EXCLUDED.permission_level",
-        )
-        .bind(target_kind)
-        .bind(target_id)
-        .bind(principal_id)
-        .bind(level.as_i16())
-        .execute(&mut **tx)
-        .await?;
-    }
-    Ok(())
-}
-
-/// `POST /v1/acls` — grant, update, or revoke an ACL on a collection or data object.
+/// `POST /v1/acls` — grant, update, or revoke an ACL on a collection or data object, or
+/// set its inheritance flag (`inherit` / `noinherit`).
 pub(crate) async fn set_acl(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<SetAclRequest>,
 ) -> Result<StatusCode, ApiError> {
+    use crate::ops::acl::{AclChange, SetAclReq};
     let claims = authenticate(&headers, &state)?;
-    apply_set_acl(&state, &claims, &req).await?;
+    let ctx = crate::ctx::OpCtx::from_http(&state, &claims);
+    let change = match req.permission.trim().to_ascii_lowercase().as_str() {
+        "inherit" => AclChange::Inherit(true),
+        "noinherit" => AclChange::Inherit(false),
+        _ => AclChange::Level {
+            principal: req.principal.clone(),
+            level: PermissionLevel::parse(&req.permission).map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?,
+        },
+    };
+    let path = crate::path::LogicalPath::parse(&req.path)?;
+    crate::ops::acl::set(&ctx, SetAclReq { path, change, recursive: req.recursive, access_level: req.permission }).await?;
     Ok(StatusCode::OK)
-}
-
-/// Shared by `POST /v1/acls` and the native MOD_ACCESS_CONTROL_AN (`ichmod`): the caller
-/// needs `own` on the target (and on every child when recursive) unless it is an admin.
-pub(crate) async fn apply_set_acl(
-    state: &AppState,
-    claims: &SessionClaims,
-    req: &SetAclRequest,
-) -> Result<(), ApiError> {
-    let claims = claims.clone();
-    let norm = normalize_path(&req.path)?;
-    let (target_kind, target_id, _owner) = resolve_target_path(&state.pool, &norm).await?;
-    require_permission(
-        &state.pool,
-        &claims,
-        target_kind,
-        target_id,
-        PermissionLevel::Own,
-    )
-    .await?;
-
-    let perm_lower = req.permission.trim().to_ascii_lowercase();
-    if perm_lower == "inherit" || perm_lower == "noinherit" {
-        if target_kind != TargetKind::Collection {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                "inherit/noinherit can only be applied to collections".into(),
-            ));
-        }
-        let flag = if perm_lower == "inherit" { "1" } else { "" };
-        if req.recursive {
-            sqlx::query(
-                "UPDATE collections SET coll_inheritance = $1 \
-                 WHERE path = $2 OR left(path, length($2) + 1) = $2 || '/'",
-            )
-            .bind(flag)
-            .bind(&norm)
-            .execute(&state.pool)
-            .await?;
-        } else {
-            sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE collection_id = $2")
-                .bind(flag)
-                .bind(target_id)
-                .execute(&state.pool)
-                .await?;
-        }
-        return Ok(());
-    }
-
-    let level = PermissionLevel::parse(&req.permission)
-        .map_err(|e| ApiError(StatusCode::BAD_REQUEST, e))?;
-    let subject_id = resolve_principal(&state.pool, &req.principal, &claims.zone_name).await?;
-
-    let mut tx = state.pool.begin().await?;
-    if req.recursive && target_kind == TargetKind::Collection {
-        let coll_ids: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT collection_id FROM collections \
-             WHERE path = $1 OR left(path, length($1) + 1) = $1 || '/'",
-        )
-        .bind(&norm)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let obj_ids: Vec<Uuid> =
-            sqlx::query_scalar("SELECT object_id FROM data_objects WHERE collection_id = ANY($1)")
-                .bind(&coll_ids)
-                .fetch_all(&mut *tx)
-                .await?;
-
-        if !claims.is_admin {
-            for cid in &coll_ids {
-                require_permission_conn(
-                    &mut tx,
-                    &claims,
-                    TargetKind::Collection,
-                    *cid,
-                    PermissionLevel::Own,
-                )
-                .await?;
-            }
-            for oid in &obj_ids {
-                require_permission_conn(&mut tx, &claims, TargetKind::Object, *oid, PermissionLevel::Own)
-                    .await?;
-            }
-        }
-
-        for cid in &coll_ids {
-            apply_acl_tx(&mut tx, TargetKind::Collection, *cid, subject_id, level).await?;
-        }
-
-        for oid in &obj_ids {
-            apply_acl_tx(&mut tx, TargetKind::Object, *oid, subject_id, level).await?;
-        }
-    } else {
-        apply_acl_tx(&mut tx, target_kind, target_id, subject_id, level).await?;
-    }
-
-    tx.commit().await?;
-    Ok(())
 }
 
 /// `GET /v1/acls?path=...` — list owner and explicit ACL entries on a collection or object.

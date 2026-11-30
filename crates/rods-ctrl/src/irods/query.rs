@@ -648,25 +648,9 @@ pub(super) async fn handle_mod_acl(
             xml_tag(xml, "path").unwrap_or_default(),
         )
     };
-    let path = path.trim_end_matches('/');
-
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::ApiModAccessControlPre, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.access_level = access_level.clone();
-            ctx.target_user = user_name.clone();
-            ctx.target_zone = zone.clone();
-            ctx.recursive = recursive;
-            ctx.path = path.to_string();
-            ctx.obj_path = path.to_string();
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-
+    use crate::error::OpError;
+    use crate::ops::acl::{AclChange, SetAclReq};
+    let ctx = conn.op_ctx(state)?;
     // `admin:` (ichmod -M) acts with rodsadmin rights and is only open to admins.
     let (perm_str, admin_mode) = match access_level.strip_prefix("admin:") {
         Some(rest) => (rest.to_string(), true),
@@ -680,29 +664,25 @@ pub(super) async fn handle_mod_acl(
     } else {
         format!("{user_name}#{zone}")
     };
-    let req = rods_core::SetAclRequest {
-        path: path.to_string(),
-        principal,
-        permission: perm_str,
-        recursive,
+    let change = match perm_str.trim().to_ascii_lowercase().as_str() {
+        "inherit" => Some(AclChange::Inherit(true)),
+        "noinherit" => Some(AclChange::Inherit(false)),
+        _ => PermissionLevel::parse(&perm_str).ok().map(|level| AclChange::Level { principal, level }),
     };
-    let status = match crate::acl::apply_set_acl(state, claims, &req).await {
-        Ok(()) => 0,
-        Err(e) => {
-            use axum::http::StatusCode;
-            match e.0 {
-                StatusCode::NOT_FOUND if e.1.starts_with("principal") => CAT_INVALID_USER,
-                StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
-                StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
-                StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
-                _ => SYS_INTERNAL_ERR,
-            }
+    let result = match (change, crate::path::LogicalPath::parse(&path)) {
+        (Some(change), Ok(path)) => {
+            crate::ops::acl::set(&ctx, SetAclReq { path, change, recursive, access_level: access_level.clone() }).await
         }
+        (None, _) => Err(OpError::Invalid(format!("unknown access level {perm_str:?}"))),
+        (_, Err(e)) => Err(e),
     };
-    if status == 0 {
-        write_api_ok(stream, conn).await?;
-    } else {
-        write_api_err(stream, conn, status, "ACL change failed").await?;
+    match result {
+        Ok(()) => write_api_ok(stream, conn).await?,
+        Err(OpError::Policy { code, reason }) => return Err(IrodsError::new(code, &reason).into()),
+        Err(e) => {
+            e.log_if_server_side();
+            write_api_err(stream, conn, e.irods_code(), "ACL change failed").await?
+        }
     }
     Ok(())
 }

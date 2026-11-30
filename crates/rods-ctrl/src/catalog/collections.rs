@@ -231,3 +231,16 @@ pub(crate) async fn name_taken(c: &mut PgConnection, parent: &CollRow, name: &st
     .fetch_one(c)
     .await?)
 }
+
+/// Set or clear the ACL inheritance flag on the collection at `root`, and on every
+/// collection below it if `recursive`. Returns how many collections changed.
+pub(crate) async fn set_inheritance(c: &mut PgConnection, root: &LogicalPath, recursive: bool, on: bool) -> Result<u64, OpError> {
+    Ok(sqlx::query("UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)")
+        .bind(if on { "1" } else { "" })
+        .bind(root.as_str())
+        .bind(recursive)
+        .bind(root.like_prefix())
+        .execute(c)
+        .await?
+        .rows_affected())
+}

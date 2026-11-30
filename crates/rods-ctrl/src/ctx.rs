@@ -158,6 +158,10 @@ pub(crate) struct Profile {
     pub copy_post_pep: CopyPostPep,
     /// A stat needs `ReadMetadata` on its target (msiObjStat runs without the check).
     pub stat_checks_acl: bool,
+    /// How an ACL change finds its principal.
+    pub principal_zone: PrincipalZone,
+    /// A recursive `inherit`/`noinherit` needs `own` on every collection below too.
+    pub inherit_checks_subtree: bool,
 }
 
 impl Profile {
@@ -188,6 +192,8 @@ impl Profile {
         copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
         stat_checks_acl: true,
+        principal_zone: PrincipalZone::Given,
+        inherit_checks_subtree: false,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -217,6 +223,8 @@ impl Profile {
         copy_checks_dst_coll: true,
         copy_post_pep: CopyPostPep::AcPostProcForCopy,
         stat_checks_acl: true,
+        principal_zone: PrincipalZone::Given,
+        inherit_checks_subtree: false,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -246,7 +254,18 @@ impl Profile {
         copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
         stat_checks_acl: false,
+        principal_zone: PrincipalZone::Any,
+        inherit_checks_subtree: true,
     };
+}
+
+/// How `acl::set` resolves its principal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrincipalZone {
+    /// `name#zone`, or `name` in the caller's zone.
+    Given,
+    /// The first principal called `name`, whatever the zone (and any `#zone` ignored).
+    Any,
 }
 
 /// What a `PepContext` needs beyond the session claims.
@@ -428,6 +447,8 @@ mod tests {
         assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
         assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
         assert!(h.stat_checks_acl && w.stat_checks_acl && !i.stat_checks_acl);
+        assert_eq!((h.principal_zone, w.principal_zone, i.principal_zone), (PrincipalZone::Given, PrincipalZone::Given, PrincipalZone::Any));
+        assert!(!h.inherit_checks_subtree && !w.inherit_checks_subtree && i.inherit_checks_subtree);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

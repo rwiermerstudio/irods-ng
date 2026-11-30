@@ -112,7 +112,7 @@ impl OpError {
 fn status_for_irods_code(c: i32) -> StatusCode {
     use code::*;
     match c {
-        USER_FILE_DOES_NOT_EXIST | CAT_NO_ROWS_FOUND => StatusCode::NOT_FOUND,
+        USER_FILE_DOES_NOT_EXIST | CAT_NO_ROWS_FOUND | CAT_INVALID_USER => StatusCode::NOT_FOUND,
         CAT_NO_ACCESS_PERMISSION => StatusCode::FORBIDDEN,
         CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME | OVERWRITE_WITHOUT_FORCE_FLAG | CAT_COLLECTION_NOT_EMPTY => {
             StatusCode::CONFLICT
@@ -190,6 +190,7 @@ mod tests {
             (OpError::Policy { code: -1_234_000, reason: "no".into() }, 403, -1_234_000),
             (OpError::Mover(anyhow::anyhow!("down")), 502, -154_000),
             (OpError::irods(code::CAT_NO_ROWS_FOUND, "gone"), 404, -808_000),
+            (OpError::irods(code::CAT_INVALID_USER, "who"), 404, -827_000),
             (OpError::irods(code::OVERWRITE_WITHOUT_FORCE_FLAG, "exists"), 409, -312_000),
             (OpError::irods(-999_000, "other"), 400, -999_000),
             (OpError::Internal(anyhow::anyhow!("boom")), 500, -154_000),

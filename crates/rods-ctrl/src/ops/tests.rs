@@ -760,3 +760,89 @@ async fn truncate_and_checksum(pool: PgPool) {
     assert!(matches!(checksum(&internal, req(true, false)).await, Err(OpError::Mover(_))));
     assert!(matches!(checksum(&wire, ChecksumReq { path: p(&theirs), force: false, verify: false }).await, Err(OpError::Denied(_))));
 }
+
+// ---------------------------------------------------------------------------------------
+// acl::set
+// ---------------------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
+    use super::acl::{set, AclChange, SetAclReq};
+    use rods_core::PermissionLevel::{self, *};
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let admin = claims(&e, ADMIN).await;
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    let home = format!("/{ZONE}/home/{ALICE}/acl");
+    mkdir(&e, &alice, &format!("{home}/sub"), true).await.unwrap();
+    write_file(&e, &wire, &format!("{home}/f"), b"f").await;
+    write_file(&e, &wire, &format!("{home}/sub/g"), b"g").await;
+    let rows = |level: PermissionLevel| {
+        let pool = e.state.pool.clone();
+        let pid = admin.principal_id;
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM acls WHERE principal_id = $1 AND permission_level = $2")
+                .bind(pid)
+                .bind(level as i16)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    let grant = |path: &str, who: &str, level: PermissionLevel, recursive: bool| SetAclReq {
+        path: p(path),
+        change: AclChange::Level { principal: who.into(), level },
+        recursive,
+        access_level: level.canonical_name().into(),
+    };
+    let inherit = |path: &str, on: bool, recursive: bool| SetAclReq {
+        path: p(path),
+        change: AclChange::Inherit(on),
+        recursive,
+        access_level: if on { "inherit" } else { "noinherit" }.into(),
+    };
+
+    // Recursive: the collection, the one below and both objects; revoking removes them all.
+    set(&wire, grant(&home, ADMIN, ReadObject, true)).await.unwrap();
+    assert_eq!(rows(ReadObject).await, 4);
+    set(&wire, grant(&home, ADMIN, ModifyObject, true)).await.unwrap();
+    assert_eq!((rows(ReadObject).await, rows(ModifyObject).await), (0, 4));
+    set(&wire, grant(&home, ADMIN, Null, true)).await.unwrap();
+    assert_eq!(rows(ModifyObject).await, 0);
+    set(&wire, grant(&format!("{home}/f"), ADMIN, ReadObject, true)).await.unwrap();
+    assert_eq!(rows(ReadObject).await, 1);
+
+    // Principals: `name#zone` on the wire; the internal RPC takes any zone.
+    let other_zone = format!("{ADMIN}#elsewhere");
+    let r = set(&wire, grant(&home, &other_zone, ReadObject, false)).await.unwrap_err();
+    assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER);
+    set(&internal, grant(&home, &other_zone, ReadObject, false)).await.unwrap();
+    assert_eq!(rows(ReadObject).await, 2);
+    let r = set(&wire, grant(&home, "nobody", ReadObject, false)).await.unwrap_err();
+    assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER);
+
+    // Missing paths, someone else's target, inherit on an object.
+    assert!(matches!(set(&wire, grant(&format!("{home}/none"), ADMIN, ReadObject, false)).await, Err(OpError::NotFound(_))));
+    let theirs = format!("/{ZONE}/home/{ADMIN}");
+    assert!(matches!(set(&wire, grant(&theirs, ALICE, Own, false)).await, Err(OpError::Denied(_))));
+    assert!(matches!(set(&wire, inherit(&format!("{home}/f"), true, false)).await, Err(OpError::Invalid(_))));
+
+    // Something below that alice does not own: a recursive grant changes nothing, and only
+    // the internal RPC checks the collections below for a recursive inheritance change.
+    let admin_ctx = ctx(&e, &admin, &Profile::IRODS_WIRE);
+    mkdir(&e, &admin, &format!("{home}/sub/theirs"), false).await.unwrap();
+    write_file(&e, &admin_ctx, &format!("{home}/sub/h"), b"h").await;
+    assert!(matches!(set(&wire, grant(&home, ADMIN, CreateObject, true)).await, Err(OpError::Denied(_))));
+    assert_eq!(rows(CreateObject).await, 0);
+    assert!(matches!(set(&internal, inherit(&home, true, true)).await, Err(OpError::Denied(_))));
+    set(&wire, inherit(&home, true, true)).await.unwrap();
+    let flags: Vec<String> = sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE path LIKE $1 || '%' ORDER BY path")
+        .bind(&home)
+        .fetch_all(&e.state.pool)
+        .await
+        .unwrap();
+    assert_eq!(flags, ["1", "1", "1"]);
+    set(&wire, inherit(&home, false, false)).await.unwrap();
+}

@@ -67,13 +67,10 @@ async fn create_under_every_profile(pool: PgPool) {
 
         // Again with parents: fine everywhere.
         assert_eq!(create(&ctx, CreateReq { path: p(&leaf), parents: true }).await.unwrap(), id);
-        // Again without: an error only where the profile says so.
-        let again = create(&ctx, CreateReq { path: p(&leaf), parents: false }).await;
-        if prof.mkdir_existing_is_error {
-            assert!(matches!(again, Err(OpError::AlreadyExists(_))), "{}", prof.name);
-        } else {
-            assert_eq!(again.unwrap(), id, "{}", prof.name);
-        }
+        // Again without: CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, as in iRODS.
+        let again = create(&ctx, CreateReq { path: p(&leaf), parents: false }).await.unwrap_err();
+        assert!(matches!(again, OpError::AlreadyExists(_)), "{}", prof.name);
+        assert_eq!(again.irods_code(), crate::error::code::CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME);
     }
 }
 

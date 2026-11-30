@@ -82,9 +82,6 @@ pub(crate) struct Profile {
     pub inherit_acl: InheritAcl,
     /// Rename refuses an existing destination before touching the catalog.
     pub rename_checks_dst: bool,
-    /// Creating an existing collection without `parents` is `AlreadyExists` (iRODS:
-    /// `CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME`); otherwise it succeeds.
-    pub mkdir_existing_is_error: bool,
     pub trash_layout: TrashLayout,
     /// Moving a data object onto an existing collection moves it into that collection
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
@@ -108,7 +105,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
     };
@@ -128,7 +124,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
     };
@@ -148,7 +143,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
     };
@@ -315,7 +309,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);
         assert_ne!(h, w);

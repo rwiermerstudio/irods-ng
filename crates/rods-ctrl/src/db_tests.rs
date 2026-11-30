@@ -228,6 +228,23 @@ async fn http_create_and_list_collection(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = false)]
+async fn http_list_collection_shows_each_objects_replicas(pool: PgPool) {
+    let e = env(pool).await;
+    register(&e, &format!("{HOME}/seed.txt")).await;
+    mkdir(&e, &format!("{HOME}/l")).await;
+    for name in ["x", "y"] {
+        http_put(&e, &format!("{HOME}/l/{name}"), name.as_bytes(), false).await.expect("upload");
+    }
+    let list = list_collection(State(e.state.clone()), e.admin.clone(), Query(PathQuery { path: format!("{HOME}/l") }))
+        .await
+        .unwrap()
+        .0;
+    let got: Vec<(String, Vec<i64>)> =
+        list.objects.iter().map(|o| (o.name.clone(), o.replicas.iter().map(|r| r.size_bytes).collect())).collect();
+    assert_eq!(got, vec![("x".into(), vec![1]), ("y".into(), vec![1])]);
+}
+
+#[sqlx::test(migrations = false)]
 async fn http_public_body_limit(pool: PgPool) {
     let e = env(pool).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

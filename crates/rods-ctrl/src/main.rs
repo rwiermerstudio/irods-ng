@@ -566,6 +566,7 @@ async fn main() -> Result<()> {
             }
 
             delay::spawn_delay_server(state.clone());
+            spawn_outbox_pruner(state.clone(), tuning.outbox_retention_hours);
 
             let app = http::router(state);
 
@@ -578,4 +579,34 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Every ten minutes, drop `outbox_events` rows older than the retention (in batches, so a
+/// large backlog does not hold one long transaction). Nothing consumes the outbox yet.
+fn spawn_outbox_pruner(state: AppState, retention_hours: u64) {
+    const BATCH: i64 = 10_000;
+    if retention_hours == 0 {
+        return;
+    }
+    let older_than = i64::try_from(retention_hours.saturating_mul(3600)).unwrap_or(i64::MAX);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
+        loop {
+            tick.tick().await;
+            loop {
+                let pruned = match state.pool.acquire().await {
+                    Ok(mut c) => catalog::prune_outbox(&mut c, older_than, BATCH).await.map_err(anyhow::Error::from),
+                    Err(e) => Err(e.into()),
+                };
+                match pruned {
+                    Ok(n) if n as i64 == BATCH => continue,
+                    Ok(_) => break,
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "outbox prune failed");
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }

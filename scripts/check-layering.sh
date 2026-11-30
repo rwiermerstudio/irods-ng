@@ -22,7 +22,6 @@ SQL_ALLOWED=(
   delay.rs
   genquery1.rs
   http/avus.rs
-  http/collections.rs
   http/mod.rs
   http/objects.rs
   http/users.rs

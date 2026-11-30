@@ -190,3 +190,22 @@ async fn resolve_prefers_collections(pool: PgPool) {
     ));
     assert!(super::resolve::require(&mut c, &p("/x")).await.is_err());
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn prune_outbox_drops_old_rows_only(pool: PgPool) {
+    let mut c = pool.acquire().await.unwrap();
+    for age in ["10 days", "9 days", "1 hour"] {
+        sqlx::query(&format!(
+            "INSERT INTO outbox_events (topic, payload, created_at) VALUES ('t', '{{}}', NOW() - INTERVAL '{age}')"
+        ))
+        .execute(&mut *c)
+        .await
+        .unwrap();
+    }
+    let week = 7 * 24 * 3600;
+    assert_eq!(super::prune_outbox(&mut c, week, 1).await.unwrap(), 1, "batch of one");
+    assert_eq!(super::prune_outbox(&mut c, week, 10).await.unwrap(), 1);
+    assert_eq!(super::prune_outbox(&mut c, week, 10).await.unwrap(), 0);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events").fetch_one(&mut *c).await.unwrap();
+    assert_eq!(left, 1);
+}

@@ -28,5 +28,6 @@ the service layer (`ops/`) and a non-Yoda case turns out to be unimplemented.
   reads and stat: it grants access itself after an op says `Denied`. `OpCtx::ticket` is
   carried but no op reads it, so HTTP and rules cannot use tickets.
 - **Outbox.** Every put, replication and trim writes an `outbox_events` row on all
-  three front ends, but nothing publishes or prunes them yet, so the table only grows.
-  A deployment that wants change events (or a bounded table) needs a consumer.
+  three front ends, but nothing publishes them yet. Rows older than
+  `RODS_OUTBOX_RETENTION_HOURS` (default 168, `0` keeps them) are pruned every ten
+  minutes. A deployment that wants change events needs a consumer.

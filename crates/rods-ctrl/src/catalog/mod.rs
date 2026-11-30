@@ -13,6 +13,7 @@
 pub(crate) mod acls;
 pub(crate) mod avus;
 pub(crate) mod collections;
+pub(crate) mod listing;
 pub(crate) mod objects;
 pub(crate) mod principals;
 pub(crate) mod replicas;
@@ -34,4 +35,20 @@ pub(crate) async fn outbox(c: &mut sqlx::PgConnection, topic: &str, payload: ser
         .execute(c)
         .await?;
     Ok(())
+}
+
+/// Delete up to `batch` outbox rows older than `older_than_secs`, oldest first; returns how
+/// many went. Nothing publishes the outbox yet, so age is the only test.
+pub(crate) async fn prune_outbox(c: &mut sqlx::PgConnection, older_than_secs: i64, batch: i64) -> Result<u64, crate::error::OpError> {
+    Ok(sqlx::query(
+        "DELETE FROM outbox_events WHERE event_id IN ( \
+             SELECT event_id FROM outbox_events \
+             WHERE created_at < NOW() - make_interval(secs => $1::double precision) \
+             ORDER BY event_id LIMIT $2)",
+    )
+    .bind(older_than_secs)
+    .bind(batch)
+    .execute(c)
+    .await?
+    .rows_affected())
 }

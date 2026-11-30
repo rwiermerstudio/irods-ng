@@ -734,12 +734,16 @@ async fn stat_collections_and_objects(pool: PgPool) {
     let stale = super::stat::stat(&wire, &p(&path)).await.unwrap();
     assert_eq!((stale.row.size, stale.row.checksum.as_str()), (0, ""));
 
-    // Someone else's object: Denied on the wire, visible to msiObjStat.
+    // Someone else's object is Denied under every profile (msiObjStat too, as in iRODS);
+    // lookup still finds it, and an admin sees it.
     let theirs = format!("/{ZONE}/home/{ADMIN}/t.txt");
     write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
-    assert!(matches!(super::stat::stat(&wire, &p(&theirs)).await, Err(OpError::Denied(_))));
+    for prof in PROFILES {
+        let r = super::stat::stat(&ctx(&e, &alice, prof), &p(&theirs)).await;
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+    }
     assert!(super::stat::lookup(&wire, &p(&theirs)).await.unwrap().is_some());
-    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    let internal = ctx(&e, &admin, &Profile::INTERNAL);
     assert_eq!(super::stat::stat(&internal, &p(&theirs)).await.unwrap().row.size, 1);
 }
 

@@ -143,8 +143,6 @@ pub(crate) struct Profile {
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
     pub copy_post_pep: CopyPostPep,
-    /// A stat needs `ReadMetadata` on its target (msiObjStat runs without the check).
-    pub stat_checks_acl: bool,
     /// How an ACL change finds its principal.
     pub principal_zone: PrincipalZone,
     /// A recursive `inherit`/`noinherit` needs `own` on every collection below too.
@@ -178,7 +176,6 @@ impl Profile {
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
         copy_post_pep: CopyPostPep::ResourceModified,
-        stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
         inherit_checks_subtree: false,
         avu_post_pep: false,
@@ -208,7 +205,6 @@ impl Profile {
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
         copy_post_pep: CopyPostPep::AcPostProcForCopy,
-        stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
         inherit_checks_subtree: false,
         avu_post_pep: true,
@@ -238,7 +234,6 @@ impl Profile {
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
         copy_post_pep: CopyPostPep::ResourceModified,
-        stat_checks_acl: false,
         principal_zone: PrincipalZone::Any,
         inherit_checks_subtree: true,
         avu_post_pep: false,
@@ -431,7 +426,6 @@ mod tests {
         );
         assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
         assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
-        assert!(h.stat_checks_acl && w.stat_checks_acl && !i.stat_checks_acl);
         assert_eq!((h.principal_zone, w.principal_zone, i.principal_zone), (PrincipalZone::Given, PrincipalZone::Given, PrincipalZone::Any));
         assert!(!h.inherit_checks_subtree && !w.inherit_checks_subtree && i.inherit_checks_subtree);
         assert!(!h.avu_post_pep && w.avu_post_pep && !i.avu_post_pep);

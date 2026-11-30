@@ -239,7 +239,8 @@ pub(crate) struct ReadRow {
 const READ_COLS: &str = "r.replica_id, r.physical_path, res.mover_url, r.size_bytes, r.checksum, \
                          irods_checksum(r.checksum) AS irods_checksum";
 
-/// The object's first replica, a good one if there is one, whatever its resource's status.
+/// The object's first replica, a good one if there is one, whatever its resource's status
+/// (what a truncate changes).
 pub(crate) async fn first_for_read(c: &mut PgConnection, object_id: Uuid) -> Result<Option<ReadRow>, OpError> {
     Ok(sqlx::query_as(&format!(
         "SELECT {READ_COLS} FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \

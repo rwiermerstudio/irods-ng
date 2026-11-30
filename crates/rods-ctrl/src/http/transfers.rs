@@ -124,7 +124,8 @@ pub(crate) async fn initiate_download(
     Ok(Json(InitiateDownloadResponse {
         replica_id: h.replica.replica_id,
         size_bytes: h.size,
-        sha256: h.checksum,
+        // The API promises hex sha256; the catalog holds the iRODS form.
+        sha256: h.checksum.as_deref().and_then(crate::mover::sha256_hex_from_catalog),
         mover_url: h.replica.mover_url,
         ticket,
     }))

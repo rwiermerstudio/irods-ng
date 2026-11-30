@@ -54,15 +54,6 @@ pub(crate) enum TrashLayout {
     Flat,
 }
 
-/// How a replica checksum is written to the catalog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ChecksumForm {
-    /// Lowercase hex sha256.
-    Hex,
-    /// iRODS `sha2:<base64>`.
-    Irods,
-}
-
 /// Which replica a reader (and the source of a copy) gets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadPick {
@@ -109,7 +100,6 @@ pub(crate) struct Profile {
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
     /// the destination name.
     pub rename_into_existing_coll: bool,
-    pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
 }
 
@@ -132,7 +122,6 @@ impl Profile {
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
-        checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
     };
 
@@ -154,7 +143,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
 
@@ -176,7 +164,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
 }
@@ -342,10 +329,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert_eq!(
-            (h.checksum_form, w.checksum_form, i.checksum_form),
-            (ChecksumForm::Hex, ChecksumForm::Irods, ChecksumForm::Irods)
-        );
         assert_eq!(
             (h.read_pick, w.read_pick, i.read_pick),
             (ReadPick::GoodOnUp, ReadPick::FirstPreferGood, ReadPick::FirstPreferGood)

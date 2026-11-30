@@ -1488,3 +1488,16 @@ async fn every_profile_resolves_a_new_replica_through_the_resource_hierarchy(poo
         assert_eq!(r.irods_code(), crate::error::code::SYS_RESC_DOES_NOT_EXIST, "{}", prof.name);
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_stores_the_irods_checksum_form(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        let h = write_file(&e, &ctx(&e, &alice, prof), &format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name), b"sum").await;
+        let (_, _, sum, _) = replica_row(&e, h.replica.replica_id).await;
+        let want = crate::mover::sha2_irods_from_hex(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"sum")));
+        assert_eq!(sum.as_deref(), Some(want.as_str()), "{}", prof.name);
+    }
+}

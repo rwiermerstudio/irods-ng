@@ -1097,9 +1097,10 @@ async fn http_upload_new_and_overwrite(pool: PgPool) {
             .fetch_one(&e.state.pool)
             .await
             .unwrap();
-    // The HTTP API stores hex checksums (Profile::HTTP) and, like the wire, physical paths
-    // without the zone.
-    assert_eq!(checksum.unwrap(), hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"hello")));
+    // The HTTP API stores iRODS-form checksums and physical paths without the zone, like
+    // the wire.
+    let hex = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"hello"));
+    assert_eq!(checksum.unwrap(), crate::mover::sha2_irods_from_hex(&hex));
     assert_eq!(physical, format!("{}/up.txt", HOME.trim_start_matches(&format!("/{ZONE}/"))));
     assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Good)]);
     let outbox: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox_events WHERE topic = 'object.put'")

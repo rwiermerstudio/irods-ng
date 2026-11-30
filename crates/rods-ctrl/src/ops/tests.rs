@@ -434,6 +434,7 @@ async fn add_resource(e: &Env, name: &str) {
     .execute(&e.state.pool)
     .await
     .unwrap();
+    e.state.resc_cache.invalidate().await;
 }
 
 fn wreq(path: &str, truncate: bool, parents: bool) -> WriteReq {
@@ -1139,7 +1140,7 @@ async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool:
         add_child(&actx, "fanRepl", leaf).await.unwrap();
     }
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES.into_iter().filter(|p| p.fanout) {
+    for prof in PROFILES {
         let ctx = ctx(&e, &alice, prof);
         let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
         // A new object, then an overwrite: both end with a good, current replica on each leaf.

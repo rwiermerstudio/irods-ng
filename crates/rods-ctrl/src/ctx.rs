@@ -136,8 +136,6 @@ pub(crate) struct Profile {
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
     /// the destination name.
     pub rename_into_existing_coll: bool,
-    /// A finished write fires `acPostProcForPut` before `pep_resource_modified_post`.
-    pub put_post_pep: bool,
     pub pep_resc_name: PepRescName,
     pub leaf: LeafPick,
     pub checksum_form: ChecksumForm,
@@ -164,7 +162,6 @@ impl Profile {
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
-        put_post_pep: false,
         pep_resc_name: PepRescName::Actual,
         leaf: LeafPick::Hierarchy,
         checksum_form: ChecksumForm::Hex,
@@ -190,7 +187,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        put_post_pep: true,
         pep_resc_name: PepRescName::Requested,
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
@@ -216,7 +212,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        put_post_pep: false,
         pep_resc_name: PepRescName::Actual,
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
@@ -386,7 +381,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert!(!h.put_post_pep && w.put_post_pep && !i.put_post_pep);
         assert_eq!(
             (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),
             (PepRescName::Actual, PepRescName::Requested, PepRescName::Actual)

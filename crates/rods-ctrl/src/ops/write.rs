@@ -335,7 +335,7 @@ pub(crate) async fn commit(
             .await;
         }
         _ => {
-            if h.purpose == Purpose::Write && ctx.profile.put_post_pep {
+            if h.purpose == Purpose::Write {
                 ctx.post(PepId::AcPostProcForPut, fill).await;
             }
             // iRODS fires pep_resource_modified_post for every finished write, rule writes

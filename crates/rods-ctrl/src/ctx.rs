@@ -213,7 +213,7 @@ impl Profile {
         new_replica: ReplicaStatus::Good,
         copy_replica: ReplicaStatus::Intermediate,
         physical_path: PhysPath::WithoutZone,
-        inherit_acl: InheritAcl::Always,
+        inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
@@ -433,7 +433,7 @@ mod tests {
         assert_eq!(w.new_replica, ReplicaStatus::Good);
         assert_eq!(w.copy_replica, ReplicaStatus::Intermediate);
         assert_eq!(h.physical_path, PhysPath::WithZone);
-        assert_eq!(w.inherit_acl, InheritAcl::Always);
+        assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
         assert!(!h.put_post_pep && w.put_post_pep && !i.put_post_pep);
         assert_eq!(

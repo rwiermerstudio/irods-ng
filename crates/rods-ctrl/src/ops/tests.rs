@@ -515,8 +515,8 @@ async fn write_permissions_inheritance_and_failed_create(pool: PgPool) {
     let theirs = begin(&ctx(&e, &admin, &Profile::IRODS_WIRE), wreq(&format!("{admin_home}/y"), true, false)).await.unwrap();
     assert!(matches!(begin(&wire, wreq(theirs.path.as_str(), false, false)).await, Err(OpError::Denied(_))));
 
-    // The wire copies every collection ACL to a new object; the internal RPC only with the
-    // inheritance flag.
+    // A new object takes the collection's ACLs only when its inheritance flag is set, as in
+    // iRODS.
     let home = format!("/{ZONE}/home/{ALICE}");
     let home_id = collections::find_id(&mut e.state.pool.acquire().await.unwrap(), &p(&home)).await.unwrap().unwrap();
     sqlx::query("INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('collection', $1, $2, $3)")
@@ -539,7 +539,15 @@ async fn write_permissions_inheritance_and_failed_create(pool: PgPool) {
     };
     let w = begin(&wire, wreq(&format!("{home}/wire.txt"), true, false)).await.unwrap();
     let i = begin(&internal, wreq(&format!("{home}/internal.txt"), true, false)).await.unwrap();
-    assert_eq!((acl_count(w.object_id).await, acl_count(i.object_id).await), (1, 0));
+    assert_eq!((acl_count(w.object_id).await, acl_count(i.object_id).await), (0, 0));
+    sqlx::query("UPDATE collections SET coll_inheritance = '1' WHERE collection_id = $1")
+        .bind(home_id)
+        .execute(&e.state.pool)
+        .await
+        .unwrap();
+    let w = begin(&wire, wreq(&format!("{home}/wire2.txt"), true, false)).await.unwrap();
+    let i = begin(&internal, wreq(&format!("{home}/internal2.txt"), true, false)).await.unwrap();
+    assert_eq!((acl_count(w.object_id).await, acl_count(i.object_id).await), (1, 1));
 
     // A new file the mover cannot create leaves nothing behind.
     e.mover.fail_next("truncate");

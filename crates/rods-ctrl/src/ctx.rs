@@ -91,15 +91,6 @@ pub(crate) enum ReadPick {
     GoodOnUp,
 }
 
-/// The post-PEP a finished copy fires.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CopyPostPep {
-    /// `acPostProcForCopy` (destination path and size only).
-    AcPostProcForCopy,
-    /// `pep_resource_modified_post`, as for any write.
-    ResourceModified,
-}
-
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -140,7 +131,6 @@ pub(crate) struct Profile {
     pub leaf: LeafPick,
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
-    pub copy_post_pep: CopyPostPep,
 }
 
 impl Profile {
@@ -166,7 +156,6 @@ impl Profile {
         leaf: LeafPick::Hierarchy,
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
-        copy_post_pep: CopyPostPep::ResourceModified,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -191,7 +180,6 @@ impl Profile {
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
-        copy_post_pep: CopyPostPep::AcPostProcForCopy,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -216,7 +204,6 @@ impl Profile {
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
-        copy_post_pep: CopyPostPep::ResourceModified,
     };
 }
 
@@ -394,8 +381,6 @@ mod tests {
             (h.read_pick, w.read_pick, i.read_pick),
             (ReadPick::GoodOnUp, ReadPick::FirstPreferGood, ReadPick::FirstPreferGood)
         );
-        assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
-        assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

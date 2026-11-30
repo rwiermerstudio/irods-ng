@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, CopyPostPep, LeafPick, OpCtx, PepRescName, PhysPath};
+use crate::ctx::{ChecksumForm, LeafPick, OpCtx, PepRescName, PhysPath};
 use crate::error::OpError;
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
@@ -23,7 +23,7 @@ pub(crate) enum Purpose {
     /// A client or a rule sends it.
     Write,
     /// `ops::copy` streams it from another replica with `Mover::copy`, which prepares the
-    /// file itself. A new replica gets `Profile::copy_replica` and the copy's post-PEP.
+    /// file itself. A new replica gets `Profile::copy_replica`, and `acPostProcForCopy` fires.
     Copy,
 }
 
@@ -326,24 +326,15 @@ pub(crate) async fn commit(
         p.resc_name = h.pep_resc_name.clone();
         p.data_size = written.bytes as i64;
     };
-    match (h.purpose, ctx.profile.copy_post_pep) {
-        (Purpose::Copy, CopyPostPep::AcPostProcForCopy) => {
-            ctx.post(PepId::AcPostProcForCopy, |p| {
-                p.obj_path = h.path.to_string();
-                p.data_size = written.bytes as i64;
-            })
-            .await;
-        }
-        _ => {
-            if h.purpose == Purpose::Write {
-                ctx.post(PepId::AcPostProcForPut, fill).await;
-            }
-            // iRODS fires pep_resource_modified_post for every finished write, rule writes
-            // included (Yoda ingests yoda-metadata.json and schedules revisions there). It
-            // completes before the write returns.
-            ctx.post(PepId::ResourceModifiedPost, fill).await;
-        }
+    // As in iRODS: `acPostProcForPut` after a write, `acPostProcForCopy` after a copy, then
+    // `pep_resource_modified_post` for every finished write, rule writes included (Yoda
+    // ingests yoda-metadata.json and schedules revisions there). They complete before the
+    // write returns.
+    match h.purpose {
+        Purpose::Write => ctx.post(PepId::AcPostProcForPut, fill).await,
+        Purpose::Copy => ctx.post(PepId::AcPostProcForCopy, fill).await,
     }
+    ctx.post(PepId::ResourceModifiedPost, fill).await;
 
     if ctx.profile.fanout {
         // Synchronous replication when the replica's leaf sits under a `replication` resource.

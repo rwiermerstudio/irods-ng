@@ -1414,3 +1414,31 @@ async fn every_profile_fires_the_put_post_pep_before_resource_modified(pool: PgP
         );
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_fires_the_copy_post_pep_before_resource_modified(pool: PgPool) {
+    use crate::pep::PepId;
+    let mut e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let src = format!("/{ZONE}/home/{ALICE}/src.txt");
+    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &src, b"copy").await;
+    let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForCopy, PepId::ResourceModifiedPost]).await;
+    for prof in PROFILES {
+        let dst = format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name);
+        copy(&ctx(&e, &alice, prof), creq(&src, &dst)).await.unwrap();
+        let seen: Vec<(String, String, i64)> = engine
+            .take()
+            .iter()
+            .map(|c| {
+                (c["pep"].as_str().unwrap().to_string(), c["obj_path"].as_str().unwrap().to_string(), c["data_size"].as_i64().unwrap())
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [("acPostProcForCopy".to_string(), dst.clone(), 4), ("pep_resource_modified_post".to_string(), dst.clone(), 4)],
+            "{}",
+            prof.name
+        );
+    }
+}

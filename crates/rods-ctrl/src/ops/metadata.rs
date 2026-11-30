@@ -76,10 +76,11 @@ pub(crate) struct ApplyReq {
 /// users and resources are rodsadmin-only. After the commit, AVU observers hear which
 /// attributes changed.
 pub(crate) async fn apply(ctx: &OpCtx<'_>, req: ApplyReq) -> Result<(), OpError> {
+    let names = if req.pep.option.is_empty() { pep_names(ctx, &req).await? } else { req.pep };
     let fill = |p: &mut crate::pep::PepContext| {
-        p.option = req.pep.option.clone();
-        p.target_type = req.pep.target_type.clone();
-        p.obj_path = req.pep.target.clone();
+        p.option = names.option.clone();
+        p.target_type = names.target_type.clone();
+        p.obj_path = names.target.clone();
         if let Some(op) = req.ops.first() {
             let (v, u) = match op {
                 AvuOp::Add { value, unit, .. } | AvuOp::Set { value, unit, .. } | AvuOp::Modify { value, unit, .. } => {
@@ -126,10 +127,32 @@ pub(crate) async fn apply(ctx: &OpCtx<'_>, req: ApplyReq) -> Result<(), OpError>
 
     let attrs: Vec<&str> = req.ops.iter().flat_map(AvuOp::attrs).collect();
     ctx.state.pep.avus_changed(&ctx.state.pool, &attrs).await;
-    if ctx.profile.avu_post_pep {
-        ctx.post(PepId::AcPostProcForModifyAVUMetadata, fill).await;
-    }
+    ctx.post(PepId::AcPostProcForModifyAVUMetadata, fill).await;
     Ok(())
+}
+
+/// The `imeta` names of a request that came without them (HTTP, the internal RPC), so that
+/// the AVU PEPs see what iRODS would pass: `add`/`set`/`rm`/`mod`, `-d`/`-C`/`-u`/`-R`.
+async fn pep_names(ctx: &OpCtx<'_>, req: &ApplyReq) -> Result<AvuPepNames, OpError> {
+    let option = match req.ops.first() {
+        Some(AvuOp::Add { .. }) | None => "add",
+        Some(AvuOp::Set { .. }) => "set",
+        Some(AvuOp::Remove { like: false, .. }) => "rm",
+        Some(AvuOp::Remove { like: true, .. }) => "rmw",
+        Some(AvuOp::Modify { .. }) => "mod",
+    };
+    let (target_type, target) = match &req.target {
+        AvuTarget::Object(p) => ("-d", p.to_string()),
+        AvuTarget::Collection(p) => ("-C", p.to_string()),
+        AvuTarget::Path(p) => {
+            let mut c = ctx.state.pool.acquire().await?;
+            let coll = collections::find_id(&mut c, p).await?.is_some();
+            (if coll { "-C" } else { "-d" }, p.to_string())
+        }
+        AvuTarget::Principal { name, .. } => ("-u", name.clone()),
+        AvuTarget::Resource(name) => ("-R", name.clone()),
+    };
+    Ok(AvuPepNames { option: option.into(), target_type: target_type.into(), target })
 }
 
 async fn resolve(c: &mut sqlx::PgConnection, t: &AvuTarget) -> Result<Option<(&'static str, Uuid)>, OpError> {

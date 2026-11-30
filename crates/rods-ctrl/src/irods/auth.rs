@@ -224,14 +224,7 @@ pub(super) async fn handle_auth_plugin_json(
 
         if let Some(password) = supplied_pw {
             if !state.auth.verify_password(&principal, password) {
-                write_api_err(
-                    stream,
-                    conn,
-                    CAT_INVALID_AUTHENTICATION,
-                    "pam_interactive authentication failed",
-                )
-                .await?;
-                return Ok(());
+                return Err(IrodsError::new(CAT_INVALID_AUTHENTICATION, "pam_interactive authentication failed").into());
             }
             conn.pam_authenticated = true;
             conn.auth_passwords.push(password.to_string());

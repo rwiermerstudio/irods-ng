@@ -10,6 +10,7 @@ mod fd_info;
 mod fd_io;
 mod misc;
 mod obf;
+mod packed;
 mod query;
 mod replica;
 mod specific_query;

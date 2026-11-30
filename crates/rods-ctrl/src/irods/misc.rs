@@ -92,7 +92,7 @@ pub(super) async fn handle_touch(
     let secs = if let Some(r) = opts["reference"].as_str().filter(|s| !s.is_empty()) {
         match resolve(state, r).await? {
             Some((k, id)) => mtime_of(state, k, id).await?,
-            None => return write_api_err(stream, conn, USER_FILE_DOES_NOT_EXIST, "reference does not exist").await,
+            None => return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "reference does not exist").into()),
         }
     } else {
         opts["seconds_since_epoch"].as_i64().unwrap_or_else(|| chrono::Utc::now().timestamp())
@@ -110,17 +110,14 @@ pub(super) async fn handle_touch(
             if let Some(r) = opts["leaf_resource_name"].as_str().filter(|s| !s.is_empty()) {
                 kvp.insert("destRescName".to_string(), r.to_string());
             }
-            let fd = match super::data_obj::open_data_obj(state, conn, true, &path, O_WRONLY_CREAT_TRUNC, &kvp).await? {
-                Ok(fd) => fd,
-                Err((code, msg)) => return write_api_err(stream, conn, code, &msg).await,
-            };
+            let fd = super::data_obj::open_data_obj(state, conn, true, &path, O_WRONLY_CREAT_TRUNC, &kvp).await?;
             let status = super::data_obj::close_data_obj(state, conn, fd).await?;
             if status < 0 {
                 return Err(IrodsError::new(status, "create failed").into());
             }
             match resolve(state, &path).await? {
                 Some(t) => t,
-                None => return write_api_err(stream, conn, SYS_INTERNAL_ERR, "created object vanished").await,
+                None => return Err(IrodsError::new(SYS_INTERNAL_ERR, "created object vanished").into()),
             }
         }
     };
@@ -317,7 +314,7 @@ pub(super) async fn handle_genquery2(
         }
         Err(e) => {
             let code = if e.0 == axum::http::StatusCode::BAD_REQUEST { CAT_INVALID_ARGUMENT } else { SYS_INTERNAL_ERR };
-            write_api_err(stream, conn, code, &e.1).await
+            Err(IrodsError::new(code, e.1).into())
         }
     }
 }

@@ -265,14 +265,3 @@ pub struct OpenedDataObjInp {
     pub bytes_written: i64,
 }
 
-pub fn parse_opened_data_obj_inp_native(data: &[u8]) -> OpenedDataObjInp {
-    let mut r = NativeReader::new(data);
-    OpenedDataObjInp {
-        l1desc_inx: r.get_i32().unwrap_or(-1),
-        len: r.get_i32().unwrap_or(0),
-        whence: r.get_i32().unwrap_or(0),
-        opr_type: r.get_i32().unwrap_or(0),
-        offset: r.get_i64().unwrap_or(0),
-        bytes_written: r.get_i64().unwrap_or(0),
-    }
-}

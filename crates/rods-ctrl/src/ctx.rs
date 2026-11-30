@@ -162,6 +162,8 @@ pub(crate) struct Profile {
     pub principal_zone: PrincipalZone,
     /// A recursive `inherit`/`noinherit` needs `own` on every collection below too.
     pub inherit_checks_subtree: bool,
+    /// `metadata::apply` fires `acPostProcForModifyAVUMetadata` (only `imeta` does today).
+    pub avu_post_pep: bool,
 }
 
 impl Profile {
@@ -194,6 +196,7 @@ impl Profile {
         stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
         inherit_checks_subtree: false,
+        avu_post_pep: false,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -225,6 +228,7 @@ impl Profile {
         stat_checks_acl: true,
         principal_zone: PrincipalZone::Given,
         inherit_checks_subtree: false,
+        avu_post_pep: true,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -256,6 +260,7 @@ impl Profile {
         stat_checks_acl: false,
         principal_zone: PrincipalZone::Any,
         inherit_checks_subtree: true,
+        avu_post_pep: false,
     };
 }
 
@@ -449,6 +454,7 @@ mod tests {
         assert!(h.stat_checks_acl && w.stat_checks_acl && !i.stat_checks_acl);
         assert_eq!((h.principal_zone, w.principal_zone, i.principal_zone), (PrincipalZone::Given, PrincipalZone::Given, PrincipalZone::Any));
         assert!(!h.inherit_checks_subtree && !w.inherit_checks_subtree && i.inherit_checks_subtree);
+        assert!(!h.avu_post_pep && w.avu_post_pep && !i.avu_post_pep);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

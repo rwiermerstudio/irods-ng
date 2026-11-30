@@ -846,3 +846,82 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
     assert_eq!(flags, ["1", "1", "1"]);
     set(&wire, inherit(&home, false, false)).await.unwrap();
 }
+
+// ---------------------------------------------------------------------------------------
+// metadata::apply
+// ---------------------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
+    use super::metadata::{apply, ApplyReq, AvuOp, AvuTarget};
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let admin = claims(&e, ADMIN).await;
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let obj = format!("{home}/m.txt");
+    write_file(&e, &wire, &obj, b"m").await;
+    let avus = |path: String| {
+        let pool = e.state.pool.clone();
+        async move {
+            let id = {
+                let mut c = pool.acquire().await.unwrap();
+                crate::catalog::resolve(&mut c, &p(&path)).await.unwrap().unwrap().id()
+            };
+            sqlx::query_as::<_, (String, String, String)>(
+                "SELECT attribute, value, unit FROM avus WHERE target_id = $1 ORDER BY attribute, value, unit",
+            )
+            .bind(id)
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let s = |v: &str| v.to_string();
+    let add = |a: &str, v: &str, u: &str| AvuOp::Add { attr: s(a), value: s(v), unit: s(u) };
+    let req = |target: AvuTarget, ops: Vec<AvuOp>| ApplyReq { target, ops, pep: Default::default() };
+    let on_obj = || AvuTarget::Object(p(&obj));
+
+    apply(&wire, req(on_obj(), vec![add("a", "1", ""), add("a", "2", "u"), add("b", "x", ""), add("a", "1", "")])).await.unwrap();
+    assert_eq!(avus(obj.clone()).await.len(), 3, "an identical AVU is added once");
+    apply(&wire, req(on_obj(), vec![AvuOp::Set { attr: s("a"), value: s("9"), unit: s("") }])).await.unwrap();
+    assert_eq!(avus(obj.clone()).await, [(s("a"), s("9"), s("")), (s("b"), s("x"), s(""))]);
+    let modify = |v: &str| AvuOp::Modify { attr: s("a"), value: s(v), unit: s(""), new: (s("c"), s("9"), s("")) };
+    apply(&wire, req(on_obj(), vec![modify("9")])).await.unwrap();
+    let none = apply(&wire, req(on_obj(), vec![modify("9")])).await.unwrap_err();
+    assert_eq!(none.irods_code(), crate::error::code::CAT_SUCCESS_BUT_WITH_NO_INFO);
+    let rm = |a: &str, v: Option<&str>, like| AvuOp::Remove { attr: s(a), value: v.map(s), unit: None, like };
+    apply(&wire, req(on_obj(), vec![rm("_", Some("%"), true)])).await.unwrap();
+    assert!(avus(obj.clone()).await.is_empty(), "rmw takes LIKE patterns");
+
+    // A failing op rolls back the ones before it.
+    let r = apply(&wire, req(on_obj(), vec![add("kept", "no", ""), modify("absent")])).await;
+    assert!(r.is_err());
+    assert!(avus(obj.clone()).await.is_empty());
+
+    // Path targets, missing targets; users and resources are rodsadmin-only.
+    apply(&wire, req(AvuTarget::Path(p(&home)), vec![add("k", "v", "")])).await.unwrap();
+    assert_eq!(avus(home.clone()).await.len(), 1);
+    assert!(matches!(apply(&wire, req(AvuTarget::Object(p(&format!("{home}/none"))), vec![add("k", "v", "")])).await, Err(OpError::NotFound(_))));
+    let user = || AvuTarget::Principal { name: s(ALICE), zone: Some(s(ZONE)) };
+    assert!(matches!(apply(&wire, req(user(), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
+    apply(&ctx(&e, &admin, &Profile::HTTP), req(user(), vec![add("k", "v", "")])).await.unwrap();
+    let other_zone = AvuTarget::Principal { name: s(ALICE), zone: Some(s("elsewhere")) };
+    assert!(matches!(apply(&ctx(&e, &admin, &Profile::HTTP), req(other_zone, vec![add("k", "v", "")])).await, Err(OpError::NotFound(_))));
+    assert!(matches!(apply(&wire, req(AvuTarget::Resource(s("aResc")), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
+
+    // Someone else's object: no metadata permission.
+    let theirs = format!("/{ZONE}/home/{ADMIN}/m.txt");
+    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"m").await;
+    assert!(matches!(apply(&wire, req(AvuTarget::Object(p(&theirs)), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
+
+    // Every front end keeps the org_lock cache current.
+    let locked = format!("{home}/locked");
+    mkdir(&e, &alice, &locked, false).await.unwrap();
+    let lock = |ops| req(AvuTarget::Collection(p(&locked)), ops);
+    apply(&ctx(&e, &alice, &Profile::HTTP), lock(vec![add("org_lock", &locked, "")])).await.unwrap();
+    assert!(e.state.pep.lock_cache.is_locked(&format!("{locked}/x")));
+    apply(&ctx(&e, &alice, &Profile::INTERNAL), lock(vec![rm("org_lock", None, false)])).await.unwrap();
+    assert!(!e.state.pep.lock_cache.is_locked(&locked));
+}

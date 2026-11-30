@@ -1329,35 +1329,42 @@ async fn add_avu(
     Json(req): Json<AvuMutationRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let target_id = resolve_avu_target(
-        &state.pool,
-        &req.target_kind,
-        &req.logical_path,
-        &claims.zone_name,
-    )
-    .await?;
-    check_avu_permission(
-        &state.pool,
-        &claims,
-        &req.target_kind,
-        target_id,
-        PermissionLevel::CreateMetadata,
-        false,
-    )
-    .await?;
-    sqlx::query(
-        "INSERT INTO avus (avu_id, target_kind, target_id, attribute, value, unit) \
-         VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-    )
-    .bind(Uuid::new_v4())
-    .bind(&req.target_kind)
-    .bind(target_id)
-    .bind(&req.avu.attribute)
-    .bind(&req.avu.value)
-    .bind(&req.avu.unit)
-    .execute(&state.pool)
-    .await?;
+    let a = req.avu;
+    let op = ops::metadata::AvuOp::Add { attr: a.attribute, value: a.value, unit: a.unit };
+    http_apply_metadata(&state, &claims, &req.target_kind, &req.logical_path, op).await?;
     Ok(StatusCode::CREATED)
+}
+
+/// `POST`/`DELETE /v1/avus`: `target_kind` is `object`, `collection`, `resource` or
+/// `principal` (`name` or `name#zone`).
+async fn http_apply_metadata(
+    state: &AppState,
+    claims: &SessionClaims,
+    target_kind: &str,
+    target: &str,
+    op: ops::metadata::AvuOp,
+) -> Result<(), ApiError> {
+    use ops::metadata::{ApplyReq, AvuTarget};
+    let target = match target_kind {
+        "collection" => AvuTarget::Collection(path::LogicalPath::parse(target)?),
+        "object" => AvuTarget::Object(path::LogicalPath::parse(target)?),
+        "resource" => AvuTarget::Resource(target.trim().to_string()),
+        "principal" => {
+            let (name, zone) = match target.split_once('#') {
+                Some((n, z)) if !n.is_empty() && !z.is_empty() => (n.trim(), z.trim()),
+                _ => (target.trim(), claims.zone_name.as_str()),
+            };
+            AvuTarget::Principal { name: name.to_string(), zone: Some(zone.to_string()) }
+        }
+        _ => {
+            return Err(ApiError(
+                StatusCode::BAD_REQUEST,
+                "target_kind must be object, collection, resource, or principal".into(),
+            ))
+        }
+    };
+    let ctx = ctx::OpCtx::from_http(state, claims);
+    Ok(ops::metadata::apply(&ctx, ApplyReq { target, ops: vec![op], pep: Default::default() }).await?)
 }
 
 #[derive(Deserialize)]
@@ -1413,33 +1420,9 @@ async fn delete_avu(
     Json(req): Json<AvuMutationRequest>,
 ) -> Result<StatusCode, ApiError> {
     let claims = authenticate(&headers, &state)?;
-    let target_id = resolve_avu_target(
-        &state.pool,
-        &req.target_kind,
-        &req.logical_path,
-        &claims.zone_name,
-    )
-    .await?;
-    check_avu_permission(
-        &state.pool,
-        &claims,
-        &req.target_kind,
-        target_id,
-        PermissionLevel::DeleteMetadata,
-        false,
-    )
-    .await?;
-    sqlx::query(
-        "DELETE FROM avus WHERE target_kind = $1 AND target_id = $2 \
-         AND attribute = $3 AND value = $4 AND unit = $5",
-    )
-    .bind(&req.target_kind)
-    .bind(target_id)
-    .bind(&req.avu.attribute)
-    .bind(&req.avu.value)
-    .bind(&req.avu.unit)
-    .execute(&state.pool)
-    .await?;
+    let a = req.avu;
+    let op = ops::metadata::AvuOp::Remove { attr: a.attribute, value: Some(a.value), unit: Some(a.unit), like: false };
+    http_apply_metadata(&state, &claims, &req.target_kind, &req.logical_path, op).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -479,3 +479,50 @@ pub(crate) async fn open_target(
     .fetch_optional(c)
     .await?)
 }
+
+/// Insert a `good` replica for a file already in the vault (`ireg`).
+pub(crate) async fn insert_registered(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource_id: Uuid,
+    replica_num: i32,
+    physical_path: &str,
+    size_bytes: i64,
+    checksum: Option<&str>,
+) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO replicas \
+         (replica_id, object_id, resource_id, replica_num, physical_path, size_bytes, checksum, status) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+    )
+    .bind(Uuid::new_v4())
+    .bind(object_id)
+    .bind(resource_id)
+    .bind(replica_num)
+    .bind(physical_path)
+    .bind(size_bytes)
+    .bind(checksum)
+    .bind(rods_core::ReplicaStatus::Good)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// The good replica to restore from archive: `(replica_id, physical_path, mover_url)` of
+/// the one on the resource `resource`, or else preferring S3.
+pub(crate) async fn restore_source(
+    c: &mut PgConnection,
+    object_id: Uuid,
+    resource: Option<&str>,
+) -> Result<Option<(Uuid, String, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_id, r.physical_path, res.mover_url \
+         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+         WHERE r.object_id = $1 AND r.status = 'good' AND ($2::text IS NULL OR res.name = $2) \
+         ORDER BY (res.kind = 's3') DESC, r.replica_num ASC LIMIT 1",
+    )
+    .bind(object_id)
+    .bind(resource)
+    .fetch_optional(c)
+    .await?)
+}

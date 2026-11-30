@@ -33,18 +33,24 @@ pub(crate) async fn zone_id(c: &mut PgConnection, name: &str) -> Result<Uuid, Op
         .await?)
 }
 
-/// Add a principal of `kind` (`user` or `group`); an existing one is left as it is.
-pub(crate) async fn insert(c: &mut PgConnection, zone_id: Uuid, name: &str, kind: &str) -> Result<(), OpError> {
-    sqlx::query(
+/// Add a principal of `kind` (`user`, `admin` or `group`); an existing one is left as it
+/// is. The new principal's id, or `None` if it existed.
+pub(crate) async fn insert(c: &mut PgConnection, zone_id: Uuid, name: &str, kind: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
         "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
-         VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING",
+         VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) ON CONFLICT DO NOTHING RETURNING principal_id",
     )
     .bind(Uuid::new_v4())
     .bind(zone_id)
     .bind(name)
     .bind(kind)
-    .execute(c)
-    .await?;
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Delete the principal `id`.
+pub(crate) async fn delete(c: &mut PgConnection, id: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM principals WHERE principal_id = $1").bind(id).execute(c).await?;
     Ok(())
 }
 

@@ -17,6 +17,7 @@ pub(crate) mod dynamic;
 pub(crate) mod listing;
 pub(crate) mod objects;
 pub(crate) mod principals;
+pub(crate) mod quotas;
 pub(crate) mod replicas;
 pub(crate) mod resources;
 pub(crate) mod resolve;

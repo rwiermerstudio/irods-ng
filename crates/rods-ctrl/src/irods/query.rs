@@ -4,7 +4,6 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use rods_core::sign_payload;
 use tracing::warn;
-use uuid::Uuid;
 
 use crate::genquery1::{self, GenQuery1Req};
 use crate::irods_native::{NativeBuf, NativeReader};
@@ -12,6 +11,7 @@ use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_inx_ival_pair, xml_inx_val_pair,
     xml_tag, IrodsStream,
 };
+use crate::catalog::{self, principals};
 use crate::{ops, AppState};
 use rods_core::PermissionLevel;
 
@@ -571,10 +571,8 @@ pub(super) async fn handle_general_admin(
     }
     let [action, target, a2, a3, a4, a5] = decode_general_admin_args(conn.native_prot, xml, raw);
 
-    let zone_id: Uuid = sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1 LIMIT 1")
-        .bind(&state.zone_name)
-        .fetch_one(&state.pool)
-        .await?;
+    let mut c = state.pool.acquire().await?;
+    let zone_id = principals::zone_id(&mut c, &state.zone_name).await.map_err(IrodsError::from)?;
 
     match (action.as_str(), target.as_str()) {
         ("add", "resource") => {
@@ -601,18 +599,7 @@ pub(super) async fn handle_general_admin(
                 _ => "user",
             };
             let uname = a2.split('#').next().unwrap_or(&a2);
-            let uid = Uuid::new_v4();
-            let inserted: Option<Uuid> = sqlx::query_scalar(
-                "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
-                 VALUES ($1, $2, $3, $4, nextval('rods_legacy_id_seq')) \
-                 ON CONFLICT DO NOTHING RETURNING principal_id",
-            )
-            .bind(uid)
-            .bind(zone_id)
-            .bind(uname)
-            .bind(kind)
-            .fetch_optional(&state.pool)
-            .await?;
+            let inserted = principals::insert(&mut c, zone_id, uname, kind).await.map_err(IrodsError::from)?;
             if kind != "group" {
                 if let Some(pid) = inserted {
                     crate::acl::ensure_home_collection(&state.pool, &state.zone_name, pid, uname)
@@ -650,56 +637,23 @@ pub(super) async fn handle_general_admin(
             ops::user::modify(&conn.op_ctx(state)?, &a2, &a3, &value).await.map_err(resc_err)?;
         }
         ("modify", "group") if a3 == "add" => {
-            let g: Option<Uuid> = sqlx::query_scalar(
-                "SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'",
-            )
-            .bind(&a2)
-            .fetch_optional(&state.pool)
-            .await?;
-            let u: Option<Uuid> =
-                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
-                    .bind(a4.split('#').next().unwrap_or(&a4))
-                    .fetch_optional(&state.pool)
-                    .await?;
+            let g = principals::find_group_id_any_zone(&mut c, &a2).await.map_err(IrodsError::from)?;
+            let u = principals::find_id_any_zone(&mut c, a4.split('#').next().unwrap_or(&a4)).await.map_err(IrodsError::from)?;
             if let (Some(gid), Some(uid)) = (g, u) {
-                sqlx::query(
-                    "INSERT INTO principal_memberships (group_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                )
-                .bind(gid)
-                .bind(uid)
-                .execute(&state.pool)
-                .await?;
+                principals::add_member(&mut c, gid, uid).await.map_err(IrodsError::from)?;
             }
         }
         ("modify", "group") if a3 == "remove" => {
-            let g: Option<Uuid> = sqlx::query_scalar(
-                "SELECT principal_id FROM principals WHERE name = $1 AND kind = 'group'",
-            )
-            .bind(&a2)
-            .fetch_optional(&state.pool)
-            .await?;
-            let u: Option<Uuid> =
-                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1")
-                    .bind(a4.split('#').next().unwrap_or(&a4))
-                    .fetch_optional(&state.pool)
-                    .await?;
+            let g = principals::find_group_id_any_zone(&mut c, &a2).await.map_err(IrodsError::from)?;
+            let u = principals::find_id_any_zone(&mut c, a4.split('#').next().unwrap_or(&a4)).await.map_err(IrodsError::from)?;
             if let (Some(gid), Some(uid)) = (g, u) {
-                sqlx::query(
-                    "DELETE FROM principal_memberships WHERE group_id = $1 AND member_id = $2",
-                )
-                .bind(gid)
-                .bind(uid)
-                .execute(&state.pool)
-                .await?;
+                principals::remove_member(&mut c, gid, uid).await.map_err(IrodsError::from)?;
             }
         }
         ("rm", "user") | ("rm", "group") => {
             // Like iRODS: the user's (empty) home and trash home go with the user.
             let uname = a2.split('#').next().unwrap_or(&a2).to_string();
-            let Some(pid) = sqlx::query_scalar::<_, Uuid>("SELECT principal_id FROM principals WHERE name = $1")
-                .bind(&uname)
-                .fetch_optional(&state.pool)
-                .await?
+            let Some(pid) = principals::find_id_any_zone(&mut c, &uname).await.map_err(IrodsError::from)?
             else {
                 return Err(IrodsError::new(CAT_INVALID_USER, "no such user").into());
             };
@@ -710,30 +664,13 @@ pub(super) async fn handle_general_admin(
             let mut tx = state.pool.begin().await?;
             let mut blocked = false;
             for h in &homes {
-                let nonempty = sqlx::query(
-                    "SELECT 1 FROM collections p WHERE p.path = $1 AND (\
-                       EXISTS (SELECT 1 FROM collections c WHERE c.parent_id = p.collection_id) OR \
-                       EXISTS (SELECT 1 FROM data_objects d WHERE d.collection_id = p.collection_id))",
-                )
-                .bind(h)
-                .fetch_optional(&mut *tx)
-                .await?
-                .is_some();
-                blocked |= nonempty;
-                sqlx::query("DELETE FROM collections WHERE path = $1 AND owner_id = $2")
-                    .bind(h)
-                    .bind(pid)
-                    .execute(&mut *tx)
-                    .await?;
+                blocked |= catalog::collections::occupied_at(&mut tx, h).await.map_err(IrodsError::from)?;
+                catalog::collections::delete_owned_at(&mut tx, h, pid).await.map_err(IrodsError::from)?;
             }
             let deleted = if blocked {
                 false
             } else {
-                sqlx::query("DELETE FROM principals WHERE principal_id = $1")
-                    .bind(pid)
-                    .execute(&mut *tx)
-                    .await
-                    .is_ok()
+                principals::delete(&mut tx, pid).await.is_ok()
             };
             if !deleted {
                 // Rolled back: the home is not empty, or the user still owns objects elsewhere.

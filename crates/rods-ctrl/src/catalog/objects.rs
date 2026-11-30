@@ -141,3 +141,81 @@ pub(crate) async fn lock(c: &mut PgConnection, id: Uuid) -> Result<bool, OpError
         .await?
         .is_some())
 }
+
+/// Set the modification time of the object and of its replica `replica` (all when `None`).
+pub(crate) async fn set_mtime(c: &mut PgConnection, id: Uuid, secs: i64, replica: Option<i64>) -> Result<(), OpError> {
+    sqlx::query("UPDATE data_objects SET modified_at = to_timestamp($1) WHERE object_id = $2")
+        .bind(secs as f64)
+        .bind(id)
+        .execute(&mut *c)
+        .await?;
+    sqlx::query(
+        "UPDATE replicas SET modified_at = to_timestamp($1) WHERE object_id = $2 AND ($3::int IS NULL OR replica_num = $3)",
+    )
+    .bind(secs as f64)
+    .bind(id)
+    .bind(replica.map(|r| r as i32))
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// The object's modification time in seconds since the epoch.
+pub(crate) async fn mtime(c: &mut PgConnection, id: Uuid) -> Result<i64, OpError> {
+    Ok(sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM data_objects WHERE object_id = $1")
+        .bind(id)
+        .fetch_one(c)
+        .await?)
+}
+
+/// A system attribute `imod` / `MOD_DATA_OBJ_META` may set.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum SysAttr {
+    /// `data_objects.data_type_name`.
+    DataType,
+    /// `data_objects.comment`.
+    Comment,
+    /// `replicas.expiry_ts`, on every replica.
+    Expiry,
+}
+
+/// Set `attr`; with `touch`, also the modification time of the rows it changes.
+pub(crate) async fn set_sys_attr(c: &mut PgConnection, id: Uuid, attr: SysAttr, value: &str, touch: bool) -> Result<(), OpError> {
+    let (table, col) = match attr {
+        SysAttr::DataType => ("data_objects", "data_type_name"),
+        SysAttr::Comment => ("data_objects", "comment"),
+        SysAttr::Expiry => ("replicas", "expiry_ts"),
+    };
+    let touch = if touch { ", modified_at = NOW()" } else { "" };
+    sqlx::query(&format!("UPDATE {table} SET {col} = $1{touch} WHERE object_id = $2"))
+        .bind(value)
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// What `isysmeta ls` shows; the expiry is the lowest-numbered replica's.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct SysMetaRow {
+    pub object_id: Uuid,
+    pub data_type_name: String,
+    pub comment: String,
+    pub expiry_ts: String,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub modified_at: chrono::DateTime<chrono::Utc>,
+}
+
+pub(crate) async fn sysmeta(c: &mut PgConnection, coll_path: &str, name: &str) -> Result<Option<SysMetaRow>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT d.object_id, d.data_type_name, d.comment, d.created_at, d.modified_at, \
+                COALESCE((SELECT r.expiry_ts FROM replicas r WHERE r.object_id = d.object_id ORDER BY r.replica_num LIMIT 1), '') AS expiry_ts \
+         FROM data_objects d \
+         JOIN collections c ON c.collection_id = d.collection_id \
+         WHERE c.path = $1 AND d.name = $2",
+    )
+    .bind(coll_path)
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}

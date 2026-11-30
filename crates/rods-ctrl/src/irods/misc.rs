@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::irods_native::{NativeBuf, NativeReader};
 use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream};
-use crate::{acl, AppState};
+use crate::{acl, catalog, AppState};
 
 use super::fd_info::json_input;
 use super::*;
@@ -40,37 +40,23 @@ async fn permitted(state: &AppState, claims: &rods_core::SessionClaims, kind: &s
 }
 
 async fn set_mtime(state: &AppState, kind: &str, id: Uuid, secs: i64, replica: Option<i64>) -> Result<()> {
+    let mut c = state.pool.acquire().await?;
     if kind == "collection" {
-        sqlx::query("UPDATE collections SET modified_at = to_timestamp($1) WHERE collection_id = $2")
-            .bind(secs as f64)
-            .bind(id)
-            .execute(&state.pool)
-            .await?;
-        return Ok(());
+        catalog::collections::set_mtime(&mut c, id, secs).await.map_err(IrodsError::from)?;
+    } else {
+        catalog::objects::set_mtime(&mut c, id, secs, replica).await.map_err(IrodsError::from)?;
     }
-    sqlx::query("UPDATE data_objects SET modified_at = to_timestamp($1) WHERE object_id = $2")
-        .bind(secs as f64)
-        .bind(id)
-        .execute(&state.pool)
-        .await?;
-    sqlx::query(
-        "UPDATE replicas SET modified_at = to_timestamp($1) WHERE object_id = $2 AND ($3::int IS NULL OR replica_num = $3)",
-    )
-    .bind(secs as f64)
-    .bind(id)
-    .bind(replica.map(|r| r as i32))
-    .execute(&state.pool)
-    .await?;
     Ok(())
 }
 
 async fn mtime_of(state: &AppState, kind: &str, id: Uuid) -> Result<i64> {
-    let q = if kind == "collection" {
-        "SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM collections WHERE collection_id = $1"
+    let mut c = state.pool.acquire().await?;
+    let secs = if kind == "collection" {
+        catalog::collections::mtime(&mut c, id).await
     } else {
-        "SELECT EXTRACT(EPOCH FROM modified_at)::bigint FROM data_objects WHERE object_id = $1"
+        catalog::objects::mtime(&mut c, id).await
     };
-    Ok(sqlx::query_scalar(q).bind(id).fetch_one(&state.pool).await?)
+    Ok(secs.map_err(IrodsError::from)?)
 }
 
 /// `TOUCH_APN` (20007): JSON `{logical_path, options: {no_create, replica_number,
@@ -188,25 +174,16 @@ pub(super) async fn handle_data_object_modify_info(
     for (k, v) in &kvp {
         match k.as_str() {
             "dataType" => {
-                sqlx::query("UPDATE data_objects SET data_type_name = $1 WHERE object_id = $2")
-                    .bind(v)
-                    .bind(oid)
-                    .execute(&state.pool)
-                    .await?;
+                let mut c = state.pool.acquire().await?;
+                catalog::objects::set_sys_attr(&mut c, oid, catalog::objects::SysAttr::DataType, v, false).await.map_err(IrodsError::from)?;
             }
             "dataComments" => {
-                sqlx::query("UPDATE data_objects SET comment = $1 WHERE object_id = $2")
-                    .bind(v)
-                    .bind(oid)
-                    .execute(&state.pool)
-                    .await?;
+                let mut c = state.pool.acquire().await?;
+                catalog::objects::set_sys_attr(&mut c, oid, catalog::objects::SysAttr::Comment, v, false).await.map_err(IrodsError::from)?;
             }
             "dataExpiry" => {
-                sqlx::query("UPDATE replicas SET expiry_ts = $1 WHERE object_id = $2")
-                    .bind(v)
-                    .bind(oid)
-                    .execute(&state.pool)
-                    .await?;
+                let mut c = state.pool.acquire().await?;
+                catalog::objects::set_sys_attr(&mut c, oid, catalog::objects::SysAttr::Expiry, v, false).await.map_err(IrodsError::from)?;
             }
             "dataModify" => {
                 let Ok(secs) = v.trim().parse::<i64>() else {
@@ -323,14 +300,10 @@ pub(super) async fn handle_genquery2(
 /// resources, in the iRODS zone report layout.
 pub(super) async fn handle_zone_report(stream: &mut IrodsStream, state: &AppState, conn: &ConnState) -> Result<()> {
     require_auth(conn)?;
-    let rescs: Vec<(String, String, String, String)> = sqlx::query_as(
-        "SELECT name, kind, COALESCE(mover_url, ''), COALESCE(vault_path, '') FROM resources ORDER BY name",
-    )
-    .fetch_all(&state.pool)
-    .await?;
+    let rescs = catalog::resources::list(&mut *state.pool.acquire().await?).await.map_err(IrodsError::from)?;
     let resources: Vec<Value> = rescs
         .into_iter()
-        .map(|(name, kind, url, vault)| json!({"name": name, "type": kind, "host": url, "vault_path": vault}))
+        .map(|r| json!({"name": r.name, "type": r.kind, "host": r.mover_url, "vault_path": r.vault_path}))
         .collect();
     let report = json!({
         "schema_version": "v3",

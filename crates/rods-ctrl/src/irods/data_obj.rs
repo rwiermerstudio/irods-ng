@@ -4,60 +4,14 @@ use anyhow::Result;
 use rods_core::PermissionLevel;
 
 use crate::acl;
-use crate::irods_native::NativeBuf;
-use crate::irods_wire::{
-    write_msg, write_msg_bytes, xml_escape, IrodsStream,
-};
+use crate::irods_wire::{write_msg, IrodsStream};
 use crate::mover;
 use crate::ops;
 use crate::AppState;
 
-use super::packed::{DataObjCopyInp, DataObjInp, Decode, OpenedDataObjInp};
+use super::packed::{write_reply, DataObjCopyInp, DataObjInp, Decode, FileLseekOut, OpenedDataObjInp, RodsObjStat, StrOut};
 use super::replica_tokens;
 use super::*;
-
-#[allow(clippy::too_many_arguments)]
-async fn write_obj_stat_reply(
-    stream: &mut IrodsStream,
-    conn: &ConnState,
-    size: i64,
-    obj_type: i32,
-    id_str: &str,
-    chksum: &str,
-    owner: &str,
-    zone: &str,
-    ctime: i64,
-    mtime: i64,
-) -> Result<()> {
-    let ct = format!("{ctime:011}");
-    let mt = format!("{mtime:011}");
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i64(size);
-        b.put_i32(obj_type);
-        b.put_i32(0); // dataMode
-        b.put_cstr(id_str);
-        b.put_cstr(chksum);
-        b.put_cstr(owner);
-        b.put_cstr(zone);
-        b.put_cstr(&ct);
-        b.put_cstr(&mt);
-        b.put_null_ptr(); // specColl NULL
-        // Like rsObjStat, the status is the object type (itrim relies on it).
-        write_msg_bytes(stream, "RODS_API_REPLY", obj_type, &b.into_bytes(), &[], &[]).await
-    } else {
-        let out = format!(
-            "<RodsObjStat_PI>\n<objSize>{size}</objSize>\n<objType>{obj_type}</objType>\n<dataMode>0</dataMode>\n\
-             <dataId>{}</dataId>\n<chksum>{}</chksum>\n<ownerName>{}</ownerName>\n<ownerZone>{}</ownerZone>\n\
-             <createTime>{ct}</createTime>\n<modifyTime>{mt}</modifyTime>\n</RodsObjStat_PI>\n",
-            xml_escape(id_str),
-            xml_escape(chksum),
-            xml_escape(owner),
-            xml_escape(zone)
-        );
-        write_msg(stream, "RODS_API_REPLY", obj_type, &out, "", &[]).await
-    }
-}
 
 pub(super) async fn handle_obj_stat(
     stream: &mut IrodsStream,
@@ -100,7 +54,18 @@ pub(super) async fn handle_obj_stat(
     };
     let obj_type = if s.kind == TargetKind::Collection { COLL_OBJ_T } else { DATA_OBJ_T };
     let r = &s.row;
-    write_obj_stat_reply(stream, conn, r.size, obj_type, &r.id_str, &r.checksum, &r.owner, &r.owner_zone, r.ctime, r.mtime)
+    let stat = RodsObjStat {
+        size: r.size,
+        obj_type,
+        data_id: &r.id_str,
+        chksum: &r.checksum,
+        owner: &r.owner,
+        zone: &r.owner_zone,
+        ctime: r.ctime,
+        mtime: r.mtime,
+    };
+    // Like rsObjStat, the status is the object type (itrim relies on it).
+    write_reply(stream, conn, obj_type, &stat)
         .await
 }
 
@@ -443,14 +408,7 @@ pub(super) async fn handle_data_obj_lseek(
         _ => f.offset,
     };
     f.offset = new_off;
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i64(new_off as i64);
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-    } else {
-        let out = format!("<fileLseekOut_PI>\n<offset>{new_off}</offset>\n</fileLseekOut_PI>\n");
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
-    }
+    write_reply(stream, conn, 0, &FileLseekOut(new_off as i64)).await?;
     Ok(())
 }
 
@@ -555,7 +513,7 @@ pub(super) async fn handle_data_obj_rename(
     let src = crate::path::LogicalPath::parse(&src_owned)?;
     let dst = crate::path::LogicalPath::parse(&dst_owned)?;
     crate::ops::rename::rename(&ctx, crate::ops::rename::RenameReq { src, dst }).await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 
@@ -573,7 +531,7 @@ pub(super) async fn handle_data_obj_truncate(
         return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
     ops::truncate::truncate(&ctx, &path, new_size).await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 
@@ -596,15 +554,7 @@ pub(super) async fn handle_data_obj_chksum(
         verify: kvp.contains_key("verifyChksum"),
     };
     let chksum = ops::checksum::checksum(&ctx, req).await?;
-    if conn.native_prot {
-        // STR_PI: str myStr[META_STR_LEN];
-        let mut b = NativeBuf::new();
-        b.put_cstr(&chksum);
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-    } else {
-        let out = format!("<STR_PI>\n<myStr>{}</myStr>\n</STR_PI>\n", xml_escape(&chksum));
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
-    }
+    write_reply(stream, conn, 0, &StrOut(&chksum)).await?;
     Ok(())
 }
 
@@ -628,6 +578,6 @@ pub(super) async fn handle_data_obj_copy(
     // default resource.
     let req = ops::copy::CopyReq { src, dst, resource: None, force: true, parents: false };
     ops::copy::copy(&ctx, req).await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }

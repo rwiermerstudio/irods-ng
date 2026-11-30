@@ -24,8 +24,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Result};
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use chrono::Utc;
 use rods_core::{
     AuditAccess, AuditActor, AuditEvent, AuditOutcome, AuditPolicyTrace, AuditTarget,
@@ -38,10 +36,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::genquery1::GenQuery1Req;
-use crate::irods_native::NativeBuf;
-use crate::irods_wire::{
-    build_rerror_xml, read_msg, write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream,
-};
+use crate::irods_wire::{build_rerror_xml, read_msg, write_msg, write_msg_bytes, IrodsStream, XmlDoc};
 use crate::AppState;
 pub(crate) use error::IrodsError;
 
@@ -113,22 +108,9 @@ pub(super) struct QueryCursor {
     pub next_offset: i32,
 }
 
-pub(super) struct CollEntry {
-    pub obj_type: i32, // DATA_OBJ_T or COLL_OBJ_T
-    pub coll_name: String,
-    pub data_name: String,
-    pub data_id: String,
-    pub data_size: i64,
-    pub create_time: i64,
-    pub modify_time: i64,
-    pub chksum: String,
-    pub resource: String,
-    pub phy_path: String,
-    pub owner_name: String,
-}
 
 pub(super) struct OpenCollection {
-    pub entries: std::collections::VecDeque<CollEntry>,
+    pub entries: std::collections::VecDeque<packed::CollEnt>,
 }
 
 pub(super) struct ConnState {
@@ -336,20 +318,14 @@ pub(crate) async fn handle_connection(
         return Err(anyhow!("expected RODS_CONNECT, got {}", msg.msg_type));
     }
 
-    conn.native_prot = xml_tag(&msg.main_msg, "irodsProt")
-        .map(|s| s.trim() == "0")
-        .unwrap_or(false);
-    conn.proxy_user = xml_tag(&msg.main_msg, "proxyUser").unwrap_or_default();
-    conn.proxy_zone = xml_tag(&msg.main_msg, "proxyRcatZone")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| state.zone_name.clone());
-    conn.client_user = xml_tag(&msg.main_msg, "clientUser")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| conn.proxy_user.clone());
-    conn.client_zone = xml_tag(&msg.main_msg, "clientRcatZone")
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| conn.proxy_zone.clone());
-    let option = xml_tag(&msg.main_msg, "option").unwrap_or_default();
+    let startup = XmlDoc::parse(&msg.main_msg);
+    let field = |tag: &str| startup.tag(tag).filter(|s| !s.is_empty()).map(str::to_string);
+    conn.native_prot = startup.tag("irodsProt").is_some_and(|s| s.trim() == "0");
+    conn.proxy_user = field("proxyUser").unwrap_or_default();
+    conn.proxy_zone = field("proxyRcatZone").unwrap_or_else(|| state.zone_name.clone());
+    conn.client_user = field("clientUser").unwrap_or_else(|| conn.proxy_user.clone());
+    conn.client_zone = field("clientRcatZone").unwrap_or_else(|| conn.proxy_zone.clone());
+    let option = field("option").unwrap_or_default();
     let app_hint = option
         .replace("request_server_negotiation", "")
         .trim()
@@ -463,13 +439,7 @@ pub(crate) async fn handle_connection(
             AUTH_REQUEST_AN => {
                 let challenge = crate::pam_temp::new_challenge();
                 conn.challenge = Some(challenge);
-                if conn.native_prot {
-                    write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &challenge, &[], &[]).await?;
-                } else {
-                    let b64 = B64.encode(challenge);
-                    let xml = format!("<authRequestOut_PI>\n<challenge>{b64}</challenge>\n</authRequestOut_PI>\n");
-                    write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
-                }
+                packed::write_reply(&mut stream, &conn, 0, &packed::AuthRequestOut(&challenge)).await?;
             }
             AUTH_RESPONSE_AN => {
                 auth::handle_auth_response(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
@@ -477,24 +447,8 @@ pub(crate) async fn handle_connection(
             GET_MISC_SVR_INFO_AN => {
                 let (version, boot) = server_version();
                 let now = *boot;
-                if conn.native_prot {
-                    let mut b = NativeBuf::new();
-                    b.put_i32(1);
-                    b.put_u32(now as u32);
-                    b.put_cstr(version);
-                    b.put_cstr("d");
-                    b.put_cstr(&state.zone_name);
-                    b.put_i32(0); // BinBytesBuf_PI.buflen
-                    b.put_null_ptr(); // BinBytesBuf_PI.buf NULL
-                    write_msg_bytes(&mut stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-                } else {
-                    let xml = format!(
-                        "<MiscSvrInfo_PI>\n<serverType>1</serverType>\n<serverBootTime>{now}</serverBootTime>\n<relVersion>{}</relVersion>\n<apiVersion>d</apiVersion>\n<rodsZone>{}</rodsZone>\n</MiscSvrInfo_PI>\n",
-                        version,
-                        xml_escape(&state.zone_name)
-                    );
-                    write_msg(&mut stream, "RODS_API_REPLY", 0, &xml, "", &[]).await?;
-                }
+                let info = packed::MiscSvrInfo { boot_time: now, rel_version: version, zone: &state.zone_name };
+                packed::write_reply(&mut stream, &conn, 0, &info).await?;
             }
             GEN_QUERY_AN => {
                 query::handle_gen_query(&mut stream, &state, &mut conn, &req.main_msg, &req.main_bytes).await?;
@@ -778,36 +732,27 @@ fn classify_irods_api(api_num: i32) -> Option<(&'static str, &'static str, &'sta
 }
 
 fn extract_irods_target_hint(api_num: i32, xml: &str) -> AuditTarget {
-    let mut target = AuditTarget::default();
-    if let Some(p) = xml_tag(xml, "objPath").filter(|s| !s.is_empty()) {
-        target.logical_path = Some(p);
-    } else if let Some(c) = xml_tag(xml, "collName").filter(|s| !s.is_empty()) {
-        target.logical_path = Some(c);
-    }
-    if api_num == GENERAL_ADMIN_AN {
-        if let Some(a0) = xml_tag(xml, "arg0").filter(|s| !s.is_empty()) {
-            target.details.insert("op".into(), a0);
+    let d = XmlDoc::parse(xml);
+    let field = |tag: &str| d.tag(tag).filter(|s| !s.is_empty()).map(str::to_string);
+    let mut target =
+        AuditTarget { logical_path: field("objPath").or_else(|| field("collName")), ..Default::default() };
+    let details: &[(&str, &str)] = match api_num {
+        GENERAL_ADMIN_AN => &[("arg0", "op"), ("arg1", "target_kind"), ("arg2", "target_name")],
+        MOD_AVU_METADATA_AN => {
+            if let Some(p) = field("arg2") {
+                target.logical_path = Some(p);
+            }
+            &[("arg0", "op"), ("arg3", "attr")]
         }
-        if let Some(a1) = xml_tag(xml, "arg1").filter(|s| !s.is_empty()) {
-            target.details.insert("target_kind".into(), a1);
-        }
-        if let Some(a2) = xml_tag(xml, "arg2").filter(|s| !s.is_empty()) {
-            target.details.insert("target_name".into(), a2);
-        }
-    } else if api_num == MOD_AVU_METADATA_AN {
-        if let Some(a0) = xml_tag(xml, "arg0").filter(|s| !s.is_empty()) {
-            target.details.insert("op".into(), a0);
-        }
-        if let Some(a2) = xml_tag(xml, "arg2").filter(|s| !s.is_empty()) {
-            target.logical_path = Some(a2);
-        }
-        if let Some(a3) = xml_tag(xml, "arg3").filter(|s| !s.is_empty()) {
-            target.details.insert("attr".into(), a3);
+        _ => &[],
+    };
+    for (tag, key) in details {
+        if let Some(v) = field(tag) {
+            target.details.insert((*key).into(), v);
         }
     }
     target
 }
-
 
 async fn write_api_err(
     stream: &mut IrodsStream,
@@ -826,12 +771,8 @@ async fn write_api_err(
 }
 
 /// An API reply with status 0 and no body, in the session's protocol.
-async fn write_api_ok(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
-    if conn.native_prot {
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &[], &[], &[]).await
-    } else {
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await
-    }
+async fn write_api_ok(stream: &mut IrodsStream, _conn: &ConnState) -> Result<()> {
+    packed::write_status(stream, 0).await
 }
 
 fn require_auth(conn: &ConnState) -> Result<&SessionClaims, IrodsError> {

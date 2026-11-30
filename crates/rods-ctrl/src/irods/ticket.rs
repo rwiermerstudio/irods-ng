@@ -6,22 +6,12 @@ use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rods_core::PermissionLevel;
 use uuid::Uuid;
 
-use crate::irods_native::NativeReader;
-use crate::irods_wire::{xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::{acl, AppState};
 
+use super::packed::{Decode, TicketAdminInp};
 use super::*;
 
-
-/// `ticketAdminInp_PI`: `str *arg1; .. str *arg6; struct KeyValPair_PI condInput;`.
-fn parse_args(conn: &ConnState, xml: &str, raw: &[u8]) -> [String; 6] {
-    if conn.native_prot {
-        let mut r = NativeReader::new(raw);
-        std::array::from_fn(|_| r.get_str_ptr())
-    } else {
-        std::array::from_fn(|i| xml_tag(xml, &format!("arg{}", i + 1)).unwrap_or_default())
-    }
-}
 
 /// iRODS expiry formats: `0`/empty (none), seconds since the epoch, `YYYY-MM-DD`,
 /// `YYYY-MM-DD.hh:mm` or `YYYY-MM-DD.hh:mm:ss` (server local time).
@@ -54,7 +44,7 @@ pub(super) async fn handle_ticket_admin(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let a = parse_args(conn, xml, raw);
+    let TicketAdminInp(a) = TicketAdminInp::decode(conn, xml, raw)?;
     match a[0].as_str() {
         "session" => {
             if find_ticket(state, &a[1]).await?.is_none() {

@@ -1,20 +1,18 @@
 //! GenQuery1, rule execution, AVU/ACL, and admin handlers.
 use anyhow::Result;
-use base64::engine::general_purpose::STANDARD as B64;
-use base64::Engine;
 use rods_core::sign_payload;
 use tracing::warn;
 
 use crate::genquery1::{self, GenQuery1Req};
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{
-    write_msg, write_msg_bytes, xml_escape, xml_inx_ival_pair, xml_inx_val_pair,
-    xml_tag, IrodsStream,
-};
+use crate::irods_wire::IrodsStream;
 use crate::catalog::{self, principals};
 use crate::{ops, AppState};
 use rods_core::PermissionLevel;
 
+use super::packed::{
+    write_reply, write_status, Decode, ExecCmdOut, ExecMyRuleInp, GeneralAdminInp, GenQueryInp, GenQueryOut,
+    ModAccessControlInp, ModAvuInp, NO_ROWS,
+};
 use super::*;
 
 pub(super) async fn handle_gen_query(
@@ -26,36 +24,12 @@ pub(super) async fn handle_gen_query(
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
 
-    let (max_rows, continue_inx, row_offset, options, parsed_selects, parsed_conds) =
-        if conn.native_prot {
-            let mut r = NativeReader::new(raw_bytes);
-            let mr = r.get_i32().unwrap_or(256);
-            let ci = r.get_i32().unwrap_or(0);
-            let ro = r.get_i32().unwrap_or(0);
-            let op = r.get_i32().unwrap_or(0);
-            let _kvp = r.get_kvp();
-            let sels = r.get_inx_ival_pair();
-            let conds = r.get_inx_val_pair();
-            (mr, ci, ro, op, sels, conds)
-        } else {
-            let mr: i32 = xml_tag(xml, "maxRows")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(256);
-            let ci: i32 = xml_tag(xml, "continueInx")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let ro: i32 = xml_tag(xml, "rowOffset")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let op: i32 = xml_tag(xml, "options")
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            (mr, ci, ro, op, xml_inx_ival_pair(xml), xml_inx_val_pair(xml))
-        };
+    let GenQueryInp { max_rows, continue_inx, row_offset, options, selects: parsed_selects, conditions: parsed_conds } =
+        GenQueryInp::decode(conn, xml, raw_bytes)?;
 
     if continue_inx > 0 && max_rows == 0 {
         conn.cursors.remove(&continue_inx);
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+        write_status(stream, 0).await?;
         return Ok(());
     }
 
@@ -115,61 +89,13 @@ pub(super) async fn handle_gen_query(
                 0
             };
 
-            if conn.native_prot {
-                let mut b = NativeBuf::new();
-                b.put_i32(resp.rows.len() as i32);
-                b.put_i32(resp.col_ids.len() as i32);
-                b.put_i32(out_continue);
-                b.put_i32(resp.total_row_count as i32);
-                // MAX_SQL_ATTR = 50 in iRODS GenQueryOut_PI (fixed array in NATIVE_PROT)
-                for (col_idx, col_id) in resp.col_ids.iter().enumerate() {
-                    let max_len = resp
-                        .rows
-                        .iter()
-                        .map(|r| r[col_idx].len())
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    b.put_i32(*col_id);
-                    b.put_i32(max_len as i32);
-                    for r in &resp.rows {
-                        b.put_cstr(&r[col_idx]);
-                    }
-                }
-                for _ in resp.col_ids.len()..50 {
-                    b.put_i32(0);
-                    b.put_i32(0);
-                    b.put_null_ptr();
-                }
-                write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await?;
-            } else {
-                let mut out = format!(
-                    "<GenQueryOut_PI>\n<rowCnt>{}</rowCnt>\n<attriCnt>{}</attriCnt>\n<continueInx>{out_continue}</continueInx>\n<totalRowCount>{}</totalRowCount>\n",
-                    resp.rows.len(),
-                    resp.col_ids.len(),
-                    resp.total_row_count
-                );
-                for (col_idx, col_id) in resp.col_ids.iter().enumerate() {
-                    let max_len = resp
-                        .rows
-                        .iter()
-                        .map(|r| r[col_idx].len())
-                        .max()
-                        .unwrap_or(0)
-                        + 1;
-                    out.push_str(&format!(
-                        "<SqlResult_PI>\n<attriInx>{col_id}</attriInx>\n<reslen>{max_len}</reslen>\n"
-                    ));
-                    for r in &resp.rows {
-                        out.push_str("<value>");
-                        out.push_str(&xml_escape(&r[col_idx]));
-                        out.push_str("</value>\n");
-                    }
-                    out.push_str("</SqlResult_PI>\n");
-                }
-                out.push_str("</GenQueryOut_PI>\n");
-                write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
-            }
+            let out = GenQueryOut {
+                cols: &resp.col_ids,
+                rows: &resp.rows,
+                continue_inx: out_continue,
+                total_row_count: resp.total_row_count as i32,
+            };
+            write_reply(stream, conn, 0, &out).await?;
         }
         Err(e) => {
             warn!(error = %e, "GenQuery1 failed");
@@ -183,114 +109,7 @@ pub(super) async fn handle_gen_query(
 /// always allocates the output struct). The 5.x iCommands free the struct they unpack from
 /// the reply, so a reply without it crashes `imeta ls`, `iqstat` and friends.
 pub(super) async fn write_genquery_no_rows(stream: &mut IrodsStream, conn: &ConnState) -> Result<()> {
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        for _ in 0..4 {
-            b.put_i32(0); // rowCnt, attriCnt, continueInx, totalRowCount
-        }
-        for _ in 0..50 {
-            b.put_i32(0);
-            b.put_i32(0);
-            b.put_null_ptr();
-        }
-        write_msg_bytes(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, &b.into_bytes(), &[], &[]).await
-    } else {
-        let out = "<GenQueryOut_PI>\n<rowCnt>0</rowCnt>\n<attriCnt>0</attriCnt>\n<continueInx>0</continueInx>\n\
-                   <totalRowCount>0</totalRowCount>\n</GenQueryOut_PI>\n";
-        write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, out, "", &[]).await
-    }
-}
-
-/// INPUT parameters sent by `irule` / python-irodsclient in the request's MsParamArray
-/// (`<MsParam_PI><label>*x</label><type>STR_PI</type><STR_PI><myStr>..</myStr>..`).
-fn exec_rule_input_params(xml: &str) -> Vec<(String, String)> {
-    let Some(start) = xml.find("<MsParamArray_PI>") else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for chunk in xml[start..].split("<MsParam_PI>").skip(1) {
-        let Some(label) = xml_tag(chunk, "label") else { continue };
-        if !label.starts_with('*') {
-            continue;
-        }
-        let value = ["myStr", "myInt", "myDouble", "myStrEx"]
-            .iter()
-            .find_map(|t| xml_tag(chunk, t))
-            .unwrap_or_default();
-        out.push((label, value));
-    }
-    out
-}
-
-/// Decode `ExecMyRuleInp_PI` from NATIVE_PROT:
-/// `str myRule[META_STR_LEN]; struct RHostAddr_PI; struct KeyValPair_PI; str outParamDesc[NAME_LEN];
-/// struct *MsParamArray_PI;` and return the rule text and the `*name` input parameters.
-fn parse_exec_my_rule_native(raw: &[u8]) -> (String, Vec<(String, String)>) {
-    let mut r = NativeReader::new(raw);
-    let rule = r.get_cstr().unwrap_or_default();
-    // RHostAddr_PI: str hostAddr; str rodsZone; int port; int dummyInt;
-    let _ = r.get_cstr();
-    let _ = r.get_cstr();
-    let _ = r.get_i32();
-    let _ = r.get_i32();
-    let _ = r.get_kvp();
-    let _ = r.get_cstr(); // outParamDesc
-    let mut params = Vec::new();
-    if r.take_null_ptr() {
-        return (rule, params);
-    }
-    // MsParamArray_PI: int paramLen; int oprType; struct *MsParam_PI(paramLen);
-    let n = r.get_i32().unwrap_or(0).clamp(0, 1024);
-    let _ = r.get_i32();
-    for _ in 0..n {
-        if r.take_null_ptr() {
-            continue;
-        }
-        // MsParam_PI: str *label; piStr *type; ?type *inOutStruct; struct *BinBytesBuf_PI;
-        let label = r.get_str_ptr();
-        let ty = r.get_str_ptr();
-        let value = if r.take_null_ptr() {
-            String::new()
-        } else {
-            match ty.as_str() {
-                "STR_PI" => r.get_cstr().unwrap_or_default(),
-                "INT_PI" => r.get_i32().map(|v| v.to_string()).unwrap_or_default(),
-                "DOUBLE_PI" => r.get_i64().map(|v| v.to_string()).unwrap_or_default(),
-                // Other types are not irule inputs; stop rather than misread the rest.
-                _ => break,
-            }
-        };
-        if !r.take_null_ptr() {
-            // BinBytesBuf_PI: int buflen; char *buf(buflen);
-            let len = r.get_i32().unwrap_or(0).max(0) as usize;
-            if !r.take_null_ptr() {
-                let _ = r.get_bytes(len);
-            }
-        }
-        if label.starts_with('*') {
-            params.push((label, value));
-        }
-    }
-    (rule, params)
-}
-
-/// `MsParamArray_PI` with one `ruleExecOut` parameter of type `ExecCmdOut_PI`
-/// (`struct BinBytesBuf_PI; struct BinBytesBuf_PI; int status;`), NATIVE_PROT.
-/// irule prints the buffers as C strings, so each carries its NUL terminator.
-fn exec_cmd_out_native(stdout: &str, stderr: &str, status: i32) -> Vec<u8> {
-    let mut b = NativeBuf::new();
-    b.put_i32(1); // paramLen
-    b.put_i32(0); // oprType
-    b.put_cstr("ruleExecOut");
-    b.put_cstr("ExecCmdOut_PI");
-    for text in [stdout, stderr] {
-        let mut buf = text.as_bytes().to_vec();
-        buf.push(0);
-        b.put_bin_bytes_buf(&buf);
-    }
-    b.put_i32(status);
-    b.put_null_ptr(); // MsParam_PI.inpOutBuf
-    b.into_bytes()
+    write_reply(stream, conn, CAT_NO_ROWS_FOUND, &NO_ROWS).await
 }
 
 pub(super) async fn handle_exec_rule(
@@ -302,11 +121,7 @@ pub(super) async fn handle_exec_rule(
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
 
-    let (rule_text, params) = if conn.native_prot {
-        parse_exec_my_rule_native(raw)
-    } else {
-        (xml_tag(xml, "myRule").unwrap_or_default(), exec_rule_input_params(xml))
-    };
+    let ExecMyRuleInp { rule: rule_text, params } = ExecMyRuleInp::decode(conn, xml, raw)?;
     let session_token = sign_payload(&claims, &state.ctrl_sk).unwrap_or_default();
 
     let (engine_client, engine_base) = state.pep.engine_http();
@@ -341,34 +156,8 @@ pub(super) async fn handle_exec_rule(
             } else {
                 FAIL_ACTION_ENCOUNTERED_ERR
             };
-            if conn.native_prot {
-                let out = exec_cmd_out_native(&er.stdout, &er.stderr, er.status);
-                write_msg_bytes(stream, "RODS_API_REPLY", reply_status, &out, &[], &[]).await?;
-                return Ok(());
-            }
-            let stdout_b64 = if er.stdout.is_empty() {
-                "AA==".to_string()
-            } else {
-                B64.encode(er.stdout.as_bytes())
-            };
-            let stderr_b64 = if er.stderr.is_empty() {
-                "AA==".to_string()
-            } else {
-                B64.encode(er.stderr.as_bytes())
-            };
-            let out_xml = format!(
-                "<MsParamArray_PI>\n<paramLen>1</paramLen>\n<oprType>0</oprType>\n\
-                 <MsParam_PI>\n<label>ruleExecOut</label>\n<type>ExecCmdOut_PI</type>\n\
-                 <ExecCmdOut_PI>\n\
-                 <BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{stdout_b64}</buf>\n</BinBytesBuf_PI>\n\
-                 <BinBytesBuf_PI>\n<buflen>{}</buflen>\n<buf>{stderr_b64}</buf>\n</BinBytesBuf_PI>\n\
-                 <status>{}</status>\n\
-                 </ExecCmdOut_PI>\n</MsParam_PI>\n</MsParamArray_PI>\n",
-                er.stdout.len(),
-                er.stderr.len(),
-                er.status
-            );
-            write_msg(stream, "RODS_API_REPLY", reply_status, &out_xml, "", &[]).await?;
+            let out = ExecCmdOut { stdout: &er.stdout, stderr: &er.stderr, status: er.status };
+            write_reply(stream, conn, reply_status, &out).await?;
         }
         Ok(r) => {
             let txt = r.text().await.unwrap_or_default();
@@ -389,7 +178,7 @@ pub(super) async fn handle_mod_avu(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let args = decode_mod_avu_args(conn.native_prot, xml, raw);
+    let ModAvuInp(args) = ModAvuInp::decode(conn, xml, raw)?;
     let op = args[0].clone();
     let obj_type = args[1].clone();
     let target = args[2].clone();
@@ -452,16 +241,6 @@ pub(super) async fn handle_mod_avu(
     Ok(())
 }
 
-/// Decode `ModAVUMetadataInp_PI` (`str *arg0` .. `str *arg9`, then a KeyValPair_PI).
-fn decode_mod_avu_args(native_prot: bool, xml: &str, raw: &[u8]) -> [String; 10] {
-    if native_prot {
-        let mut r = NativeReader::new(raw);
-        std::array::from_fn(|_| r.get_str_ptr())
-    } else {
-        std::array::from_fn(|i| xml_tag(xml, &format!("arg{i}")).unwrap_or_default())
-    }
-}
-
 pub(super) async fn handle_mod_acl(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -470,20 +249,7 @@ pub(super) async fn handle_mod_acl(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?;
-    // modAccessControlInp_PI: int recursiveFlag; str *accessLevel; str *userName; str *zone; str *path;
-    let (recursive, access_level, user_name, zone, path) = if conn.native_prot {
-        let mut r = NativeReader::new(raw);
-        let rec = r.get_i32().unwrap_or(0) != 0;
-        (rec, r.get_str_ptr(), r.get_str_ptr(), r.get_str_ptr(), r.get_str_ptr())
-    } else {
-        (
-            xml_tag(xml, "recursiveFlag").as_deref() == Some("1"),
-            xml_tag(xml, "accessLevel").unwrap_or_default(),
-            xml_tag(xml, "userName").unwrap_or_default(),
-            xml_tag(xml, "zone").unwrap_or_default(),
-            xml_tag(xml, "path").unwrap_or_default(),
-        )
-    };
+    let ModAccessControlInp { recursive, access_level, user_name, zone, path } = ModAccessControlInp::decode(conn, xml, raw)?;
     use crate::error::OpError;
     use crate::ops::acl::{AclChange, SetAclReq};
     let ctx = conn.op_ctx(state)?;
@@ -537,27 +303,6 @@ fn resc_err(e: crate::error::OpError) -> IrodsError {
     IrodsError::new(code, e.public_message())
 }
 
-/// Decode `generalAdminInp_PI` (`arg0..arg9`) from either binary NATIVE_PROT
-/// (10 null-terminated C strings) or XML_PROT (`<arg0>...</arg0>`).
-fn decode_general_admin_args(native_prot: bool, xml: &str, raw: &[u8]) -> [String; 6] {
-    if native_prot {
-        let mut out: [String; 6] = Default::default();
-        for (idx, chunk) in raw.split(|&b| b == 0).take(6).enumerate() {
-            out[idx] = String::from_utf8_lossy(chunk).into_owned();
-        }
-        out
-    } else {
-        [
-            xml_tag(xml, "arg0").unwrap_or_default(),
-            xml_tag(xml, "arg1").unwrap_or_default(),
-            xml_tag(xml, "arg2").unwrap_or_default(),
-            xml_tag(xml, "arg3").unwrap_or_default(),
-            xml_tag(xml, "arg4").unwrap_or_default(),
-            xml_tag(xml, "arg5").unwrap_or_default(),
-        ]
-    }
-}
-
 pub(super) async fn handle_general_admin(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -569,7 +314,7 @@ pub(super) async fn handle_general_admin(
     if !claims.is_admin {
         return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "admin required").into());
     }
-    let [action, target, a2, a3, a4, a5] = decode_general_admin_args(conn.native_prot, xml, raw);
+    let GeneralAdminInp([action, target, a2, a3, a4, a5]) = GeneralAdminInp::decode(conn, xml, raw)?;
 
     let mut c = state.pool.acquire().await?;
     let zone_id = principals::zone_id(&mut c, &state.zone_name).await.map_err(IrodsError::from)?;
@@ -686,73 +431,6 @@ pub(super) async fn handle_general_admin(
         }
     }
 
-    if conn.native_prot {
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &[], &[], &[]).await?;
-    } else {
-        write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-    }
+    write_status(stream, 0).await?;
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decodes_native_exec_my_rule_inp() {
-        // What irule -F sends: rule text, RHostAddr, empty KeyValPair, outParamDesc,
-        // and one STR_PI input parameter.
-        let mut b = NativeBuf::new();
-        b.put_cstr("@external rule { main() }");
-        b.put_cstr("");
-        b.put_cstr("");
-        b.put_i32(0);
-        b.put_i32(0);
-        b.put_i32(0); // KeyValPair_PI.ssLen
-        b.put_null_ptr();
-        b.put_null_ptr();
-        b.put_cstr("ruleExecOut");
-        b.put_i32(1); // paramLen
-        b.put_i32(0); // oprType
-        b.put_cstr("*x");
-        b.put_cstr("STR_PI");
-        b.put_cstr("\"abc\"");
-        b.put_null_ptr(); // inpOutBuf
-        let (rule, params) = parse_exec_my_rule_native(&b.into_bytes());
-        assert_eq!(rule, "@external rule { main() }");
-        assert_eq!(params, vec![("*x".to_string(), "\"abc\"".to_string())]);
-    }
-
-    #[test]
-    fn decodes_native_mod_avu_args_with_null_pointers() {
-        let mut b = NativeBuf::new();
-        for a in ["add", "-C", "/z/home/u", "a", "v"] {
-            b.put_cstr(a);
-        }
-        for _ in 5..10 {
-            b.put_null_ptr();
-        }
-        let args = decode_mod_avu_args(true, "", &b.into_bytes());
-        assert_eq!(&args[..5], &["add", "-C", "/z/home/u", "a", "v"]);
-        assert!(args[5..].iter().all(String::is_empty));
-    }
-
-    #[test]
-    fn decodes_native_and_xml_general_admin_mkresc() {
-        let native = b"add\0resource\0node2Resc\0unixfilesystem\0node2.cluster:/var/lib/irods-ng/vault\0\0\0\0\0\0";
-        let args = decode_general_admin_args(true, "", native);
-        assert_eq!(args[0], "add");
-        assert_eq!(args[1], "resource");
-        assert_eq!(args[2], "node2Resc");
-        assert_eq!(args[3], "unixfilesystem");
-        assert_eq!(args[4], "node2.cluster:/var/lib/irods-ng/vault");
-
-        let xml = "<generalAdminInp_PI><arg0>add</arg0><arg1>resource</arg1><arg2>replResc</arg2><arg3>replication</arg3><arg4></arg4><arg5></arg5></generalAdminInp_PI>";
-        let xml_args = decode_general_admin_args(false, xml, &[]);
-        assert_eq!(xml_args[0], "add");
-        assert_eq!(xml_args[1], "resource");
-        assert_eq!(xml_args[2], "replResc");
-        assert_eq!(xml_args[3], "replication");
-    }
-}
-

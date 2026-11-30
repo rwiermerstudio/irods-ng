@@ -363,6 +363,145 @@ fn push_xml_ref(content: &mut String, r: &quick_xml::events::BytesRef<'_>) {
     }
 }
 
+/// A packed-struct XML message, parsed once: its leaf elements in document order, each
+/// with the element that holds it.
+#[derive(Debug, Default)]
+pub struct XmlDoc {
+    leaves: Vec<XmlLeaf>,
+}
+
+#[derive(Debug)]
+struct XmlLeaf {
+    tag: String,
+    text: String,
+    /// The enclosing element's name and its position among all elements.
+    parent: (String, usize),
+}
+
+impl XmlDoc {
+    pub fn parse(xml: &str) -> Self {
+        // (name, position, has child elements, text so far) of each open element.
+        let mut open: Vec<(String, usize, bool, String)> = Vec::new();
+        let mut seen = 0;
+        let mut leaves = Vec::new();
+        let mut reader = Reader::from_str(xml);
+        let mut buf = Vec::new();
+        let parent_of = |open: &mut Vec<(String, usize, bool, String)>| match open.last_mut() {
+            Some(p) => {
+                p.2 = true;
+                (p.0.clone(), p.1)
+            }
+            None => (String::new(), usize::MAX),
+        };
+        loop {
+            match reader.read_event_into(&mut buf) {
+                Ok(Event::Start(e)) => {
+                    parent_of(&mut open);
+                    open.push((e.name().as_ref().to_string(), seen, false, String::new()));
+                    seen += 1;
+                }
+                Ok(Event::Empty(e)) => {
+                    let parent = parent_of(&mut open);
+                    seen += 1;
+                    leaves.push(XmlLeaf { tag: e.name().as_ref().to_string(), text: String::new(), parent });
+                }
+                Ok(Event::End(_)) => {
+                    if let Some((tag, _, has_children, text)) = open.pop() {
+                        if !has_children {
+                            let parent = open.last().map(|p| (p.0.clone(), p.1)).unwrap_or((String::new(), usize::MAX));
+                            leaves.push(XmlLeaf { tag, text, parent });
+                        }
+                    }
+                }
+                Ok(Event::Text(e)) => {
+                    if let Some(top) = open.last_mut() {
+                        top.3.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::GeneralRef(r)) => {
+                    if let Some(top) = open.last_mut() {
+                        push_xml_ref(&mut top.3, &r);
+                    }
+                }
+                Ok(Event::CData(e)) => {
+                    if let Some(top) = open.last_mut() {
+                        top.3.push_str(e.as_ref());
+                    }
+                }
+                Ok(Event::Eof) | Err(_) => break,
+                _ => {}
+            }
+            buf.clear();
+        }
+        XmlDoc { leaves }
+    }
+
+    /// The text of the first `<tag>`.
+    pub fn tag(&self, tag: &str) -> Option<&str> {
+        self.leaves.iter().find(|l| l.tag == tag).map(|l| l.text.as_str())
+    }
+
+    /// The text of every `<tag>`, in order.
+    pub fn all(&self, tag: &str) -> Vec<&str> {
+        self.leaves.iter().filter(|l| l.tag == tag).map(|l| l.text.as_str()).collect()
+    }
+
+    /// Every leaf as `(tag, text)`, in document order.
+    pub fn leaves(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.leaves.iter().map(|l| (l.tag.as_str(), l.text.as_str()))
+    }
+
+    /// The first `<tag>` as a number (surrounding whitespace allowed).
+    pub fn num<T: std::str::FromStr>(&self, tag: &str) -> Option<T> {
+        self.tag(tag)?.trim().parse().ok()
+    }
+
+    /// The leaves of each `<group>` element, in order.
+    fn groups(&self, group: &str) -> Vec<Vec<&XmlLeaf>> {
+        let mut out: Vec<(usize, Vec<&XmlLeaf>)> = Vec::new();
+        for l in self.leaves.iter().filter(|l| l.parent.0 == group) {
+            match out.last_mut() {
+                Some((id, v)) if *id == l.parent.1 => v.push(l),
+                _ => out.push((l.parent.1, vec![l])),
+            }
+        }
+        out.into_iter().map(|(_, v)| v).collect()
+    }
+
+    /// Each `<KeyValPair_PI>` as a map, in order.
+    pub fn kvps(&self) -> Vec<HashMap<String, String>> {
+        self.groups("KeyValPair_PI")
+            .into_iter()
+            .map(|g| {
+                let keys = g.iter().filter(|l| l.tag == "keyWord");
+                let vals = g.iter().filter(|l| l.tag == "svalue");
+                keys.zip(vals).map(|(k, v)| (k.text.clone(), v.text.clone())).collect()
+            })
+            .collect()
+    }
+
+    /// The first `<KeyValPair_PI>` (empty without one).
+    pub fn kvp(&self) -> HashMap<String, String> {
+        self.kvps().into_iter().next().unwrap_or_default()
+    }
+
+    /// The first `<InxIvalPair_PI>`.
+    pub fn inx_ival_pairs(&self) -> Option<Vec<(i32, i32)>> {
+        let Some(g) = self.groups("InxIvalPair_PI").into_iter().next() else { return Some(Vec::new()) };
+        let inx = g.iter().filter(|l| l.tag == "inx").map(|l| l.text.trim().parse().ok());
+        let val = g.iter().filter(|l| l.tag == "ivalue").map(|l| l.text.trim().parse().ok());
+        inx.zip(val).map(|(i, v)| Some((i?, v?))).collect()
+    }
+
+    /// The first `<InxValPair_PI>`.
+    pub fn inx_val_pairs(&self) -> Option<Vec<(i32, String)>> {
+        let Some(g) = self.groups("InxValPair_PI").into_iter().next() else { return Some(Vec::new()) };
+        let inx = g.iter().filter(|l| l.tag == "inx").map(|l| l.text.trim().parse().ok());
+        let val = g.iter().filter(|l| l.tag == "svalue").map(|l| l.text.clone());
+        inx.zip(val).map(|(i, v)| Some((i?, v))).collect()
+    }
+}
+
 /// Extract the text content of the first occurrence of `<tag>...</tag>`.
 pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
     let mut reader = Reader::from_str(xml);
@@ -395,101 +534,6 @@ pub fn xml_tag(xml: &str, tag: &str) -> Option<String> {
         }
         buf.clear();
     }
-}
-
-/// Extract all occurrences of `<tag>...</tag>` text values in order.
-pub fn xml_all_tags(xml: &str, tag: &str) -> Vec<String> {
-    let mut reader = Reader::from_str(xml);
-    let mut in_tag = false;
-    let mut content = String::new();
-    let mut out = Vec::new();
-    let mut buf = Vec::new();
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) if e.name().as_ref() == tag => {
-                in_tag = true;
-                content.clear();
-            }
-            Ok(Event::End(e)) if in_tag && e.name().as_ref() == tag => {
-                in_tag = false;
-                out.push(std::mem::take(&mut content));
-            }
-            Ok(Event::Empty(e)) if e.name().as_ref() == tag => {
-                out.push(String::new());
-            }
-            Ok(Event::Text(e)) if in_tag => {
-                content.push_str(e.as_ref());
-            }
-            Ok(Event::GeneralRef(r)) if in_tag => {
-                push_xml_ref(&mut content, &r);
-            }
-            Ok(Event::CData(e)) if in_tag => {
-                content.push_str(e.as_ref());
-            }
-            Ok(Event::Eof) | Err(_) => break,
-            _ => {}
-        }
-        buf.clear();
-    }
-    out
-}
-
-/// Extract a `<KeyValPair_PI>` block into a HashMap.
-pub fn xml_kvp(xml: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(start) = xml.find("<KeyValPair_PI>") else {
-        return map;
-    };
-    let rest = &xml[start..];
-    let end = rest.find("</KeyValPair_PI>").map(|i| i + 16).unwrap_or(rest.len());
-    let slice = &rest[..end];
-    let keys = xml_all_tags(slice, "keyWord");
-    let vals = xml_all_tags(slice, "svalue");
-    for (k, v) in keys.into_iter().zip(vals) {
-        map.insert(k, v);
-    }
-    map
-}
-
-/// Extract `<InxIvalPair_PI>` as `Vec<(i32, i32)>`.
-pub fn xml_inx_ival_pair(xml: &str) -> Vec<(i32, i32)> {
-    let Some(start) = xml.find("<InxIvalPair_PI>") else {
-        return Vec::new();
-    };
-    let rest = &xml[start..];
-    let end = rest
-        .find("</InxIvalPair_PI>")
-        .map(|i| i + 17)
-        .unwrap_or(rest.len());
-    let slice = &rest[..end];
-    let inxs: Vec<i32> = xml_all_tags(slice, "inx")
-        .into_iter()
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-    let vals: Vec<i32> = xml_all_tags(slice, "ivalue")
-        .into_iter()
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-    inxs.into_iter().zip(vals).collect()
-}
-
-/// Extract `<InxValPair_PI>` as `Vec<(i32, String)>`.
-pub fn xml_inx_val_pair(xml: &str) -> Vec<(i32, String)> {
-    let Some(start) = xml.find("<InxValPair_PI>") else {
-        return Vec::new();
-    };
-    let rest = &xml[start..];
-    let end = rest
-        .find("</InxValPair_PI>")
-        .map(|i| i + 16)
-        .unwrap_or(rest.len());
-    let slice = &rest[..end];
-    let inxs: Vec<i32> = xml_all_tags(slice, "inx")
-        .into_iter()
-        .filter_map(|s| s.trim().parse().ok())
-        .collect();
-    let vals = xml_all_tags(slice, "svalue");
-    inxs.into_iter().zip(vals).collect()
 }
 
 /// Build an iRODS `RError_PI` error payload.
@@ -585,7 +629,7 @@ mod xml_ref_tests {
     fn xml_tag_does_not_double_unescape() {
         let xml = "<a><b>&amp;lt;literal&amp;gt;</b></a>";
         assert_eq!(xml_tag(xml, "b").as_deref(), Some("&lt;literal&gt;"));
-        assert_eq!(xml_all_tags("<a><b>x &gt; y</b><b>&#10;</b></a>", "b"), vec!["x > y".to_string(), "\n".to_string()]);
+        assert_eq!(XmlDoc::parse("<a><b>x &gt; y</b><b>&#10;</b></a>").all("b"), vec!["x > y", "\n"]);
     }
 }
 
@@ -596,7 +640,7 @@ mod xml_genquery_cond_tests {
     #[test]
     fn escaped_genquery_operators_survive() {
         let xml = "<InxValPair_PI><iiLen>1</iiLen><inx>203</inx><svalue>&lt;&gt; 'rodsgroup'</svalue></InxValPair_PI>";
-        assert_eq!(xml_inx_val_pair(xml), vec![(203, "<> 'rodsgroup'".to_string())]);
+        assert_eq!(XmlDoc::parse(xml).inx_val_pairs(), Some(vec![(203, "<> 'rodsgroup'".to_string())]));
     }
 }
 

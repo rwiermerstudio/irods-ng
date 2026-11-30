@@ -9,11 +9,11 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
 use super::data_obj::{close_data_obj, open_data_obj, read_fd, write_fd};
+use super::packed::{write_reply, write_reply_bs, Decode, IntInp, PortalOprOut};
 use super::*;
 
 /// iRODS `MAX_SZ_FOR_SINGLE_BUF`: 32 MiB.
@@ -31,46 +31,6 @@ pub(super) fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<PutGe
     use super::packed::{DataObjInp, Decode};
     let inp = DataObjInp::decode(conn, xml, raw)?;
     Ok(PutGetInp { path: inp.obj_path, data_size: inp.data_size, kvp: inp.kvp })
-}
-
-/// `PortalOprOut_PI`: `int status; int l1descInx; int numThreads; str chksum[NAME_LEN];
-/// struct PortList_PI;` with an empty port list (no parallel ports).
-fn portal_opr_out(conn: &ConnState, l1desc: i32, chksum: &str) -> (Vec<u8>, String) {
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i32(0); // status
-        b.put_i32(l1desc);
-        b.put_i32(0); // numThreads
-        b.put_cstr(chksum);
-        // PortList_PI: int portNum; int cookie; int sock; int windowSize; str hostAddr;
-        for _ in 0..4 {
-            b.put_i32(0);
-        }
-        b.put_cstr("");
-        (b.into_bytes(), String::new())
-    } else {
-        let xml = format!(
-            "<PortalOprOut_PI>\n<status>0</status>\n<l1descInx>{l1desc}</l1descInx>\n<numThreads>0</numThreads>\n\
-             <chksum>{}</chksum>\n<PortList_PI>\n<portNum>0</portNum>\n<cookie>0</cookie>\n<sock>0</sock>\n\
-             <windowSize>0</windowSize>\n<hostAddr></hostAddr>\n</PortList_PI>\n</PortalOprOut_PI>\n",
-            xml_escape(chksum)
-        );
-        (Vec::new(), xml)
-    }
-}
-
-async fn write_reply(
-    stream: &mut IrodsStream,
-    conn: &ConnState,
-    status: i32,
-    body: (Vec<u8>, String),
-    bs: &[u8],
-) -> Result<()> {
-    if conn.native_prot {
-        write_msg_bytes(stream, "RODS_API_REPLY", status, &body.0, &[], bs).await
-    } else {
-        write_msg(stream, "RODS_API_REPLY", status, &body.1, "", bs).await
-    }
 }
 
 pub(super) async fn object_exists(state: &AppState, path: &str) -> Result<bool> {
@@ -119,8 +79,7 @@ pub(super) async fn handle_data_obj_put(
         }
         return write_api_ok(stream, conn).await;
     }
-    let body = portal_opr_out(conn, fd, "");
-    write_reply(stream, conn, 0, body, &[]).await
+    write_reply(stream, conn, 0, &PortalOprOut { l1desc: fd, chksum: "" }).await
 }
 
 pub(super) async fn handle_data_obj_get(
@@ -148,12 +107,10 @@ pub(super) async fn handle_data_obj_get(
             return Err(IrodsError::new(SYS_INTERNAL_ERR, "short read from the mover").into());
         }
         // Status 0 tells the client the data is in the reply's byte stream.
-        let body = portal_opr_out(conn, 0, &chksum);
-        return write_reply(stream, conn, 0, body, &data).await;
+        return write_reply_bs(stream, conn, 0, &PortalOprOut { l1desc: 0, chksum: &chksum }, &data).await;
     }
     // A positive status and no data: the client reads with DATA_OBJ_READ on l1descInx.
-    let body = portal_opr_out(conn, fd, &chksum);
-    write_reply(stream, conn, fd, body, &[]).await
+    write_reply(stream, conn, fd, &PortalOprOut { l1desc: fd, chksum: &chksum }).await
 }
 
 /// `OPR_COMPLETE_AN` (`INT_PI`): ends a streamed put/get. A negative value is the client's
@@ -165,11 +122,7 @@ pub(super) async fn handle_opr_complete(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let v = if conn.native_prot {
-        NativeReader::new(raw).get_i32().unwrap_or(-1)
-    } else {
-        xml_tag(xml, "myInt").and_then(|s| s.parse().ok()).unwrap_or(-1)
-    };
+    let IntInp(v) = IntInp::decode(conn, xml, raw)?;
     if v < 0 || !conn.open_files.contains_key(&v) {
         write_api_ok(stream, conn).await?;
         return Ok(());

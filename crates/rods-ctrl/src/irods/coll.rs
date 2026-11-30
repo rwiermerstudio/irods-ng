@@ -4,10 +4,10 @@ use anyhow::Result;
 use rods_core::PermissionLevel;
 
 use crate::acl;
-use crate::irods_native::{NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::AppState;
 
+use super::packed::{write_reply, write_status, CollEnt, CollInp, Decode, IntInp};
 use super::*;
 
 pub(super) async fn handle_coll_create(
@@ -17,20 +17,12 @@ pub(super) async fn handle_coll_create(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (raw_path, kvp) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let p = r.get_cstr().unwrap_or_default();
-        let _flags = r.get_i32();
-        let _opr = r.get_i32();
-        (p, r.get_kvp())
-    } else {
-        (xml_tag(xml, "collName").unwrap_or_default(), xml_kvp(xml))
-    };
+    let CollInp { coll_name: raw_path, kvp } = CollInp::decode(conn, xml, raw_bytes)?;
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&raw_path)?;
     let parents = kvp.contains_key("recursiveOpr");
     crate::ops::collection::create(&ctx, crate::ops::collection::CreateReq { path, parents }).await?;
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 
@@ -42,15 +34,7 @@ pub(super) async fn handle_rm_coll(
     raw_bytes: &[u8],
 ) -> Result<()> {
     // CollInp_PI: str collName; int flags; int oprType; struct KeyValPair_PI;
-    let (raw_path, kvp) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let p = r.get_cstr().unwrap_or_default();
-        let _flags = r.get_i32();
-        let _opr = r.get_i32();
-        (p, r.get_kvp())
-    } else {
-        (xml_tag(xml, "collName").unwrap_or_default(), xml_kvp(xml))
-    };
+    let CollInp { coll_name: raw_path, kvp } = CollInp::decode(conn, xml, raw_bytes)?;
     use crate::ops::collection::{remove, RemoveMode, RemoveReq};
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&raw_path)?;
@@ -71,12 +55,7 @@ pub(super) async fn handle_open_collection(
     raw_bytes: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let path = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        r.get_cstr().unwrap_or_default()
-    } else {
-        xml_tag(xml, "collName").unwrap_or_default()
-    };
+    let path = CollInp::decode(conn, xml, raw_bytes)?.coll_name;
     let path = path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
 
@@ -103,7 +82,7 @@ pub(super) async fn handle_open_collection(
     let mut c = state.pool.acquire().await?;
     // Subcollections, then data objects with their best replica; ACL-filtered for a non-admin.
     for r in listing::wire_subcollections(&mut c, coll_id, viewer.as_ref()).await? {
-        entries.push_back(CollEntry {
+        entries.push_back(CollEnt {
             obj_type: COLL_OBJ_T,
             coll_name: r.path,
             data_name: String::new(),
@@ -118,7 +97,7 @@ pub(super) async fn handle_open_collection(
         });
     }
     for r in listing::wire_objects(&mut c, coll_id, viewer.as_ref()).await? {
-        entries.push_back(CollEntry {
+        entries.push_back(CollEnt {
             obj_type: DATA_OBJ_T,
             coll_name: path.to_string(),
             data_name: r.name,
@@ -140,7 +119,7 @@ pub(super) async fn handle_open_collection(
     let handle = conn.next_coll_handle;
     conn.next_coll_handle += 1;
     conn.open_colls.insert(handle, OpenCollection { entries });
-    write_msg(stream, "RODS_API_REPLY", handle, "", "", &[]).await?;
+    write_status(stream, handle).await?;
     Ok(())
 }
 
@@ -150,75 +129,14 @@ pub(super) async fn handle_read_collection(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let handle: i32 = if conn.native_prot {
-        NativeReader::new(raw_bytes).get_i32().unwrap_or(-1)
-    } else {
-        xml_tag(xml, "myInt")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(-1)
-    };
+    let IntInp(handle) = IntInp::decode(conn, xml, raw_bytes)?;
     let Some(coll) = conn.open_colls.get_mut(&handle) else {
         return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
     let Some(ent) = coll.entries.pop_front() else {
         return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
-    if conn.native_prot {
-        let mut nb = NativeBuf::new();
-        nb.put_i32(ent.obj_type);
-        nb.put_i32(0); // replNum
-        nb.put_i32(1); // replStatus
-        nb.put_i32(0); // dataMode
-        nb.put_i64(ent.data_size);
-        nb.put_cstr(&ent.coll_name);
-        nb.put_cstr(&ent.data_name);
-        nb.put_cstr(&ent.data_id);
-        nb.put_cstr(&format!("{:011}", ent.create_time));
-        nb.put_cstr(&format!("{:011}", ent.modify_time));
-        nb.put_cstr(&ent.chksum);
-        nb.put_cstr(&ent.resource);
-        nb.put_cstr(&ent.resource); // resc_hier
-        nb.put_cstr(&ent.phy_path);
-        nb.put_cstr(&ent.owner_name);
-        nb.put_cstr("generic"); // dataType
-        nb.put_empty_spec_coll(); // embedded SpecColl_PI
-        let body = nb.into_bytes();
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &body, &[], &[]).await?;
-    } else {
-        let out = format!(
-            "<CollEnt_PI>\n\
-             <objType>{}</objType>\n\
-             <replNum>0</replNum>\n\
-             <replStatus>1</replStatus>\n\
-             <dataMode>0</dataMode>\n\
-             <dataSize>{}</dataSize>\n\
-             <collName>{}</collName>\n\
-             <dataName>{}</dataName>\n\
-             <dataId>{}</dataId>\n\
-             <createTime>{:011}</createTime>\n\
-             <modifyTime>{:011}</modifyTime>\n\
-             <chksum>{}</chksum>\n\
-             <resource>{}</resource>\n\
-             <resc_hier>{}</resc_hier>\n\
-             <phyPath>{}</phyPath>\n\
-             <ownerName>{}</ownerName>\n\
-             <specColl>0</specColl>\n\
-             </CollEnt_PI>\n",
-            ent.obj_type,
-            ent.data_size,
-            xml_escape(&ent.coll_name),
-            xml_escape(&ent.data_name),
-            xml_escape(&ent.data_id),
-            ent.create_time,
-            ent.modify_time,
-            xml_escape(&ent.chksum),
-            xml_escape(&ent.resource),
-            xml_escape(&ent.resource),
-            xml_escape(&ent.phy_path),
-            xml_escape(&ent.owner_name),
-        );
-        write_msg(stream, "RODS_API_REPLY", 0, &out, "", &[]).await?;
-    }
+    write_reply(stream, conn, 0, &ent).await?;
     Ok(())
 }
 
@@ -228,15 +146,9 @@ pub(super) async fn handle_close_collection(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let handle: i32 = if conn.native_prot {
-        NativeReader::new(raw_bytes).get_i32().unwrap_or(-1)
-    } else {
-        xml_tag(xml, "myInt")
-            .and_then(|s| s.trim().parse().ok())
-            .unwrap_or(-1)
-    };
+    let IntInp(handle) = IntInp::decode(conn, xml, raw_bytes)?;
     conn.open_colls.remove(&handle);
-    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
+    write_api_ok(stream, conn).await?;
     Ok(())
 }
 

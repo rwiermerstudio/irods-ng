@@ -5,11 +5,11 @@ use rods_core::{ReplicateRequest, TrimRequest};
 
 use crate::ctx::OpCtx;
 use crate::error::OpError;
-use crate::irods_native::NativeBuf;
-use crate::irods_wire::{write_msg, write_msg_bytes, IrodsStream};
+use crate::irods_wire::IrodsStream;
 use crate::{ops, AppState};
 
 use super::transfer::parse_inp;
+use super::packed::{write_reply, write_status, TransferStat};
 use super::*;
 
 /// iRODS keywords in `DataObjInp.condInput`.
@@ -36,18 +36,7 @@ fn wire_err(e: OpError) -> anyhow::Error {
 /// `TransferStat_PI`: `int numThreads; double bytesWritten; int flags;` ("double" is a
 /// 64-bit integer in iRODS pack instructions).
 async fn write_transfer_stat(stream: &mut IrodsStream, conn: &ConnState, bytes: i64) -> Result<()> {
-    if conn.native_prot {
-        let mut b = NativeBuf::new();
-        b.put_i32(0);
-        b.put_i64(bytes);
-        b.put_i32(0);
-        write_msg_bytes(stream, "RODS_API_REPLY", 0, &b.into_bytes(), &[], &[]).await
-    } else {
-        let xml = format!(
-            "<TransferStat_PI>\n<numThreads>0</numThreads>\n<bytesWritten>{bytes}</bytesWritten>\n<flags>0</flags>\n</TransferStat_PI>\n"
-        );
-        write_msg(stream, "RODS_API_REPLY", 0, &xml, "", &[]).await
-    }
+    write_reply(stream, conn, 0, &TransferStat(bytes)).await
 }
 
 fn kw<'a>(kvp: &'a std::collections::HashMap<String, String>, k: &str) -> Option<&'a str> {
@@ -103,11 +92,7 @@ pub(super) async fn handle_data_obj_trim(
     match ops::replica::trim(&conn.op_ctx(state)?, &req, replica_num).await {
         Ok(r) => {
             let n = r.trimmed_replicas.len() as i32;
-            if conn.native_prot {
-                write_msg_bytes(stream, "RODS_API_REPLY", n, &[], &[], &[]).await
-            } else {
-                write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await
-            }
+            write_status(stream, n).await
         }
         Err(e) => Err(wire_err(e)),
     }

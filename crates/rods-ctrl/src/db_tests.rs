@@ -35,12 +35,12 @@ use uuid::Uuid;
 use crate::internal_api::{internal_msi, InternalMsiReq};
 use crate::mover::FakeMover;
 use crate::irods_wire::{read_msg, write_msg, xml_tag, FrameSink, IrodsMsg};
-use crate::{
-    acl, add_avu, audit, auth, create_collection, create_resource, create_user, delete_avu,
-    delete_object, get_sysmeta, list_avus, list_collection, move_path, native_pw, pam_temp, pep,
-    register_object, resc, run_migrations_and_bootstrap, AppState, AvuListQuery,
-    DeleteObjectQuery, PathQuery,
-};
+use crate::http::avus::{add_avu, delete_avu, list_avus, AvuListQuery};
+use crate::http::collections::{create_collection, list_collection};
+use crate::http::objects::{delete_object, get_sysmeta, move_path, register_object, DeleteObjectQuery};
+use crate::http::resources::create_resource;
+use crate::http::users::create_user;
+use crate::{acl, audit, auth, native_pw, pam_temp, pep, resc, run_migrations_and_bootstrap, AppState, PathQuery};
 
 pub(crate) const ZONE: &str = "tempZone";
 pub(crate) const ADMIN: &str = "rods";
@@ -1049,7 +1049,7 @@ async fn wire_create_write_close_read(pool: PgPool) {
 /// `initiate_upload`, the client's bytes to the (fake) mover, a signed receipt and
 /// `complete_upload`. Returns the new replica's id.
 async fn http_put(e: &Env, path: &str, data: &[u8], force: bool) -> Result<Uuid, ApiErrorT> {
-    let Json(up) = crate::initiate_upload(
+    let Json(up) = crate::http::transfers::initiate_upload(
         State(e.state.clone()),
         e.admin.clone(),
         Json(rods_core::InitiateUploadRequest {
@@ -1069,7 +1069,7 @@ async fn http_put(e: &Env, path: &str, data: &[u8], force: bool) -> Result<Uuid,
         exp: chrono::Utc::now().timestamp() + 60,
     };
     let signed_receipt = rods_core::sign_payload(&receipt, &e.mover_sk).unwrap();
-    crate::complete_upload(State(e.state.clone()), e.admin.clone(), Json(rods_core::CompleteUploadRequest { signed_receipt }))
+    crate::http::transfers::complete_upload(State(e.state.clone()), e.admin.clone(), Json(rods_core::CompleteUploadRequest { signed_receipt }))
         .await?;
     Ok(up.replica_id)
 }
@@ -1119,7 +1119,7 @@ async fn http_upload_new_and_overwrite(pool: PgPool) {
     assert_eq!(replica_statuses(&e.state.pool, &path).await, vec![(0, Stale), (1, Good)]);
 
     // While an upload is in flight the object is locked against another one.
-    let Json(_) = crate::initiate_upload(
+    let Json(_) = crate::http::transfers::initiate_upload(
         State(e.state.clone()),
         e.admin.clone(),
         Json(rods_core::InitiateUploadRequest { logical_path: path.clone(), resource_name: None, size_bytes: 1, force: true }),
@@ -1141,10 +1141,10 @@ async fn http_copy_commits_or_cleans_up(pool: PgPool) {
         let e = &e;
         let src = src.clone();
         async move {
-            crate::copy_object_endpoint(
+            crate::http::transfers::copy_object_endpoint(
                 State(e.state.clone()),
                 e.admin.clone(),
-                Json(crate::CopyObjectRequest { src_path: src, dst_path: dst, resource_name: None, force }),
+                Json(crate::http::transfers::CopyObjectRequest { src_path: src, dst_path: dst, resource_name: None, force }),
             )
             .await
         }

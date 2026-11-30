@@ -12,7 +12,7 @@ use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_inx_ival_pair, xml_inx_val_pair,
     xml_tag, IrodsStream,
 };
-use crate::AppState;
+use crate::{ops, AppState};
 use rods_core::PermissionLevel;
 
 use super::*;
@@ -522,6 +522,21 @@ pub(super) async fn handle_mod_acl(
     }
 }
 
+/// A failed resource admin op as `iadmin` sees it; a missing resource is
+/// `SYS_RESC_DOES_NOT_EXIST`, as on iRODS.
+fn resc_err(e: crate::error::OpError) -> IrodsError {
+    use crate::error::OpError;
+    e.log_if_server_side();
+    let code = match &e {
+        OpError::Invalid(_) => CAT_INVALID_ARGUMENT,
+        OpError::NotFound(_) => -78000, // SYS_RESC_DOES_NOT_EXIST
+        OpError::AlreadyExists(_) | OpError::Conflict(_) => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
+        OpError::Denied(_) => CAT_NO_ACCESS_PERMISSION,
+        _ => SYS_INTERNAL_ERR,
+    };
+    IrodsError::new(code, e.public_message())
+}
+
 fn map_resc_api_err(err: &crate::ApiError) -> i32 {
     use axum::http::StatusCode;
     match err.0 {
@@ -575,31 +590,20 @@ pub(super) async fn handle_general_admin(
     match (action.as_str(), target.as_str()) {
         ("add", "resource") => {
             let (mover_url, vault_path) = rods_core::parse_resc_location(&a4, &a5);
-            if let Err(e) =
-                crate::resc::create_resource_inner(state, &a2, &a3, &mover_url, &vault_path).await
-            {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            let req = ops::resource::CreateReq { name: &a2, kind: &a3, mover_url: &mover_url, vault_path: &vault_path };
+            ops::resource::create(&conn.op_ctx(state)?, req).await.map_err(resc_err)?;
         }
         ("rm", "resource") => {
-            if let Err(e) = crate::resc::delete_resource_inner(state, &a2).await {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            ops::resource::delete(&conn.op_ctx(state)?, &a2).await.map_err(resc_err)?;
         }
         ("modify", "resource") => {
-            if let Err(e) = crate::resc::modify_resource_inner(state, &a2, &a3, &a4).await {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            ops::resource::modify(&conn.op_ctx(state)?, &a2, &a3, &a4).await.map_err(resc_err)?;
         }
         ("add", "childtoresc") => {
-            if let Err(e) = crate::resc::add_child_inner(state, &a2, &a3).await {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            ops::resource::add_child(&conn.op_ctx(state)?, &a2, &a3).await.map_err(resc_err)?;
         }
         ("rm", "childfromresc") => {
-            if let Err(e) = crate::resc::remove_child_inner(state, &a2, &a3).await {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            ops::resource::remove_child(&conn.op_ctx(state)?, &a2, &a3).await.map_err(resc_err)?;
         }
         ("add", "user") => {
             let kind = match a3.as_str() {

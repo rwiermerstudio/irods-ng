@@ -11,6 +11,7 @@ pub(crate) mod collection;
 pub(crate) mod copy;
 pub(crate) mod metadata;
 pub(crate) mod read;
+pub(crate) mod resource;
 pub(crate) mod rename;
 pub(crate) mod stat;
 pub(crate) mod truncate;

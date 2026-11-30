@@ -10,7 +10,7 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 |---|---|
 | `crates/rods-ctrl` | Async control plane and catalog provider. HTTP/JSON API plus the iRODS wire protocol (port 1247, TLS, `XML_PROT` and `NATIVE_PROT`), GenQuery1/2, ACLs, AVUs, resource hierarchies, tickets, quotas, delay server, PEP dispatch, auditing. PostgreSQL 16 via `sqlx`; works through PgBouncer transaction pooling. |
 | `crates/rods-mover` | Stateless data mover. POSIX plus 14 OpenDAL backends (S3/Glacier, GCS, Azure, Swift, SFTP, WebDAV, ...). Every request carries an Ed25519 capability ticket signed by rods-ctrl. |
-| `crates/rods-rule-engine` | Python sidecar running the stock Yoda ruleset (Python rules and iRODS Rule Language). Talks to rods-ctrl over a Unix socket authenticated by `SO_PEERCRED`. |
+| `crates/rods-rule-engine` | Python sidecar running the stock Yoda ruleset (Python rules and iRODS Rule Language). Talks to rods-ctrl over a Unix socket authenticated by `SO_PEERCRED`. Unit tests in `tests/` (`python -m unittest discover -s crates/rods-rule-engine/tests -t crates/rods-rule-engine`, needs `requests`); a broad `except` needs a `noqa: BLE001` reason (ruff in CI). |
 | `crates/rods-genquery2` | GenQuery2 lexer, parser, column catalog and SQL compiler with ACL guardrails. No DB dependency. |
 | `crates/rods-core` | Shared DTOs, 10-level permission model, Ed25519 tickets and session tokens, audit types, the file-only secret loader. |
 | `crates/rods-cli` | BusyBox-style `rods-cli` with iCommands-named symlinks (`ils`, `iput`, `iadmin`, ...) using the HTTP API. |

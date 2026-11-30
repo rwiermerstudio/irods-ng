@@ -39,6 +39,25 @@ jobs:
       - name: Check rods-ctrl layering (SQL only in catalog/, see scripts/check-layering.sh)
         run: scripts/check-layering.sh
 
+  rule-engine:
+    name: Rule engine unit tests (Python)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --quiet requests ruff
+
+      - name: No new broad except blocks (each remaining one says why with noqa BLE001)
+        run: ruff check --select BLE,E722 crates/rods-rule-engine
+
+      - name: Unit tests (server.py, irl.py, genquery.py)
+        run: python -m unittest discover -v -s crates/rods-rule-engine/tests -t crates/rods-rule-engine
+
   build-and-test:
     name: Build & Test (${{ matrix.name }})
     runs-on: ${{ matrix.os }}

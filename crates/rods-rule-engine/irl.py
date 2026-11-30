@@ -7,6 +7,7 @@ unmodified, as well as incoming EXEC_MY_RULE_AN rule bodies from yoda-portal.
 from __future__ import annotations
 
 import glob
+import operator
 import os
 import re
 import shlex
@@ -14,6 +15,8 @@ import sys
 import time
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from pep_proxies import PepDenied
 
 
 class IRLFail(Exception):
@@ -29,6 +32,37 @@ class IRLBreak(Exception):
 
 class IRLSucceed(Exception):
     pass
+
+
+# Failures a rule can observe and handle with errorcode(), errormsg() or applyAllRules,
+# as an iRODS rule can: an explicit `fail` (IRLFail), rule text that does not parse
+# (SyntaxError, from eval() or applyAllRules), a bad conversion or index in a
+# built-in such as int(), elem() or a malformed regex (ValueError, TypeError, LookupError,
+# re.error, ZeroDivisionError), and a microservice whose call to rods-ctrl failed
+# (RuntimeError for an error response, OSError, which includes requests' exceptions, for
+# a network error), and a policy denial (PepDenied, from msiOprDisallowed). Anything
+# else, such as an AttributeError, is a bug in the engine and propagates.
+RULE_ERRORS: Tuple[type, ...] = (
+    IRLFail,
+    SyntaxError,
+    ValueError,
+    TypeError,
+    LookupError,
+    re.error,
+    ZeroDivisionError,
+    RuntimeError,
+    OSError,
+    PepDenied,
+)
+
+
+def rule_error_code(exc: BaseException) -> int:
+    """The iRODS error code of a rule failure: its own code if it has one, else -1."""
+    code = getattr(exc, "code", -1)
+    return code if isinstance(code, int) else -1
+
+
+_COMPARE = {"<": operator.lt, ">": operator.gt, "<=": operator.le, ">=": operator.ge}
 
 
 @dataclass
@@ -927,22 +961,22 @@ class IRLEngine:
                 return bool(re.fullmatch(str(r), str(l)))
             if op == "not_like_regex":
                 return not bool(re.fullmatch(str(r), str(l)))
-            if op in ("<", ">", "<=", ">="):
+            if op in _COMPARE:
+                # Numbers compare as numbers, anything else as strings.
                 try:
-                    lf, rf = float(l), float(r)
-                    return eval(f"lf {op} rf")
-                except Exception:
-                    return eval(f"str(l) {op} str(r)")
+                    return _COMPARE[op](float(l), float(r))
+                except (TypeError, ValueError):
+                    return _COMPARE[op](str(l), str(r))
             if op in ("+", "-", "*", "/", "%"):
                 try:
                     li, ri = int(l), int(r)
-                    if op == "+": return li + ri
-                    if op == "-": return li - ri
-                    if op == "*": return li * ri
-                    if op == "/": return li // ri if ri else 0
-                    if op == "%": return li % ri if ri else 0
-                except Exception:
+                except (TypeError, ValueError):
                     return 0
+                if op == "+": return li + ri
+                if op == "-": return li - ri
+                if op == "*": return li * ri
+                if op == "/": return li // ri if ri else 0
+                return li % ri if ri else 0
         if kind == "call":
             return self._eval_call(node[1], node[2], env, callback, rei)
         return ""
@@ -953,24 +987,18 @@ class IRLEngine:
             try:
                 self._eval_expr(arg_nodes[0], env, callback, rei)
                 return 0
-            except IRLFail as f:
-                return f.code
-            except Exception:
-                return -1
+            except RULE_ERRORS as exc:
+                return rule_error_code(exc)
         if name == "errormsg":
             try:
                 self._eval_expr(arg_nodes[0], env, callback, rei)
                 if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
                     env[arg_nodes[1][1]] = ""
                 return 0
-            except IRLFail as f:
+            except RULE_ERRORS as exc:
                 if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
-                    env[arg_nodes[1][1]] = f.msg or str(f)
-                return f.code
-            except Exception as exc:
-                if len(arg_nodes) > 1 and isinstance(arg_nodes[1], tuple) and arg_nodes[1][0] == "var":
-                    env[arg_nodes[1][1]] = str(exc)
-                return -1
+                    env[arg_nodes[1][1]] = (exc.msg if isinstance(exc, IRLFail) else "") or str(exc)
+                return rule_error_code(exc)
         if name == "failmsg":
             code = int(self._eval_expr(arg_nodes[0], env, callback, rei))
             msg = str(self._eval_expr(arg_nodes[1], env, callback, rei)) if len(arg_nodes) > 1 else ""
@@ -982,7 +1010,7 @@ class IRLEngine:
                     res = self._eval_expr(arg_nodes[0], env, callback, rei)
                     if isinstance(res, str) and res.strip():
                         self.exec_text(res, callback, rei)
-                except Exception:
+                except RULE_ERRORS:
                     pass
             return 0
         if name == "eval":

@@ -1261,3 +1261,15 @@ async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPo
     let shallow = OpCtx::from_internal(&e.state, &alice, false, 0);
     assert_eq!(shallow.pep.depth, 1, "the internal RPC is never at depth 0");
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn physical_paths_leave_out_the_zone_under_every_profile(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "pResc").await;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        let h = write_file(&e, &ctx(&e, &alice, prof), &format!("/{ZONE}/home/{ALICE}/{}/f", prof.name), b"p").await;
+        assert_eq!(h.replica.physical_path, format!("home/{ALICE}/{}/f", prof.name));
+        assert_eq!(replica_row(&e, h.replica.replica_id).await.3, h.replica.physical_path);
+    }
+}

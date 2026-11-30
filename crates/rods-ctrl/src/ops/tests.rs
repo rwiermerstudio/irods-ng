@@ -294,25 +294,10 @@ async fn rename_objects_and_collections(pool: PgPool) {
         rename(&ctx, mv(&format!("{base}/dst/moved_1/sub/ü.txt"), &format!("{base}/dst/b.txt"))).await.unwrap();
         assert_eq!(obj_at(&e, &format!("{base}/dst/b.txt")).await, Some(o));
 
-        // An object onto an existing collection: into it only where the profile says so.
+        // An object onto an existing collection: the name is taken, as in iRODS (`imv` moves
+        // it into the collection on the client side).
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/srcX1"))).await;
-        if prof.rename_into_existing_coll {
-            r.unwrap();
-            assert_eq!(obj_at(&e, &format!("{base}/srcX1/b.txt")).await, Some(o));
-            rename(&ctx, mv(&format!("{base}/srcX1/b.txt"), &format!("{base}/dst/b.txt"))).await.unwrap();
-        } else if prof.rename_checks_dst {
-            assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: {r:?}", prof.name);
-        } else {
-            // No destination check: the object takes the collection's name (as before).
-            r.unwrap();
-            assert_eq!(obj_at(&e, &format!("{base}/srcX1")).await, Some(o));
-            sqlx::query("UPDATE data_objects SET collection_id = (SELECT collection_id FROM collections WHERE path = $1), name = 'b.txt' WHERE object_id = $2")
-                .bind(format!("{base}/dst"))
-                .bind(o)
-                .execute(&e.state.pool)
-                .await
-                .unwrap();
-        }
+        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: {r:?}", prof.name);
 
         // Errors.
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/dst/b.txt"))).await;

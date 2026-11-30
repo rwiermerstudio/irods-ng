@@ -1556,8 +1556,21 @@ async fn cmd_imv(args: &[String]) -> Result<()> {
     }
     let sess = load_session()?;
     let src = resolve_logical_path(&args[0], &sess);
-    let dst = resolve_logical_path(&args[1], &sess);
+    let mut dst = resolve_logical_path(&args[1], &sess);
     let client = http_client();
+    // As iCommands' imv: onto an existing collection means into it.
+    let dst_is_coll = client
+        .get(format!("{}/v1/collections/list", sess.endpoint))
+        .bearer_auth(&sess.token)
+        .query(&[("path", dst.as_str())])
+        .send()
+        .await?
+        .status()
+        .is_success();
+    if dst_is_coll {
+        let name = src.trim_end_matches('/').rsplit('/').next().unwrap_or_default();
+        dst = format!("{}/{name}", dst.trim_end_matches('/'));
+    }
     check_resp(
         client
             .post(format!("{}/v1/objects/move", sess.endpoint))

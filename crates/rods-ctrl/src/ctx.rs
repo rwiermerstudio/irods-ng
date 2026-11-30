@@ -72,10 +72,6 @@ pub(crate) struct Profile {
     pub inherit_acl: InheritAcl,
     /// Rename refuses an existing destination before touching the catalog.
     pub rename_checks_dst: bool,
-    /// Moving a data object onto an existing collection moves it into that collection
-    /// (what `imv obj coll` does on the client side); otherwise the collection's path is
-    /// the destination name.
-    pub rename_into_existing_coll: bool,
 }
 
 impl Profile {
@@ -94,7 +90,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        rename_into_existing_coll: true,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -112,7 +107,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        rename_into_existing_coll: false,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -130,7 +124,6 @@ impl Profile {
         physical_path: PhysPath::WithoutZone,
         inherit_acl: InheritAcl::ByFlag,
         rename_checks_dst: true,
-        rename_into_existing_coll: false,
     };
 }
 
@@ -295,7 +288,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);
         assert_ne!(h, w);
         assert_ne!(w, i);
     }

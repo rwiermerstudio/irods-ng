@@ -848,11 +848,13 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
     set(&wire, grant(&format!("{home}/f"), ADMIN, ReadObject, true)).await.unwrap();
     assert_eq!(rows(ReadObject).await, 1);
 
-    // Principals: `name#zone` on the wire; the internal RPC takes any zone.
+    // Principals: `name#zone`, or `name` in the caller's zone, under every profile.
     let other_zone = format!("{ADMIN}#elsewhere");
-    let r = set(&wire, grant(&home, &other_zone, ReadObject, false)).await.unwrap_err();
-    assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER);
-    set(&internal, grant(&home, &other_zone, ReadObject, false)).await.unwrap();
+    for prof in PROFILES {
+        let r = set(&ctx(&e, &alice, prof), grant(&home, &other_zone, ReadObject, false)).await.unwrap_err();
+        assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER, "{}", prof.name);
+    }
+    set(&internal, grant(&home, &format!("{ADMIN}#{ZONE}"), ReadObject, false)).await.unwrap();
     assert_eq!(rows(ReadObject).await, 2);
     let r = set(&wire, grant(&home, "nobody", ReadObject, false)).await.unwrap_err();
     assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER);

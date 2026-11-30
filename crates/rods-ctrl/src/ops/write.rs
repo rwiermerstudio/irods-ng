@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, OpCtx, PepRescName, PhysPath};
+use crate::ctx::{ChecksumForm, OpCtx, PhysPath};
 use crate::error::{code, OpError};
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
@@ -61,7 +61,8 @@ pub(crate) struct WriteHandle {
     pub purpose: Purpose,
     /// The size the replica has now (0 if new or truncated).
     pub size: u64,
-    /// The resource name the post-PEPs see (`Profile::pep_resc_name`).
+    /// The resource name the post-PEPs see: the root of the replica's hierarchy, as iRODS
+    /// reports `$rescName`.
     pub pep_resc_name: String,
     pub created_object: bool,
     pub was_truncated: bool,
@@ -109,10 +110,6 @@ pub(crate) async fn begin(ctx: &OpCtx<'_>, req: WriteReq) -> Result<WriteHandle,
     begin_in_place(ctx, &req, &coll_path, coll_id, name).await
 }
 
-fn requested_resc(req: &WriteReq) -> String {
-    req.resource.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| "irodsResc".into())
-}
-
 async fn begin_in_place(
     ctx: &OpCtx<'_>,
     req: &WriteReq,
@@ -138,10 +135,7 @@ async fn begin_in_place(
             path: req.path.clone(),
             purpose: req.purpose,
             size: if req.truncate { 0 } else { t.size_bytes.max(0) as u64 },
-            pep_resc_name: match ctx.profile.pep_resc_name {
-                PepRescName::Requested => requested_resc(req),
-                PepRescName::Actual => t.resc_name,
-            },
+            pep_resc_name: crate::resc::root_name(ctx.state, t.resource_id).await?,
             created_object: false,
             was_truncated: req.truncate,
             prior_status: Some(t.status),
@@ -233,10 +227,7 @@ async fn create_replica(
         path: req.path.clone(),
         purpose: req.purpose,
         size: 0,
-        pep_resc_name: match ctx.profile.pep_resc_name {
-            PepRescName::Requested => requested_resc(req),
-            PepRescName::Actual => leaf.name,
-        },
+        pep_resc_name: crate::resc::root_name(ctx.state, leaf.resource_id).await?,
         created_object: true,
         was_truncated: true,
         prior_status: None,
@@ -260,7 +251,7 @@ pub(crate) async fn resume(ctx: &OpCtx<'_>, replica_id: Uuid) -> Result<WriteHan
         path,
         purpose: Purpose::Write,
         size: 0,
-        pep_resc_name: r.resc_name,
+        pep_resc_name: crate::resc::root_name(ctx.state, r.resource_id).await?,
         created_object: r.fresh,
         was_truncated: true,
         prior_status: None,

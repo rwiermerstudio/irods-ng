@@ -54,15 +54,6 @@ pub(crate) enum TrashLayout {
     Flat,
 }
 
-/// The resource name a finished write reports to its post-PEPs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PepRescName {
-    /// The resource the client asked for (`destRescName`/`rescName`), else `irodsResc`.
-    Requested,
-    /// The resource the replica is on.
-    Actual,
-}
-
 /// How a replica checksum is written to the catalog.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChecksumForm {
@@ -118,7 +109,6 @@ pub(crate) struct Profile {
     /// (what `imv obj coll` does on the client side); otherwise the collection's path is
     /// the destination name.
     pub rename_into_existing_coll: bool,
-    pub pep_resc_name: PepRescName,
     pub checksum_form: ChecksumForm,
     pub read_pick: ReadPick,
 }
@@ -142,7 +132,6 @@ impl Profile {
         mkdir_existing_is_error: true,
         trash_layout: TrashLayout::Flat,
         rename_into_existing_coll: true,
-        pep_resc_name: PepRescName::Actual,
         checksum_form: ChecksumForm::Hex,
         read_pick: ReadPick::GoodOnUp,
     };
@@ -165,7 +154,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        pep_resc_name: PepRescName::Requested,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
@@ -188,7 +176,6 @@ impl Profile {
         mkdir_existing_is_error: false,
         trash_layout: TrashLayout::Mirror,
         rename_into_existing_coll: false,
-        pep_resc_name: PepRescName::Actual,
         checksum_form: ChecksumForm::Irods,
         read_pick: ReadPick::FirstPreferGood,
     };
@@ -355,10 +342,6 @@ mod tests {
         assert_eq!((h.physical_path, w.physical_path, i.physical_path), (PhysPath::WithoutZone, PhysPath::WithoutZone, PhysPath::WithoutZone));
         assert_eq!(w.inherit_acl, InheritAcl::ByFlag);
         assert!(h.rename_checks_dst && w.rename_checks_dst && i.rename_checks_dst);
-        assert_eq!(
-            (h.pep_resc_name, w.pep_resc_name, i.pep_resc_name),
-            (PepRescName::Actual, PepRescName::Requested, PepRescName::Actual)
-        );
         assert_eq!(
             (h.checksum_form, w.checksum_form, i.checksum_form),
             (ChecksumForm::Hex, ChecksumForm::Irods, ChecksumForm::Irods)

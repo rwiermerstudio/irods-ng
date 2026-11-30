@@ -325,6 +325,9 @@ pub(crate) async fn commit(
         Overwrite::InPlace => {
             let old = replicas::size_of(&mut tx, h.replica.replica_id).await?;
             replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await?;
+            // The other replicas still hold the old data (iRODS marks them stale too).
+            replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, ReplicaStatus::Good, ReplicaStatus::Stale)
+                .await?;
             objects::touch(&mut tx, h.object_id).await?;
             (old, !h.created_object)
         }

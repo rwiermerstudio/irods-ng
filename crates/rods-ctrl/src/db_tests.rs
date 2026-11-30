@@ -784,6 +784,56 @@ async fn internal_group_membership(pool: PgPool) {
     .await
     .unwrap();
     assert!(member);
+    assert_eq!(
+        sudo("sudo_group_member_remove", serde_json::json!({ "group_name": "research-x", "user_name": format!("{ALICE}#{ZONE}") })).await,
+        0
+    );
+    let members: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM principal_memberships m JOIN principals g ON g.principal_id = m.group_id WHERE g.name = $1",
+    )
+    .bind("research-x")
+    .fetch_one(&e.state.pool)
+    .await
+    .unwrap();
+    assert_eq!(members, 0);
+    // A missing group or user is a no-op.
+    assert_eq!(sudo("sudo_group_member_add", serde_json::json!({ "group_name": "nope", "user_name": ALICE })).await, 0);
+    assert_eq!(sudo("sudo_group_remove", serde_json::json!({ "group_name": "research-x" })).await, 0);
+    assert!(!exists(&e.state.pool, "SELECT 1 FROM principals WHERE name = $1", "research-x").await);
+
+    assert_eq!(sudo("sudo_user_add", serde_json::json!({ "user_name": format!("bob#{ZONE}") })).await, 0);
+    assert!(exists(&e.state.pool, "SELECT 1 FROM principals WHERE name = $1 AND kind = 'user'", "bob").await);
+    assert_eq!(sudo("sudo_user_add", serde_json::json!({ "user_name": "bob" })).await, 0, "adding twice is fine");
+    assert_eq!(sudo("sudo_user_remove", serde_json::json!({ "user_name": "bob" })).await, 0);
+    assert_eq!(sudo("sudo_user_remove", serde_json::json!({ "user_name": "bob" })).await, CAT_INVALID_USER);
+
+    assert_eq!(sudo("no_such_op", serde_json::json!({})).await, SYS_NOT_SUPPORTED);
+}
+
+#[sqlx::test(migrations = false)]
+async fn internal_delay_exec_queues_the_rule(pool: PgPool) {
+    let e = env(pool).await;
+    let (st, data) = msi(
+        &e,
+        "delay_exec",
+        serde_json::json!({
+            "delay_spec": "<PLUSET>60s</PLUSET><EF>1h REPEAT 3 TIMES</EF>",
+            "rule_body": "\n  myRule { writeLine('serverLog', 'x'); }\n",
+        }),
+    )
+    .await;
+    assert_eq!(st, 0);
+    let id = data["rule_exec_id"].as_i64().expect("rule_exec_id");
+    let (name, freq, user, wait): (String, String, String, f64) = sqlx::query_as(
+        "SELECT rule_name, exe_frequency, user_name, EXTRACT(EPOCH FROM next_run_at - now())::float8 \
+         FROM rule_exec WHERE rule_exec_id = $1",
+    )
+    .bind(id)
+    .fetch_one(&e.state.pool)
+    .await
+    .unwrap();
+    assert_eq!((name.as_str(), freq.as_str(), user.as_str()), ("myRule { writeLine('serverLog', 'x'); }", "1h REPEAT 3 TIMES", ADMIN));
+    assert!((50.0..=61.0).contains(&wait), "next run in {wait}s");
 }
 
 // ---------------------------------------------------------------------------------------

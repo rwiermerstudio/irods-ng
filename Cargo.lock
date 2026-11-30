@@ -3652,6 +3652,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
+ "clap",
  "hex",
  "reqwest 0.12.28",
  "rods-core",

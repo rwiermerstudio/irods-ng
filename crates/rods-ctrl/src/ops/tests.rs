@@ -1076,3 +1076,32 @@ async fn quota_counts_and_limits_under_every_profile(pool: PgPool) {
         assert_eq!(counters().await, (3, 5), "{}", prof.name);
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn locked_objects_refuse_writes_renames_and_unlinks_under_every_profile(pool: PgPool) {
+    use super::rename::{rename, RenameReq};
+    use super::unlink::{unlink, UnlinkMode, UnlinkReq};
+    let e = env(pool).await;
+    add_resource(&e, "lResc").await;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        let ctx = ctx(&e, &alice, prof);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+        let h = write_file(&e, &ctx, &path, b"data").await;
+        for status in [ReplicaStatus::Intermediate, ReplicaStatus::WriteLocked] {
+            sqlx::query("UPDATE replicas SET status = $1 WHERE replica_id = $2")
+                .bind(status)
+                .bind(h.replica.replica_id)
+                .execute(&e.state.pool)
+                .await
+                .unwrap();
+            let r = begin(&ctx, wreq(&path, true, false)).await;
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+            let r = rename(&ctx, RenameReq { src: p(&path), dst: p(&format!("{path}2")) }).await;
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+            let r = unlink(&ctx, UnlinkReq { path: p(&path), mode: UnlinkMode::Purge }).await;
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+        }
+        assert_eq!(obj_at(&e, &path).await, Some(h.object_id));
+    }
+}

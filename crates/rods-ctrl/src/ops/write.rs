@@ -122,6 +122,9 @@ async fn begin_in_place(
     let mut c = ctx.state.pool.acquire().await?;
     if let Some(t) = replicas::write_target(&mut c, coll_id, name).await? {
         require_permission(ctx, &mut c, TargetKind::Object, t.object_id, PermissionLevel::ModifyObject).await?;
+        if ctx.profile.locks && replicas::is_locked(&mut c, t.object_id).await? {
+            return Err(OpError::Locked);
+        }
         drop(c);
         let h = WriteHandle {
             object_id: t.object_id,

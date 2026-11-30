@@ -143,7 +143,7 @@ pub(super) async fn handle_specific_query(
     };
     match run(state, conn, sql.trim(), &args).await? {
         Some(rows) => write_rows(stream, conn, &rows).await,
-        None => write_api_err(stream, conn, CAT_UNKNOWN_SPECIFIC_QUERY, "unknown specific query").await,
+        None => Err(IrodsError::new(CAT_UNKNOWN_SPECIFIC_QUERY, "unknown specific query").into()),
     }
 }
 

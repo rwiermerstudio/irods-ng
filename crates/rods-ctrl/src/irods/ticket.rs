@@ -52,13 +52,6 @@ async fn find_ticket(state: &AppState, s: &str) -> Result<Option<(Uuid, Uuid)>> 
     .await?)
 }
 
-async fn reply(stream: &mut IrodsStream, conn: &ConnState, r: std::result::Result<(), (i32, String)>) -> Result<()> {
-    match r {
-        Ok(()) => write_api_ok(stream, conn).await,
-        Err((code, msg)) => write_api_err(stream, conn, code, &msg).await,
-    }
-}
-
 pub(super) async fn handle_ticket_admin(
     stream: &mut IrodsStream,
     state: &AppState,
@@ -68,31 +61,29 @@ pub(super) async fn handle_ticket_admin(
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
     let a = parse_args(conn, xml, raw);
-    let r = match a[0].as_str() {
-        "session" => match find_ticket(state, &a[1]).await? {
-            Some(_) => {
-                conn.ticket = Some(a[1].clone());
-                Ok(())
+    match a[0].as_str() {
+        "session" => {
+            if find_ticket(state, &a[1]).await?.is_none() {
+                return Err(IrodsError::new(CAT_TICKET_INVALID, "no such ticket").into());
             }
-            None => Err((CAT_TICKET_INVALID, "no such ticket".into())),
-        },
+            conn.ticket = Some(a[1].clone());
+        }
         "create" => create(state, &claims, &a[1], &a[2], &a[3]).await?,
         "delete" | "mod" => {
             let Some((tid, owner)) = find_ticket(state, &a[1]).await? else {
                 return Err(IrodsError::new(CAT_TICKET_INVALID, "no such ticket").into());
             };
             if owner != claims.principal_id && !claims.is_admin {
-                Err((CAT_NO_ACCESS_PERMISSION, "not the ticket owner".into()))
+                return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "not the ticket owner").into());
             } else if a[0] == "delete" {
                 sqlx::query("DELETE FROM tickets WHERE ticket_id = $1").bind(tid).execute(&state.pool).await?;
-                Ok(())
             } else {
                 modify(state, tid, &a[2], &a[3]).await?
             }
         }
-        other => Err((SYS_NOT_SUPPORTED, format!("ticket operation '{other}' is not supported"))),
-    };
-    reply(stream, conn, r).await
+        other => return Err(IrodsError::new(SYS_NOT_SUPPORTED, format!("ticket operation '{other}' is not supported")).into()),
+    }
+    write_api_ok(stream, conn).await
 }
 
 async fn create(
@@ -101,24 +92,24 @@ async fn create(
     ticket: &str,
     ttype: &str,
     path: &str,
-) -> Result<std::result::Result<(), (i32, String)>> {
+) -> Result<()> {
     let ttype = ttype.trim().to_ascii_lowercase();
     if ttype != "read" && ttype != "write" {
-        return Ok(Err((CAT_INVALID_ARGUMENT, "ticket type must be read or write".into())));
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "ticket type must be read or write").into());
     }
     if ticket.trim().is_empty() {
-        return Ok(Err((CAT_INVALID_ARGUMENT, "empty ticket string".into())));
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "empty ticket string").into());
     }
     let (kind, target_id, _) = match crate::tickets::resolve_ticket_target(&state.pool, path).await {
         Ok(t) => t,
-        Err(_) => return Ok(Err((USER_FILE_DOES_NOT_EXIST, format!("{path} does not exist")))),
+        Err(_) => return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, format!("{path} does not exist")).into()),
     };
     let need = if ttype == "write" { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
     let have = acl::effective_permission(&state.pool, claims, kind, target_id)
         .await
         .unwrap_or(PermissionLevel::Null);
     if !claims.is_admin && have < need {
-        return Ok(Err((CAT_NO_ACCESS_PERMISSION, "no permission on the target".into())));
+        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission on the target").into());
     }
     let res = sqlx::query(
         "INSERT INTO tickets (ticket_id, ticket_string, ticket_type, target_kind, target_id, owner_id) \
@@ -133,41 +124,41 @@ async fn create(
     .execute(&state.pool)
     .await?;
     if res.rows_affected() == 0 {
-        return Ok(Err((CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "ticket exists".into())));
+        return Err(IrodsError::new(CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, "ticket exists").into());
     }
-    Ok(Ok(()))
+    Ok(())
 }
 
-async fn modify(state: &AppState, tid: Uuid, field: &str, value: &str) -> Result<std::result::Result<(), (i32, String)>> {
+async fn modify(state: &AppState, tid: Uuid, field: &str, value: &str) -> Result<()> {
     let col = match field {
         "uses" => "uses_limit",
         "write-file" | "write_file" => "write_file_limit",
         "write-byte" | "write-bytes" | "write_byte" | "write_bytes" => "write_byte_limit",
         "expire" => {
             let Some(exp) = parse_expiry(value) else {
-                return Ok(Err((CAT_INVALID_ARGUMENT, format!("invalid expiry '{value}'"))));
+                return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("invalid expiry '{value}'")).into());
             };
             sqlx::query("UPDATE tickets SET expires_at = $1 WHERE ticket_id = $2")
                 .bind(exp)
                 .bind(tid)
                 .execute(&state.pool)
                 .await?;
-            return Ok(Ok(()));
+            return Ok(());
         }
         "add" | "remove" => {
-            return Ok(Err((SYS_NOT_SUPPORTED, "ticket host/user/group restrictions are not supported".into())));
+            return Err(IrodsError::new(SYS_NOT_SUPPORTED, "ticket host/user/group restrictions are not supported").into());
         }
-        other => return Ok(Err((CAT_INVALID_ARGUMENT, format!("unknown ticket field '{other}'")))),
+        other => return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("unknown ticket field '{other}'")).into()),
     };
     let Ok(v) = value.trim().parse::<i64>() else {
-        return Ok(Err((CAT_INVALID_ARGUMENT, format!("invalid number '{value}'"))));
+        return Err(IrodsError::new(CAT_INVALID_ARGUMENT, format!("invalid number '{value}'")).into());
     };
     sqlx::query(&format!("UPDATE tickets SET {col} = $1 WHERE ticket_id = $2"))
         .bind(v.max(0))
         .bind(tid)
         .execute(&state.pool)
         .await?;
-    Ok(Ok(()))
+    Ok(())
 }
 
 /// Whether the connection's session ticket grants `write` (or read) access to the object

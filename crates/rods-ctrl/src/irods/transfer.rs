@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use anyhow::Result;
 use sqlx::Row;
 
-use crate::irods_native::{parse_data_obj_inp_native, NativeBuf, NativeReader};
-use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream};
+use crate::irods_native::{NativeBuf, NativeReader};
+use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream};
 use crate::AppState;
 
 use super::data_obj::{close_data_obj, open_data_obj, read_fd, write_fd};
@@ -28,21 +28,10 @@ pub(super) struct PutGetInp {
     pub(super) kvp: HashMap<String, String>,
 }
 
-pub(super) fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> PutGetInp {
-    if conn.native_prot {
-        let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
-        PutGetInp {
-            path: inp.obj_path,
-            data_size: inp.data_size,
-            kvp: inp.kvp,
-        }
-    } else {
-        PutGetInp {
-            path: xml_tag(xml, "objPath").unwrap_or_default(),
-            data_size: xml_tag(xml, "dataSize").and_then(|s| s.parse().ok()).unwrap_or(0),
-            kvp: xml_kvp(xml),
-        }
-    }
+pub(super) fn parse_inp(conn: &ConnState, xml: &str, raw: &[u8]) -> Result<PutGetInp, IrodsError> {
+    use super::packed::{DataObjInp, Decode};
+    let inp = DataObjInp::decode(conn, xml, raw)?;
+    Ok(PutGetInp { path: inp.obj_path, data_size: inp.data_size, kvp: inp.kvp })
 }
 
 /// `PortalOprOut_PI`: `int status; int l1descInx; int numThreads; str chksum[NAME_LEN];
@@ -122,16 +111,11 @@ pub(super) async fn handle_data_obj_put(
     bs: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let inp = parse_inp(conn, xml, raw);
+    let inp = parse_inp(conn, xml, raw)?;
     if !inp.kvp.contains_key("forceFlag") && object_exists(state, &inp.path).await? {
         return Err(IrodsError::new(OVERWRITE_WITHOUT_FORCE_FLAG, "object exists, use -f").into());
     }
-    let fd = match open_data_obj(state, conn, true, &inp.path, PUT_OPEN_FLAGS, &inp.kvp).await? {
-        Ok(fd) => fd,
-        Err((code, msg)) => {
-            return Err(IrodsError::new(code, &msg).into());
-        }
-    };
+    let fd = open_data_obj(state, conn, true, &inp.path, PUT_OPEN_FLAGS, &inp.kvp).await?;
     // iput -K: the client sends its checksum; close_data_obj compares it with the replica's.
     if let (Some(f), Some(want)) = (conn.open_files.get_mut(&fd), inp.kvp.get("verifyChksum")) {
         f.verify_chksum = Some(want.clone());
@@ -145,11 +129,9 @@ pub(super) async fn handle_data_obj_put(
         }
         let status = close_data_obj(state, conn, fd).await?;
         if status < 0 {
-            write_api_err(stream, conn, status, "put failed").await?;
-        } else {
-            write_api_ok(stream, conn).await?;
+            return Err(IrodsError::new(status, "put failed").into());
         }
-        return Ok(());
+        return write_api_ok(stream, conn).await;
     }
     let body = portal_opr_out(conn, fd, "");
     write_reply(stream, conn, 0, body, &[]).await
@@ -163,18 +145,18 @@ pub(super) async fn handle_data_obj_get(
     raw: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let inp = parse_inp(conn, xml, raw);
-    let fd = match open_data_obj(state, conn, false, &inp.path, 0, &inp.kvp).await? {
-        Ok(fd) => fd,
-        Err((code, msg)) => {
-            return Err(IrodsError::new(code, &msg).into());
-        }
-    };
+    let inp = parse_inp(conn, xml, raw)?;
+    let fd = open_data_obj(state, conn, false, &inp.path, 0, &inp.kvp).await?;
     let size = conn.open_files.get(&fd).map(|f| f.size as i64).unwrap_or(0);
     let chksum = stored_checksum(state, conn, fd).await?;
     let _ = inp.data_size;
     if size <= SINGLE_BUF_MAX {
-        let data = read_fd(state, conn, fd, size as usize).await?.unwrap_or_default();
+        // A failed read is reported as the short read below, after the close.
+        let data = match read_fd(state, conn, fd, size as usize).await {
+            Ok(d) => d,
+            Err(e) if e.is::<IrodsError>() => bytes::Bytes::new(),
+            Err(e) => return Err(e),
+        };
         let _ = close_data_obj(state, conn, fd).await?;
         if (data.len() as i64) < size {
             return Err(IrodsError::new(SYS_INTERNAL_ERR, "short read from the mover").into());
@@ -208,9 +190,7 @@ pub(super) async fn handle_opr_complete(
     }
     let status = close_data_obj(state, conn, v).await?;
     if status < 0 {
-        write_api_err(stream, conn, status, "transfer failed").await?;
-    } else {
-        write_api_ok(stream, conn).await?;
+        return Err(IrodsError::new(status, "transfer failed").into());
     }
-    Ok(())
+    write_api_ok(stream, conn).await
 }

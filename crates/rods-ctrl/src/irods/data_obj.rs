@@ -6,16 +6,15 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::acl;
-use crate::irods_native::{
-    parse_data_obj_inp_native, parse_opened_data_obj_inp_native, NativeBuf, NativeReader,
-};
+use crate::irods_native::NativeBuf;
 use crate::irods_wire::{
-    write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream,
+    write_msg, write_msg_bytes, xml_escape, IrodsStream,
 };
 use crate::mover;
 use crate::ops;
 use crate::AppState;
 
+use super::packed::{DataObjCopyInp, DataObjInp, Decode, OpenedDataObjInp};
 use super::replica_tokens;
 use super::*;
 
@@ -71,22 +70,15 @@ pub(super) async fn handle_obj_stat(
 ) -> Result<()> {
     use crate::error::OpError;
     let ctx = conn.op_ctx(state)?;
-    let raw = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        parse_data_obj_inp_native(&mut r).obj_path
-    } else {
-        xml_tag(xml, "objPath").unwrap_or_default()
-    };
+    let raw = DataObjInp::decode(conn, xml, raw_bytes)?.obj_path;
     let raw = if raw.trim_end_matches('/').is_empty() { "/" } else { raw.as_str() };
     let Ok(path) = crate::path::LogicalPath::parse(raw) else {
-        write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
-        return Ok(());
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let s = match ops::stat::stat(&ctx, &path).await {
         Ok(s) => s,
         Err(OpError::NotFound(_)) => {
-            write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
-            return Ok(());
+            return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
         }
         // Without ReadMetadata only a session ticket shows the target; otherwise it does
         // not exist.
@@ -122,22 +114,9 @@ pub(super) async fn handle_data_obj_open(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (path, open_flags, kvp) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let inp = parse_data_obj_inp_native(&mut r);
-        (inp.obj_path, inp.open_flags, inp.kvp)
-    } else {
-        let p = xml_tag(xml, "objPath").unwrap_or_default();
-        let f: i32 = xml_tag(xml, "openFlags")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        (p, f, xml_kvp(xml))
-    };
-    match open_data_obj(state, conn, is_create, &path, open_flags, &kvp).await? {
-        Ok(fd) => write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await?,
-        Err((code, msg)) => write_api_err(stream, conn, code, &msg).await?,
-    }
-    Ok(())
+    let inp = DataObjInp::decode(conn, xml, raw_bytes)?;
+    let fd = open_data_obj(state, conn, is_create, &inp.obj_path, inp.open_flags, &inp.kvp).await?;
+    write_msg(stream, "RODS_API_REPLY", fd, "", "", &[]).await
 }
 
 /// Open (or create) a data object for the session and return its descriptor, or an iRODS
@@ -152,10 +131,10 @@ pub(super) async fn open_data_obj(
     path: &str,
     open_flags: i32,
     kvp: &HashMap<String, String>,
-) -> Result<std::result::Result<i32, (i32, String)>> {
+) -> Result<i32> {
     let claims = match require_auth(conn) {
         Ok(c) => c.clone(),
-        Err(e) => return Ok(Err((e.code, e.msg))),
+        Err(e) => return Err(e.into()),
     };
     let path = path.to_string();
     let resc_hint = kvp.get("destRescName").or_else(|| kvp.get("rescName")).map(|s| s.as_str());
@@ -171,16 +150,16 @@ pub(super) async fn open_data_obj(
     let token_replica = match token_replica {
         None => None,
         Some(Ok(rid)) => Some(rid),
-        Some(Err(())) => return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token".into()))),
+        Some(Err(())) => return Err(IrodsError::new(SYS_REPLICA_ACCESS_TOKEN_INVALID, "unknown or expired replica token").into()),
     };
     let secondary = token_replica.is_some();
 
     if writable && !secondary {
         if conn.open_files.len() >= MAX_OPEN_FILES {
-            return Ok(Err((SYS_INTERNAL_ERR, String::new())));
+            return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
         }
         let Ok(lpath) = crate::path::LogicalPath::parse(&path) else {
-            return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+            return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
         };
         let mut scope = conn.pep_scope();
         scope.cond_input = kvp.clone();
@@ -199,7 +178,7 @@ pub(super) async fn open_data_obj(
         };
         let h = match ops::write::begin(&ctx, req).await {
             Ok(h) => h,
-            Err(e) => return wire_op_error(e),
+            Err(e) => return Err(wire_op_error(e)),
         };
         let fd = conn.next_fd;
         conn.next_fd += 1;
@@ -225,7 +204,7 @@ pub(super) async fn open_data_obj(
                 write: Some(h),
             },
         );
-        return Ok(Ok(fd));
+        return Ok(fd);
     }
 
     if writable {
@@ -245,19 +224,19 @@ pub(super) async fn open_data_obj(
             )
             .await
         {
-            return Ok(Err((code, reason)));
+            return Err(IrodsError::new(code, &reason).into());
         }
     }
 
     let Some((coll_path, obj_name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
     let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
 
     let Some(coll_id) = crate::catalog::collections::find_id_raw(&mut *state.pool.acquire().await?, coll_path)
     .await?
     else {
-        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
     let existing = sqlx::query(
@@ -275,13 +254,13 @@ pub(super) async fn open_data_obj(
     .await?;
     let Some(row) = existing else {
         if secondary {
-            return Ok(Err((SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object".into())));
+            return Err(IrodsError::new(SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object").into());
         }
-        return Ok(Err((USER_FILE_DOES_NOT_EXIST, String::new())));
+        return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
     if conn.open_files.len() >= MAX_OPEN_FILES {
-        return Ok(Err((SYS_INTERNAL_ERR, String::new())));
+        return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
 
     let object_id: Uuid = row.get(0);
@@ -298,7 +277,7 @@ pub(super) async fn open_data_obj(
         // A session ticket (iget -t) grants reads; write tickets are not supported here.
         && (writable || !super::ticket::ticket_allows(state, conn, &path, Some(object_id), false, true).await?)
     {
-        return Ok(Err((CAT_NO_ACCESS_PERMISSION, String::new())));
+        return Err(IrodsError::code(CAT_NO_ACCESS_PERMISSION).into());
     }
 
     let fd = conn.next_fd;
@@ -327,21 +306,21 @@ pub(super) async fn open_data_obj(
             write: None,
         },
     );
-    Ok(Ok(fd))
+    Ok(fd)
 }
 
-/// A service-layer error as the `(code, message)` an open answers with; server-side
-/// failures (database) take the connection's usual error path.
-fn wire_op_error<T>(e: crate::error::OpError) -> Result<std::result::Result<T, (i32, String)>> {
+/// A service-layer error as the reply an open answers with; server-side failures
+/// (database) take the connection's usual error path.
+fn wire_op_error(e: crate::error::OpError) -> anyhow::Error {
     use crate::error::OpError;
     match e {
-        OpError::Internal(_) => Err(e.into()),
-        OpError::Policy { code, reason } => Ok(Err((code, reason))),
+        OpError::Internal(_) => e.into(),
+        OpError::Policy { code, reason } => IrodsError::new(code, reason).into(),
         OpError::Mover(ref err) => {
             tracing::error!(error = %format!("{err:#}"), "preparing the replica failed");
-            Ok(Err((e.irods_code(), format!("{err:#}"))))
+            IrodsError::new(e.irods_code(), format!("{err:#}")).into()
         }
-        other => Ok(Err((other.irods_code(), String::new()))),
+        other => IrodsError::code(other.irods_code()).into(),
     }
 }
 
@@ -352,20 +331,10 @@ pub(super) async fn handle_data_obj_read(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (fd, len) = if conn.native_prot {
-        let inp = parse_opened_data_obj_inp_native(raw_bytes);
-        (inp.l1desc_inx, inp.len.max(0) as usize)
-    } else {
-        (
-            xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1),
-            xml_tag(xml, "len").and_then(|s| s.parse().ok()).unwrap_or(0),
-        )
-    };
-    match read_fd(state, conn, fd, len).await? {
-        Ok(slice) => write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await?,
-        Err(code) => write_api_err(stream, conn, code, "read failed").await?,
-    }
-    Ok(())
+    let inp = OpenedDataObjInp::decode(conn, xml, raw_bytes)?;
+    let (fd, len) = (inp.l1desc_inx, inp.len.max(0) as usize);
+    let slice = read_fd(state, conn, fd, len).await?;
+    write_msg(stream, "RODS_API_REPLY", slice.len() as i32, "", "", &slice).await
 }
 
 /// Wait for the descriptor's queued writes. `Err` with the first failure, which also stays
@@ -391,16 +360,16 @@ pub(super) async fn read_fd(
     conn: &mut ConnState,
     fd: i32,
     len: usize,
-) -> Result<std::result::Result<bytes::Bytes, i32>> {
+) -> Result<bytes::Bytes> {
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        return Ok(Err(SYS_INTERNAL_ERR));
+        return Err(IrodsError::new(SYS_INTERNAL_ERR, "read failed").into());
     };
     // Reads must see this descriptor's own writes.
     if flush_writes(f).await.is_err() {
-        return Ok(Err(SYS_INTERNAL_ERR));
+        return Err(IrodsError::new(SYS_INTERNAL_ERR, "read failed").into());
     }
     if len == 0 || f.offset >= f.size {
-        return Ok(Ok(bytes::Bytes::new()));
+        return Ok(bytes::Bytes::new());
     }
     let want = (len as u64).min(f.size - f.offset);
     let loc = f.loc();
@@ -416,7 +385,7 @@ pub(super) async fn read_fd(
         Ok(b) => b,
         Err(e) => {
             tracing::error!(path = %f.logical_path, error = %e, "mover read failed");
-            return Ok(Err(SYS_INTERNAL_ERR));
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, "read failed").into());
         }
     };
     f.offset += slice.len() as u64;
@@ -425,7 +394,7 @@ pub(super) async fn read_fd(
         let next = (len as u64).min(f.size - f.offset);
         f.read_ahead = Some(fd_io::ReadAhead::start(state.mover.clone(), loc, f.offset, next));
     }
-    Ok(Ok(slice))
+    Ok(slice)
 }
 
 pub(super) async fn handle_data_obj_write(
@@ -436,18 +405,12 @@ pub(super) async fn handle_data_obj_write(
     raw_bytes: &[u8],
     bs: Vec<u8>,
 ) -> Result<()> {
-    let fd = if conn.native_prot {
-        parse_opened_data_obj_inp_native(raw_bytes).l1desc_inx
-    } else {
-        xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
-    };
+    let fd = OpenedDataObjInp::decode(conn, xml, raw_bytes)?.l1desc_inx;
     let n = write_fd(state, conn, fd, bytes::Bytes::from(bs)).await?;
     if n < 0 {
-        write_api_err(stream, conn, n, "write failed").await?;
-    } else {
-        write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await?;
+        return Err(IrodsError::new(n, "write failed").into());
     }
-    Ok(())
+    write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await
 }
 
 /// Write `bs` at the descriptor's offset. Returns the byte count or an iRODS error code.
@@ -485,16 +448,8 @@ pub(super) async fn handle_data_obj_lseek(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (fd, offset, whence) = if conn.native_prot {
-        let inp = parse_opened_data_obj_inp_native(raw_bytes);
-        (inp.l1desc_inx, inp.offset, inp.whence)
-    } else {
-        (
-            xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1),
-            xml_tag(xml, "offset").and_then(|s| s.parse().ok()).unwrap_or(0),
-            xml_tag(xml, "whence").and_then(|s| s.parse().ok()).unwrap_or(0),
-        )
-    };
+    let inp = OpenedDataObjInp::decode(conn, xml, raw_bytes)?;
+    let (fd, offset, whence) = (inp.l1desc_inx, inp.offset, inp.whence);
     let Some(f) = conn.open_files.get_mut(&fd) else {
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     };
@@ -523,18 +478,12 @@ pub(super) async fn handle_data_obj_close(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let fd = if conn.native_prot {
-        parse_opened_data_obj_inp_native(raw_bytes).l1desc_inx
-    } else {
-        xml_tag(xml, "l1descInx").and_then(|s| s.parse().ok()).unwrap_or(-1)
-    };
+    let fd = OpenedDataObjInp::decode(conn, xml, raw_bytes)?.l1desc_inx;
     let status = close_data_obj(state, conn, fd).await?;
     if status < 0 {
-        write_api_err(stream, conn, status, "close failed").await?;
-    } else {
-        write_api_ok(stream, conn).await?;
+        return Err(IrodsError::new(status, "close failed").into());
     }
-    Ok(())
+    write_api_ok(stream, conn).await
 }
 
 /// Close a descriptor: finalize a written replica (size, checksum, PEPs). Returns 0, or
@@ -595,13 +544,7 @@ pub(super) async fn handle_data_obj_unlink(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (path, kvp) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let inp = parse_data_obj_inp_native(&mut r);
-        (inp.obj_path, inp.kvp)
-    } else {
-        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
-    };
+    let DataObjInp { obj_path: path, kvp, .. } = DataObjInp::decode(conn, xml, raw_bytes)?;
     use crate::ops::unlink::{unlink, UnlinkMode, UnlinkReq};
     let ctx = conn.op_ctx(state)?;
     let path = crate::path::LogicalPath::parse(&path)?;
@@ -620,18 +563,7 @@ pub(super) async fn handle_data_obj_rename(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (src_owned, dst_owned) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let s = parse_data_obj_inp_native(&mut r).obj_path;
-        let d = parse_data_obj_inp_native(&mut r).obj_path;
-        (s, d)
-    } else {
-        let paths = crate::irods_wire::xml_all_tags(xml, "objPath");
-        if paths.len() < 2 {
-            return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
-        }
-        (paths[0].clone(), paths[1].clone())
-    };
+    let DataObjCopyInp { src: src_owned, dst: dst_owned } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
     let ctx = conn.op_ctx(state)?;
     let src = crate::path::LogicalPath::parse(&src_owned)?;
     let dst = crate::path::LogicalPath::parse(&dst_owned)?;
@@ -648,16 +580,8 @@ pub(super) async fn handle_data_obj_truncate(
     raw_bytes: &[u8],
 ) -> Result<()> {
     let ctx = conn.op_ctx(state)?;
-    let (path, new_size) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let inp = parse_data_obj_inp_native(&mut r);
-        (inp.obj_path, inp.data_size.max(0) as u64)
-    } else {
-        (
-            xml_tag(xml, "objPath").unwrap_or_default(),
-            xml_tag(xml, "dataSize").and_then(|s| s.parse().ok()).unwrap_or(0),
-        )
-    };
+    let inp = DataObjInp::decode(conn, xml, raw_bytes)?;
+    let (path, new_size) = (inp.obj_path, inp.data_size.max(0) as u64);
     let Ok(path) = crate::path::LogicalPath::parse(&path) else {
         return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
@@ -674,12 +598,7 @@ pub(super) async fn handle_data_obj_chksum(
     raw: &[u8],
 ) -> Result<()> {
     let ctx = conn.op_ctx(state)?;
-    let (path, kvp) = if conn.native_prot {
-        let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
-        (inp.obj_path, inp.kvp)
-    } else {
-        (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
-    };
+    let DataObjInp { obj_path: path, kvp, .. } = DataObjInp::decode(conn, xml, raw)?;
     let Ok(path) = crate::path::LogicalPath::parse(&path) else {
         return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
     };
@@ -709,18 +628,7 @@ pub(super) async fn handle_data_obj_copy(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let (src_owned, dst_owned) = if conn.native_prot {
-        let mut r = NativeReader::new(raw_bytes);
-        let s = parse_data_obj_inp_native(&mut r).obj_path;
-        let d = parse_data_obj_inp_native(&mut r).obj_path;
-        (s, d)
-    } else {
-        let paths = crate::irods_wire::xml_all_tags(xml, "objPath");
-        if paths.len() < 2 {
-            return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
-        }
-        (paths[0].clone(), paths[1].clone())
-    };
+    let DataObjCopyInp { src: src_owned, dst: dst_owned } = DataObjCopyInp::decode(conn, xml, raw_bytes)?;
     if src_owned.is_empty() || dst_owned.is_empty() {
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }

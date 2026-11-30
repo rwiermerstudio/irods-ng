@@ -494,6 +494,32 @@ async fn wire_error_reply_keeps_connection(pool: PgPool) {
     assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T);
 }
 
+/// Handlers return their errors; the dispatcher writes the reply and audits its code.
+#[sqlx::test(migrations = false)]
+async fn wire_handler_errors_become_replies(pool: PgPool) {
+    let e = env(pool).await;
+    let mut w = Wire::connect(&e.state, ADMIN, ADMIN_PW).await;
+    let r = w.call(DATA_OBJ_OPEN_AN, &data_obj_inp(&format!("{HOME}/missing"), &[])).await;
+    assert_eq!(r.int_info, USER_FILE_DOES_NOT_EXIST, "{}", r.error_msg);
+    assert_eq!(w.call(DATA_OBJ_READ_AN, &opened(42, 10)).await.int_info, SYS_INTERNAL_ERR);
+    let ticket = |op: &str| format!("<ticketAdminInp_PI>\n<arg1>{op}</arg1>\n<arg2>t</arg2>\n<arg3></arg3>\n<arg4></arg4>\n<arg5></arg5>\n<arg6></arg6>\n</ticketAdminInp_PI>\n");
+    assert_eq!(w.call(TICKET_ADMIN_AN, &ticket("frobnicate")).await.int_info, SYS_NOT_SUPPORTED);
+    assert_eq!(w.call(TICKET_ADMIN_AN, &ticket("session")).await.int_info, CAT_TICKET_INVALID);
+    // Still serving.
+    let r = w.call(OBJ_STAT_AN, &data_obj_inp(HOME, &[])).await;
+    assert_eq!(r.int_info, rods_core::irods::obj_type::COLL_OBJ_T);
+    let mut open = None;
+    for _ in 0..50 {
+        let evs = audit_events(&e, 1).await;
+        open = evs.into_iter().find(|v| v["access"]["action"] == "data.open");
+        if open.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(open.expect("open audited")["outcome"]["code"].as_i64(), Some(USER_FILE_DOES_NOT_EXIST as i64));
+}
+
 /// C5: a database error inside a handler is answered, not a dropped connection.
 #[sqlx::test(migrations = false)]
 async fn wire_database_error_is_answered(pool: PgPool) {

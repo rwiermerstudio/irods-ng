@@ -19,6 +19,11 @@ const REPL_NUM_KW: &str = "replNum";
 const COPIES_KW: &str = "copies";
 const DEF_RESC_NAME_KW: &str = "defRescName";
 
+/// An HTTP-layer error as the wire reply it becomes.
+fn wire_err(e: ApiError) -> anyhow::Error {
+    IrodsError::new(api_error_code(&e), e.1).into()
+}
+
 fn api_error_code(e: &ApiError) -> i32 {
     tracing::warn!(status = %e.0, error = %e.1, "replica operation failed");
     match e.0 {
@@ -78,11 +83,11 @@ pub(super) async fn handle_data_obj_repl(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let inp = parse_inp(conn, xml, raw);
+    let inp = parse_inp(conn, xml, raw)?;
     let dest = kw(&inp.kvp, DEST_RESC_NAME_KW).or_else(|| kw(&inp.kvp, DEF_RESC_NAME_KW));
     match replicate(state, &claims, &inp.path, dest).await {
         Ok(bytes) => write_transfer_stat(stream, conn, bytes).await,
-        Err(e) => write_api_err(stream, conn, api_error_code(&e), &e.1).await,
+        Err(e) => Err(wire_err(e)),
     }
 }
 
@@ -95,7 +100,7 @@ pub(super) async fn handle_data_obj_trim(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let inp = parse_inp(conn, xml, raw);
+    let inp = parse_inp(conn, xml, raw)?;
     let replica_num = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let req = TrimRequest {
         logical_path: inp.path.clone(),
@@ -111,7 +116,7 @@ pub(super) async fn handle_data_obj_trim(
                 write_msg(stream, "RODS_API_REPLY", n, "", "", &[]).await
             }
         }
-        Err(e) => write_api_err(stream, conn, api_error_code(&e), &e.1).await,
+        Err(e) => Err(wire_err(e)),
     }
 }
 
@@ -124,7 +129,7 @@ pub(super) async fn handle_data_obj_phymv(
     raw: &[u8],
 ) -> Result<()> {
     let claims = require_auth(conn)?.clone();
-    let inp = parse_inp(conn, xml, raw);
+    let inp = parse_inp(conn, xml, raw)?;
     let Some(dest) = kw(&inp.kvp, DEST_RESC_NAME_KW).map(str::to_string) else {
         return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
     };
@@ -152,7 +157,7 @@ pub(super) async fn handle_data_obj_phymv(
     }
     let bytes = match replicate(state, &claims, &inp.path, Some(&dest)).await {
         Ok(b) => b,
-        Err(e) => return write_api_err(stream, conn, api_error_code(&e), &e.1).await,
+        Err(e) => return Err(wire_err(e)),
     };
     let req = TrimRequest {
         logical_path: inp.path.clone(),
@@ -161,6 +166,6 @@ pub(super) async fn handle_data_obj_phymv(
     };
     match crate::repl::trim_inner(state, &claims, &req, Some(src_num)).await {
         Ok(_) => write_transfer_stat(stream, conn, bytes).await,
-        Err(e) => write_api_err(stream, conn, api_error_code(&e), &e.1).await,
+        Err(e) => Err(wire_err(e)),
     }
 }

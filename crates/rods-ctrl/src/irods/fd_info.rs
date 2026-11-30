@@ -73,7 +73,7 @@ pub(super) async fn handle_get_file_descriptor_info(
     let fd = fd_of(&json_input(conn, xml, raw));
     match describe_fd(state, conn, fd).await? {
         Some(reply) => write_json_reply(stream, conn, &reply).await,
-        None => write_api_err(stream, conn, SYS_FILE_DESC_OUT_OF_RANGE, "no such file descriptor").await,
+        None => Err(IrodsError::new(SYS_FILE_DESC_OUT_OF_RANGE, "no such file descriptor").into()),
     }
 }
 
@@ -131,22 +131,11 @@ pub(super) async fn handle_replica_open(
     raw: &[u8],
 ) -> Result<()> {
     require_auth(conn)?;
-    let (path, flags, kvp) = if conn.native_prot {
-        let inp = crate::irods_native::parse_data_obj_inp_native(&mut NativeReader::new(raw));
-        (inp.obj_path, inp.open_flags, inp.kvp)
-    } else {
-        (
-            xml_tag(xml, "objPath").unwrap_or_default(),
-            xml_tag(xml, "openFlags").and_then(|v| v.parse().ok()).unwrap_or(0),
-            crate::irods_wire::xml_kvp(xml),
-        )
-    };
+    use super::packed::{DataObjInp, Decode};
+    let DataObjInp { obj_path: path, open_flags: flags, kvp, .. } = DataObjInp::decode(conn, xml, raw)?;
     const O_CREAT: i32 = 0o100;
     let create = flags & O_CREAT != 0 && !super::transfer::object_exists(state, &path).await?;
-    let fd = match super::data_obj::open_data_obj(state, conn, create, &path, flags, &kvp).await? {
-        Ok(fd) => fd,
-        Err((code, msg)) => return write_api_err(stream, conn, code, &msg).await,
-    };
+    let fd = super::data_obj::open_data_obj(state, conn, create, &path, flags, &kvp).await?;
     let info = describe_fd(state, conn, fd).await?.unwrap_or(serde_json::Value::Null);
     write_json_reply_status(stream, conn, fd, &info).await
 }
@@ -167,25 +156,16 @@ pub(super) async fn handle_replica_close(
     let flag = |k: &str| inp.get(k).and_then(|x| x.as_bool()).unwrap_or(true);
     let finalize = flag("update_size") || flag("update_status") || flag("compute_checksum");
     let Some(f) = conn.open_files.get_mut(&fd) else {
-        write_api_err(
-            stream,
-            conn,
-            SYS_FILE_DESC_OUT_OF_RANGE,
-            "no such file descriptor",
-        )
-        .await?;
-        return Ok(());
+        return Err(IrodsError::new(SYS_FILE_DESC_OUT_OF_RANGE, "no such file descriptor").into());
     };
     if !finalize {
         f.dirty = false;
     }
     let status = close_data_obj(state, conn, fd).await?;
     if status < 0 {
-        write_api_err(stream, conn, status, "replica close failed").await?;
-    } else {
-        write_api_ok(stream, conn).await?;
+        return Err(IrodsError::new(status, "replica close failed").into());
     }
-    Ok(())
+    write_api_ok(stream, conn).await
 }
 
 #[cfg(test)]

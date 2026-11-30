@@ -173,7 +173,7 @@ pub(super) async fn handle_gen_query(
         }
         Err(e) => {
             warn!(error = %e, "GenQuery1 failed");
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, &e.to_string()).await?;
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, e.to_string()).into());
         }
     }
     Ok(())
@@ -372,10 +372,10 @@ pub(super) async fn handle_exec_rule(
         }
         Ok(r) => {
             let txt = r.text().await.unwrap_or_default();
-            write_api_err(stream, conn, FAIL_ACTION_ENCOUNTERED_ERR, &txt).await?;
+            return Err(IrodsError::new(FAIL_ACTION_ENCOUNTERED_ERR, txt).into());
         }
         Err(e) => {
-            write_api_err(stream, conn, SYS_INTERNAL_ERR, &format!("rule engine unreachable: {e}")).await?;
+            return Err(IrodsError::new(SYS_INTERNAL_ERR, format!("rule engine unreachable: {e}")).into());
         }
     }
     Ok(())
@@ -513,14 +513,13 @@ pub(super) async fn handle_mod_acl(
         (_, Err(e)) => Err(e),
     };
     match result {
-        Ok(()) => write_api_ok(stream, conn).await?,
-        Err(OpError::Policy { code, reason }) => return Err(IrodsError::new(code, &reason).into()),
+        Ok(()) => write_api_ok(stream, conn).await,
+        Err(OpError::Policy { code, reason }) => Err(IrodsError::new(code, &reason).into()),
         Err(e) => {
             e.log_if_server_side();
-            write_api_err(stream, conn, e.irods_code(), "ACL change failed").await?
+            Err(IrodsError::new(e.irods_code(), "ACL change failed").into())
         }
     }
-    Ok(())
 }
 
 fn map_resc_api_err(err: &crate::ApiError) -> i32 {
@@ -645,14 +644,11 @@ pub(super) async fn handle_general_admin(
                 match decoded {
                     Some(pw) if !pw.is_empty() => pw,
                     _ => {
-                        write_api_err(
-                            stream,
-                            conn,
+                        return Err(IrodsError::new(
                             CAT_INVALID_ARGUMENT,
                             "cannot decode the obfuscated password (session not natively authenticated)",
                         )
-                        .await?;
-                        return Ok(());
+                        .into());
                     }
                 }
             } else {

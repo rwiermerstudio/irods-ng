@@ -11,8 +11,8 @@ the service layer (`ops/`) and a non-Yoda case turns out to be unimplemented.
 - **PEP coverage.** Only the 23 policy enforcement points in `crates/rods-ctrl/src/pep.rs`
   (`PepId`) are fired. Stock iRODS has many more dynamic PEPs (`pep_api_*_pre/post` for
   every API, `pep_resource_*`, `pep_database_*`).
-- **PEPs per front end.** Pre-PEPs fire on the iRODS wire protocol and the HTTP API,
-  post-PEPs on all three front ends. The internal RPC fires no pre-PEPs yet. The HTTP API
+- **PEPs per front end.** Pre- and post-PEPs fire on all three front ends; ops called
+  back from a rule run at the rule engine's PEP depth (`X-Rods-Pep-Depth`). The HTTP API
   still skips `acPostProcForPut` (`Profile::put_post_pep`) and the AVU PEPs (see below);
   see `Profile` in `crates/rods-ctrl/src/ctx.rs`.
 - **Rule languages.** iRODS Rule Language support lives in the Python sidecar

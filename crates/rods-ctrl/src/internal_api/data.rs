@@ -18,7 +18,7 @@ use crate::{acl, mover, ops, ApiError, AppState};
 const READ_OBJECT_MAX: u64 = 64 * 1024 * 1024;
 
 fn ctx<'a>(state: &'a AppState, claims: &'a SessionClaims) -> OpCtx<'a> {
-    OpCtx::from_internal(state, claims, claims.is_admin)
+    OpCtx::from_internal(state, claims, claims.is_admin, super::pep_depth())
 }
 
 fn missing() -> Reply {

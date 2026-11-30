@@ -1196,3 +1196,50 @@ async fn an_in_place_overwrite_marks_the_other_replicas_stale(pool: PgPool) {
         assert_eq!(replica_row(&e, other).await.0, ReplicaStatus::Stale, "{}", prof.name);
     }
 }
+
+/// A native policy that refuses every PEP it is asked about and records which ones.
+struct DenyAndRecord(std::sync::Mutex<Vec<crate::pep::PepId>>);
+
+impl crate::pep::PepHandler for DenyAndRecord {
+    fn handles(&self, _: crate::pep::PepId) -> bool {
+        true
+    }
+    fn evaluate<'a>(
+        &'a self,
+        id: crate::pep::PepId,
+        _: &'a crate::pep::PepContext,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::pep::PepResolution> + Send + 'a>> {
+        self.0.lock().unwrap().push(id);
+        Box::pin(async { crate::pep::PepResolution::Deny { code: -818_000, reason: "test policy".into() } })
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPool) {
+    use crate::pep::{PepDispatcher, PepExtensions, PepId};
+    let mut e = env(pool).await;
+    let policy = std::sync::Arc::new(DenyAndRecord(Default::default()));
+    let ext = PepExtensions { handlers: vec![policy.clone()], ..Default::default() };
+    // An engine URL nobody listens on: the native handler answers first.
+    let pep = PepDispatcher::new_with_audit(
+        Some("http://127.0.0.1:9".into()),
+        true,
+        crate::audit::AuditEmitter::noop(),
+        ext,
+        Default::default(),
+    );
+    pep.load_manifest(&["py_acPreprocForCollCreate".into()], "test");
+    e.state.pep = pep;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        policy.0.lock().unwrap().clear();
+        let r = create(&ctx(&e, &alice, prof), CreateReq { path: p(&format!("/{ZONE}/home/{ALICE}/{}", prof.name)), parents: false }).await;
+        if prof.pre_peps {
+            assert!(matches!(r, Err(OpError::Policy { code: -818_000, .. })), "{}: {r:?}", prof.name);
+            assert_eq!(*policy.0.lock().unwrap(), [PepId::AcPreprocForCollCreate], "{}", prof.name);
+        } else {
+            r.unwrap();
+            assert!(policy.0.lock().unwrap().is_empty(), "{}", prof.name);
+        }
+    }
+}

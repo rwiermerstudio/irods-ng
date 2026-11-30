@@ -650,8 +650,8 @@ async fn msi_op(
             // piecewise instead of moving the whole object as one base64 string. Without
             // them the whole object is returned, up to READ_OBJECT_MAX.
             let path = s("path");
-            require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
-            let Some(src) = replica_for_path(&state, &path).await? else {
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let Some(src) = rule_read(&ctx, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
             let offset = p.get("offset").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -666,7 +666,7 @@ async fn msi_op(
                 }));
             }
             let len = length.unwrap_or(src.size).min(READ_OBJECT_MAX);
-            let bytes = state.mover.read_range(&src.loc, offset, len)
+            let bytes = state.mover.read_range(&src.replica, offset, len)
                 .await
                 .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             Ok(Json(InternalMsiResp {
@@ -700,51 +700,45 @@ async fn msi_op(
         "copy_object" => {
             // msiDataObjCopy: a streaming mover-to-mover copy. The data never goes through
             // the rule engine and is never held in memory as a whole.
-            let src_path = s("src");
-            let dst_path = s("dst");
-            require_on_path(&state, &claims, "-d", &src_path, PermissionLevel::ReadObject).await?;
-            let Some(src) = replica_for_path(&state, &src_path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
-            };
-            if src_path.trim_end_matches('/') == dst_path.trim_end_matches('/') {
-                return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": "source and destination are the same object" }) }));
-            }
             let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
-            let Some(h) = begin_rule_write(&ctx, &dst_path).await? else {
+            let (Ok(src), Ok(dst)) = (crate::path::LogicalPath::parse(&s("src")), crate::path::LogicalPath::parse(&s("dst"))) else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            let written = match state.mover.copy(&src.loc, &h.replica).await {
-                Ok(w) => w,
-                Err(e) => {
-                    tracing::error!(src = %src_path, dst = %dst_path, error = %format!("{e:#}"), "copy_object failed");
-                    ops::write::abandon(&ctx, &h).await;
-                    return Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": format!("{e:#}") }) }));
+            let req = ops::copy::CopyReq { src, dst, resource: None, force: true, parents: true };
+            match ops::copy::copy(&ctx, req).await {
+                Ok(out) => Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "bytes_written": out.bytes }) })),
+                Err(crate::error::OpError::NotFound(_)) => {
+                    Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }))
                 }
-            };
-            let out = ops::write::commit(&ctx, &h, &written, None).await?;
-            Ok(Json(InternalMsiResp {
-                status: 0,
-                data: serde_json::json!({ "bytes_written": out.bytes }),
-            }))
+                Err(crate::error::OpError::Invalid(msg)) => {
+                    Ok(Json(InternalMsiResp { status: err::SYS_INTERNAL_ERR, data: serde_json::json!({ "error": msg }) }))
+                }
+                Err(crate::error::OpError::Mover(e)) => Ok(Json(InternalMsiResp {
+                    status: err::SYS_INTERNAL_ERR,
+                    data: serde_json::json!({ "error": format!("{e:#}") }),
+                })),
+                Err(e) => Err(e.into()),
+            }
         }
         "chksum_object" => {
             // msiDataObjChksum: the catalog checksum, or (when missing or `force`) one the
             // mover computes over the stored bytes.
             let path = s("path");
             let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            require_on_path(&state, &claims, "-d", &path, PermissionLevel::ReadObject).await?;
-            let Some(src) = replica_for_path(&state, &path).await? else {
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let Some(src) = rule_read(&ctx, &path).await? else {
                 return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
             };
-            if !force && !src.checksum.is_empty() {
-                return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": src.checksum }) }));
+            let have = src.irods_checksum.clone().unwrap_or_default();
+            if !force && !have.is_empty() {
+                return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": have }) }));
             }
-            let sum = state.mover.checksum(&src.loc)
+            let sum = state.mover.checksum(&src.replica)
                 .await
                 .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
             sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
                 .bind(&sum)
-                .bind(src.loc.replica_id)
+                .bind(src.replica.replica_id)
                 .execute(&state.pool)
                 .await
                 .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -968,40 +962,17 @@ async fn msi_op(
 /// Largest object `read_object` returns in one piece (it travels as base64 JSON).
 const READ_OBJECT_MAX: u64 = 64 * 1024 * 1024;
 
-struct SrcReplica {
-    loc: mover::ReplicaLoc,
-    size: u64,
-    checksum: String,
-}
-
-/// The best replica of the object at `path`.
-async fn replica_for_path(state: &AppState, path: &str) -> Result<Option<SrcReplica>, ApiError> {
-    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
+/// The replica a rule reads (`read_object`, `chksum_object`). `None` for a path that is not
+/// a valid logical path or a missing object.
+async fn rule_read(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Option<ops::read::ReadHandle>, ApiError> {
+    let Ok(path) = crate::path::LogicalPath::parse(path) else {
         return Ok(None);
     };
-    let cp = if cp.is_empty() { "/" } else { cp };
-    let row = sqlx::query(
-        "SELECT r.replica_id, r.physical_path, res.mover_url, r.size_bytes, COALESCE(irods_checksum(r.checksum), '') \
-         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE c.path = $1 AND d.name = $2 \
-         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-    )
-    .bind(cp)
-    .bind(name)
-    .fetch_optional(&state.pool)
-    .await
-    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(row.map(|row| SrcReplica {
-        loc: mover::ReplicaLoc {
-            replica_id: row.get(0),
-            physical_path: row.get(1),
-            mover_url: row.get(2),
-        },
-        size: row.get::<i64, _>(3).max(0) as u64,
-        checksum: row.get(4),
-    }))
+    match ops::read::open(ctx, ops::read::ReadReq { path, resource: None }).await {
+        Ok(h) => Ok(Some(h)),
+        Err(crate::error::OpError::NotFound(_)) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Start a write from a rule (`write_object`, `copy_object`), creating missing parent
@@ -1010,7 +981,7 @@ async fn begin_rule_write(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Opt
     let Ok(path) = crate::path::LogicalPath::parse(path) else {
         return Ok(None);
     };
-    let req = ops::write::WriteReq { path, resource: None, create: true, truncate: false, parents: true, open_flags: 0, force: true, size_hint: 0 };
+    let req = ops::write::WriteReq { path, purpose: ops::write::Purpose::Write, resource: None, create: true, truncate: false, parents: true, open_flags: 0, force: true, size_hint: 0 };
     Ok(Some(ops::write::begin(ctx, req).await?))
 }
 

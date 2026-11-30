@@ -229,3 +229,54 @@ pub(crate) async fn in_flight(c: &mut PgConnection, replica_id: Uuid) -> Result<
     .fetch_optional(c)
     .await?)
 }
+
+/// A replica as a reader needs it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct ReadRow {
+    pub replica_id: Uuid,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub size_bytes: i64,
+    /// As stored (hex from the HTTP API, `sha2:` from the others).
+    pub checksum: Option<String>,
+    /// In iRODS `sha2:<base64>` form.
+    pub irods_checksum: Option<String>,
+}
+
+const READ_COLS: &str = "r.replica_id, r.physical_path, res.mover_url, r.size_bytes, r.checksum, \
+                         irods_checksum(r.checksum) AS irods_checksum";
+
+/// The object's first replica, a good one if there is one, whatever its resource's status.
+pub(crate) async fn first_for_read(c: &mut PgConnection, object_id: Uuid) -> Result<Option<ReadRow>, OpError> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {READ_COLS} FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE r.object_id = $1 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1"
+    ))
+    .bind(object_id)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The object's good replicas on `up` resources, by replica number; only those on
+/// `among` if given.
+pub(crate) async fn good_on_up(c: &mut PgConnection, object_id: Uuid, among: Option<&[Uuid]>) -> Result<Vec<ReadRow>, OpError> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {READ_COLS} FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
+           AND ($2::uuid[] IS NULL OR r.resource_id = ANY($2)) \
+         ORDER BY r.replica_num ASC"
+    ))
+    .bind(object_id)
+    .bind(among)
+    .fetch_all(c)
+    .await?)
+}
+
+/// Record a read of the replica.
+pub(crate) async fn touch_access(c: &mut PgConnection, replica_id: Uuid) -> Result<(), OpError> {
+    sqlx::query("UPDATE replicas SET accessed_at = NOW() WHERE replica_id = $1")
+        .bind(replica_id)
+        .execute(c)
+        .await?;
+    Ok(())
+}

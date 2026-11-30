@@ -922,6 +922,16 @@ async fn wire_create_write_close_read(pool: PgPool) {
     assert_eq!((r.int_info, r.bs.as_slice()), (5, &b"hello"[..]), "{}", r.error_msg);
     assert_eq!(w.call(DATA_OBJ_CLOSE_AN, &opened(fd, 0)).await.int_info, 0);
 
+    // icp: the bytes copied by the mover, a good replica committed; never onto itself.
+    let copy_inp = |src: &str, dst: &str| format!("<DataObjCopyInp_PI>\n{}{}</DataObjCopyInp_PI>\n", data_obj_inp(src, &[]), data_obj_inp(dst, &[]));
+    let dst = format!("{HOME}/copied.txt");
+    let r = w.call(DATA_OBJ_COPY_AN, &copy_inp(&path, &dst)).await;
+    assert_eq!(r.int_info, 0, "{}", r.error_msg);
+    let (crid, _) = good_replicas(&e.state.pool, &dst).await[0];
+    assert_eq!(e.mover.get_id(crid).unwrap(), b"hello");
+    assert!(w.call(DATA_OBJ_COPY_AN, &copy_inp(&path, &path)).await.int_info < 0);
+    assert_eq!(e.mover.get_id(rid).unwrap(), b"hello", "the source is untouched");
+
     // A write the mover refuses fails the close and leaves the replica stale.
     let fd = w.call(DATA_OBJ_CREATE_AN, &data_obj_inp(&path, &[])).await.int_info;
     assert!(fd >= 3, "create again: {fd}");

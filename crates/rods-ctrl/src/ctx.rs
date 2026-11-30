@@ -90,6 +90,25 @@ pub(crate) enum ChecksumForm {
     Irods,
 }
 
+/// Which replica a reader (and the source of a copy) gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadPick {
+    /// The first replica, a good one if there is one, whatever its resource's status.
+    FirstPreferGood,
+    /// The first good replica on an `up` resource (a random one under a `random`
+    /// resource), and the access time is recorded.
+    GoodOnUp,
+}
+
+/// The post-PEP a finished copy fires.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CopyPostPep {
+    /// `acPostProcForCopy` (destination path and size only).
+    AcPostProcForCopy,
+    /// `pep_resource_modified_post`, as for any write.
+    ResourceModified,
+}
+
 /// Behaviour switches that differ between the front ends today (design section 5).
 /// Each "today" value was checked against the code when this was written; the
 /// convergence PRs change one field at a time, and the struct goes once all three agree.
@@ -132,6 +151,11 @@ pub(crate) struct Profile {
     pub pep_resc_name: PepRescName,
     pub leaf: LeafPick,
     pub checksum_form: ChecksumForm,
+    pub read_pick: ReadPick,
+    /// A copy needs `CreateObject` on the destination collection even when the destination
+    /// object exists.
+    pub copy_checks_dst_coll: bool,
+    pub copy_post_pep: CopyPostPep,
 }
 
 impl Profile {
@@ -158,6 +182,9 @@ impl Profile {
         pep_resc_name: PepRescName::Actual,
         leaf: LeafPick::Hierarchy,
         checksum_form: ChecksumForm::Hex,
+        read_pick: ReadPick::GoodOnUp,
+        copy_checks_dst_coll: false,
+        copy_post_pep: CopyPostPep::ResourceModified,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -183,6 +210,9 @@ impl Profile {
         pep_resc_name: PepRescName::Requested,
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
+        read_pick: ReadPick::FirstPreferGood,
+        copy_checks_dst_coll: true,
+        copy_post_pep: CopyPostPep::AcPostProcForCopy,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -208,6 +238,9 @@ impl Profile {
         pep_resc_name: PepRescName::Actual,
         leaf: LeafPick::FirstUp,
         checksum_form: ChecksumForm::Irods,
+        read_pick: ReadPick::FirstPreferGood,
+        copy_checks_dst_coll: false,
+        copy_post_pep: CopyPostPep::ResourceModified,
     };
 }
 
@@ -382,6 +415,13 @@ mod tests {
             (h.checksum_form, w.checksum_form, i.checksum_form),
             (ChecksumForm::Hex, ChecksumForm::Irods, ChecksumForm::Irods)
         );
+        assert_eq!(
+            (h.read_pick, w.read_pick, i.read_pick),
+            (ReadPick::GoodOnUp, ReadPick::FirstPreferGood, ReadPick::FirstPreferGood)
+        );
+        assert!(!h.copy_checks_dst_coll && w.copy_checks_dst_coll && !i.copy_checks_dst_coll);
+        assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
+        assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

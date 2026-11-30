@@ -10,15 +10,26 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, InheritAcl, LeafPick, OpCtx, Overwrite, PepRescName, PhysPath};
+use crate::ctx::{ChecksumForm, CopyPostPep, InheritAcl, LeafPick, OpCtx, Overwrite, PepRescName, PhysPath};
 use crate::error::OpError;
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
 use crate::pep::PepId;
 use crate::AppState;
 
+/// What the data of a write comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    /// A client or a rule sends it.
+    Write,
+    /// `ops::copy` streams it from another replica with `Mover::copy`, which prepares the
+    /// file itself. A new replica gets `Profile::copy_replica` and the copy's post-PEP.
+    Copy,
+}
+
 pub(crate) struct WriteReq {
     pub path: LogicalPath,
+    pub purpose: Purpose,
     /// Resource for a new replica (`destRescName`); see `Profile::leaf`.
     pub resource: Option<String>,
     /// The request creates the object (DATA_OBJ_CREATE, `O_CREAT`): selects
@@ -47,6 +58,7 @@ pub(crate) struct WriteHandle {
     pub replica: ReplicaLoc,
     pub resource_id: Uuid,
     pub path: LogicalPath,
+    pub purpose: Purpose,
     /// The size the replica has now (0 if new or truncated).
     pub size: u64,
     /// The resource name the post-PEPs see (`Profile::pep_resc_name`).
@@ -116,6 +128,7 @@ async fn begin_in_place(
             replica: ReplicaLoc { replica_id: t.replica_id, physical_path: t.physical_path, mover_url: t.mover_url },
             resource_id: t.resource_id,
             path: req.path.clone(),
+            purpose: req.purpose,
             size: if req.truncate { 0 } else { t.size_bytes.max(0) as u64 },
             pep_resc_name: match ctx.profile.pep_resc_name {
                 PepRescName::Requested => requested_resc(req),
@@ -135,6 +148,9 @@ async fn begin_in_place(
     drop(c);
     let leaf = pick_leaf(ctx, req.resource.as_deref()).await?;
     let h = create_replica(ctx, req, coll_path, coll_id, name, None, leaf).await?;
+    if req.purpose == Purpose::Copy {
+        return Ok(h);
+    }
     // Create the empty file before any data is sent: the mover then hashes the upload as it
     // arrives instead of re-reading it at finalize.
     if let Err(e) = ctx.state.mover.truncate(&h.replica, 0).await {
@@ -227,14 +243,18 @@ async fn create_replica(
             (id, 0)
         }
     };
-    replicas::insert(&mut tx, replica_id, object_id, leaf.resource_id, replica_num, &physical_path, ctx.profile.new_replica)
-        .await?;
+    let status = match req.purpose {
+        Purpose::Write => ctx.profile.new_replica,
+        Purpose::Copy => ctx.profile.copy_replica,
+    };
+    replicas::insert(&mut tx, replica_id, object_id, leaf.resource_id, replica_num, &physical_path, status).await?;
     tx.commit().await?;
     Ok(WriteHandle {
         object_id,
         replica: ReplicaLoc { replica_id, physical_path, mover_url: leaf.mover_url },
         resource_id: leaf.resource_id,
         path: req.path.clone(),
+        purpose: req.purpose,
         size: 0,
         pep_resc_name: match ctx.profile.pep_resc_name {
             PepRescName::Requested => requested_resc(req),
@@ -260,6 +280,7 @@ pub(crate) async fn resume(ctx: &OpCtx<'_>, replica_id: Uuid) -> Result<WriteHan
         replica: ReplicaLoc { replica_id, physical_path: r.physical_path, mover_url: r.mover_url },
         resource_id: r.resource_id,
         path,
+        purpose: Purpose::Write,
         size: 0,
         pep_resc_name: r.resc_name,
         created_object: false,
@@ -338,13 +359,24 @@ pub(crate) async fn commit(
         p.resc_name = h.pep_resc_name.clone();
         p.data_size = written.bytes as i64;
     };
-    if ctx.profile.put_post_pep {
-        ctx.post(PepId::AcPostProcForPut, fill).await;
+    match (h.purpose, ctx.profile.copy_post_pep) {
+        (Purpose::Copy, CopyPostPep::AcPostProcForCopy) => {
+            ctx.post(PepId::AcPostProcForCopy, |p| {
+                p.obj_path = h.path.to_string();
+                p.data_size = written.bytes as i64;
+            })
+            .await;
+        }
+        _ => {
+            if h.purpose == Purpose::Write && ctx.profile.put_post_pep {
+                ctx.post(PepId::AcPostProcForPut, fill).await;
+            }
+            // iRODS fires pep_resource_modified_post for every finished write, rule writes
+            // included (Yoda ingests yoda-metadata.json and schedules revisions there). It
+            // completes before the write returns.
+            ctx.post(PepId::ResourceModifiedPost, fill).await;
+        }
     }
-    // iRODS fires pep_resource_modified_post for every finished write, rule writes included
-    // (Yoda ingests yoda-metadata.json and schedules revisions there). It completes before
-    // the write returns.
-    ctx.post(PepId::ResourceModifiedPost, fill).await;
 
     if ctx.profile.fanout {
         // Synchronous replication when the replica's leaf sits under a `replication` resource.

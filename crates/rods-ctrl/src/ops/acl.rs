@@ -4,7 +4,7 @@ use rods_core::{PermissionLevel, TargetKind};
 
 use super::require_permission;
 use crate::catalog::{self, acls, collections, principals, Target};
-use crate::ctx::{OpCtx, PrincipalZone};
+use crate::ctx::OpCtx;
 use crate::error::{code, OpError};
 use crate::path::LogicalPath;
 use crate::pep::PepId;
@@ -68,19 +68,14 @@ pub(crate) async fn set(ctx: &OpCtx<'_>, req: SetAclReq) -> Result<(), OpError> 
         }
         AclChange::Level { principal, level } => {
             require_permission(ctx, &mut c, kind, target.id(), PermissionLevel::Own).await?;
-            let pid = match ctx.profile.principal_zone {
-                PrincipalZone::Given => {
-                    let (name, zone) = match principal.split_once('#') {
-                        Some((n, z)) if !n.is_empty() && !z.is_empty() => (n.trim(), z.trim()),
-                        _ => (principal.trim(), ctx.claims.zone_name.as_str()),
-                    };
-                    principals::find_id(&mut c, name, zone).await?
-                }
-                PrincipalZone::Any => {
-                    principals::find_id_any_zone(&mut c, principal.split('#').next().unwrap_or_default()).await?
-                }
-            }
-            .ok_or_else(|| OpError::irods(code::CAT_INVALID_USER, format!("principal not found: {principal}")))?;
+            // `name#zone`, or `name` in the caller's zone, as iRODS resolves it.
+            let (name, zone) = match principal.split_once('#') {
+                Some((n, z)) if !n.is_empty() && !z.is_empty() => (n.trim(), z.trim()),
+                _ => (principal.trim(), ctx.claims.zone_name.as_str()),
+            };
+            let pid = principals::find_id(&mut c, name, zone)
+                .await?
+                .ok_or_else(|| OpError::irods(code::CAT_INVALID_USER, format!("principal not found: {principal}")))?;
             if subtree && !ctx.claims.is_admin {
                 for id in collections::descendant_ids(&mut c, &req.path).await? {
                     require_permission(ctx, &mut c, TargetKind::Collection, id, PermissionLevel::Own).await?;

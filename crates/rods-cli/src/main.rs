@@ -1684,7 +1684,7 @@ async fn cmd_ichksum(args: &[String]) -> Result<()> {
         .first()
         .and_then(|r| r.checksum.as_deref())
         .unwrap_or("");
-    println!("    {}    sha2:{checksum}", obj.name);
+    println!("    {}    {}", obj.name, irods_sha2(checksum));
     Ok(())
 }
 
@@ -2165,6 +2165,18 @@ fn normalize_sha256(sum: &str) -> String {
         }
     }
     sum.trim().to_ascii_lowercase()
+}
+
+/// A catalog checksum in iRODS `sha2:<base64>` form, as `ichksum` prints it.
+fn irods_sha2(sum: &str) -> String {
+    use base64::Engine as _;
+    if sum.is_empty() || sum.starts_with("sha2:") {
+        return sum.to_string();
+    }
+    match hex::decode(sum.trim()) {
+        Ok(raw) => format!("sha2:{}", base64::engine::general_purpose::STANDARD.encode(raw)),
+        Err(_) => sum.to_string(),
+    }
 }
 
 fn replica_sums(obj: &rods_core::DataObjectInfo) -> Vec<String> {

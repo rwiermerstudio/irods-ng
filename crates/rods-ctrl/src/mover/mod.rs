@@ -64,6 +64,15 @@ pub(crate) fn sha2_irods_from_hex(hex_digest: &str) -> String {
     format!("sha2:{}", B64.encode(hex::decode(hex_digest).unwrap_or_default()))
 }
 
+/// A catalog checksum (`sha2:<base64>`, or hex from before every front end stored the iRODS
+/// form) as lowercase hex sha256; `None` if it is neither.
+pub(crate) fn sha256_hex_from_catalog(sum: &str) -> Option<String> {
+    match sum.trim().strip_prefix("sha2:") {
+        Some(b64) => B64.decode(b64).ok().map(hex::encode),
+        None => hex::decode(sum.trim()).ok().map(hex::encode),
+    }
+}
+
 /// A mover reply passed through to an HTTP client as it is (Glacier restore).
 #[derive(Clone, Debug)]
 pub(crate) struct MoverReply {
@@ -229,5 +238,8 @@ mod tests {
     fn irods_checksum_form() {
         let hex = "4c799b92b730ed3f452738b3de3d5120e3eb26174ecd5ced686801a18ed728d7";
         assert_eq!(sha2_irods_from_hex(hex), "sha2:THmbkrcw7T9FJziz3j1RIOPrJhdOzVztaGgBoY7XKNc=");
+        assert_eq!(sha256_hex_from_catalog(&sha2_irods_from_hex(hex)).as_deref(), Some(hex));
+        assert_eq!(sha256_hex_from_catalog(&hex.to_ascii_uppercase()).as_deref(), Some(hex));
+        assert_eq!(sha256_hex_from_catalog("md5:abc"), None);
     }
 }

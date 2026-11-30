@@ -230,7 +230,7 @@ pub(crate) struct ReadRow {
     pub physical_path: String,
     pub mover_url: String,
     pub size_bytes: i64,
-    /// As stored (hex from the HTTP API, `sha2:` from the others).
+    /// As stored: `sha2:<base64>`, or hex if the HTTP API wrote it before that converged.
     pub checksum: Option<String>,
     /// In iRODS `sha2:<base64>` form.
     pub irods_checksum: Option<String>,

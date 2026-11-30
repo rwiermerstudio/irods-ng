@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{collection, require_permission};
 use crate::catalog::{acls, collections, objects, replicas, resources};
-use crate::ctx::{ChecksumForm, OpCtx, PhysPath};
+use crate::ctx::{OpCtx, PhysPath};
 use crate::error::{code, OpError};
 use crate::mover::{self, ReplicaLoc, Written};
 use crate::path::LogicalPath;
@@ -268,16 +268,13 @@ pub(crate) async fn commit(
     written: &Written,
     verify: Option<&str>,
 ) -> Result<WriteOut, OpError> {
+    // Stored in iRODS `sha2:<base64>` form, whichever front end wrote it.
     let irods_checksum = written.irods_checksum();
-    let stored = match ctx.profile.checksum_form {
-        ChecksumForm::Irods => irods_checksum.clone(),
-        ChecksumForm::Hex => written.sha256_hex.clone(),
-    };
     let mut tx = ctx.state.pool.begin().await?;
     // What the object held before this write, for the quota counters: the replica's own
     // recorded size (the catalog still has it).
     let old_size = replicas::size_of(&mut tx, h.replica.replica_id).await?;
-    replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &stored).await?;
+    replicas::commit(&mut tx, h.replica.replica_id, written.bytes as i64, &irods_checksum).await?;
     // The other replicas still hold the old data: stale, as in iRODS.
     for from in [ReplicaStatus::Good, ReplicaStatus::WriteLocked] {
         replicas::set_siblings_status(&mut tx, h.object_id, h.replica.replica_id, from, ReplicaStatus::Stale).await?;

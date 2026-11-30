@@ -240,8 +240,8 @@ pub(crate) async fn trim(ctx: &OpCtx<'_>, req: &TrimRequest, replica_num: Option
     Ok(TrimResponse { trimmed_replicas: trimmed, remaining_good_replicas: remaining })
 }
 
-/// Replica checksums are stored as hex (HTTP API) or as iRODS `sha2:<base64>` (wire
-/// protocol); compare them as digests.
+/// Replica checksums are stored as iRODS `sha2:<base64>`, older HTTP API ones as hex;
+/// compare them as digests.
 fn same_sha256(a: &str, b: &str) -> bool {
     fn digest(s: &str) -> Option<Vec<u8>> {
         use base64::Engine;

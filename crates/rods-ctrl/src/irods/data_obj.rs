@@ -2,8 +2,6 @@
 use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
-use sqlx::Row;
-use uuid::Uuid;
 
 use crate::acl;
 use crate::irods_native::NativeBuf;
@@ -239,19 +237,8 @@ pub(super) async fn open_data_obj(
         return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
     };
 
-    let existing = sqlx::query(
-        "SELECT d.object_id, r.replica_id, r.physical_path, res.mover_url, r.size_bytes \
-         FROM data_objects d \
-         JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE d.collection_id = $1 AND d.name = $2 AND ($3::uuid IS NULL OR r.replica_id = $3) \
-         ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1",
-    )
-    .bind(coll_id)
-    .bind(obj_name)
-    .bind(token_replica)
-    .fetch_optional(&state.pool)
-    .await?;
+    let existing =
+        crate::catalog::replicas::open_target(&mut *state.pool.acquire().await?, coll_id, obj_name, token_replica).await?;
     let Some(row) = existing else {
         if secondary {
             return Err(IrodsError::new(SYS_REPLICA_ACCESS_TOKEN_INVALID, "replica token does not match this object").into());
@@ -263,11 +250,7 @@ pub(super) async fn open_data_obj(
         return Err(IrodsError::code(SYS_INTERNAL_ERR).into());
     }
 
-    let object_id: Uuid = row.get(0);
-    let replica_id: Uuid = row.get(1);
-    let physical_path: String = row.get(2);
-    let mover_url: String = row.get(3);
-    let existing_size: i64 = row.get(4);
+    let crate::catalog::replicas::OpenTarget { object_id, replica_id, physical_path, mover_url, size_bytes: existing_size } = row;
     let req_perm = if writable { PermissionLevel::ModifyObject } else { PermissionLevel::ReadObject };
     if !claims.is_admin
         && acl::effective_permission(&state.pool, &claims, TargetKind::Object, object_id)

@@ -127,3 +127,125 @@ pub(crate) async fn set_kind(c: &mut PgConnection, id: Uuid, kind: &str) -> Resu
     sqlx::query("UPDATE principals SET kind = $1 WHERE principal_id = $2").bind(kind).bind(id).execute(c).await?;
     Ok(())
 }
+
+/// What password authentication needs about `name` in `zone`.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct AuthRow {
+    pub principal_id: Uuid,
+    pub name: String,
+    pub zone_name: String,
+    pub kind: String,
+    pub password_hash: Option<String>,
+}
+
+pub(crate) async fn auth_row(c: &mut PgConnection, name: &str, zone: &str) -> Result<Option<AuthRow>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.principal_id, p.name, z.name AS zone_name, p.kind, p.password_hash \
+         FROM principals p JOIN zones z ON z.zone_id = p.zone_id \
+         WHERE p.name = $1 AND z.name = $2",
+    )
+    .bind(name)
+    .bind(zone)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The zone called `name`, if any.
+pub(crate) async fn find_zone_id(c: &mut PgConnection, name: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar("SELECT zone_id FROM zones WHERE name = $1").bind(name).fetch_optional(c).await?)
+}
+
+pub(crate) async fn insert_local_zone(c: &mut PgConnection, id: Uuid, name: &str) -> Result<(), OpError> {
+    sqlx::query("INSERT INTO zones (zone_id, name, is_local) VALUES ($1, $2, TRUE)")
+        .bind(id)
+        .bind(name)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// The principal `name` in the zone `zone_id`.
+pub(crate) async fn find_id_in_zone(c: &mut PgConnection, zone_id: Uuid, name: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar("SELECT principal_id FROM principals WHERE zone_id = $1 AND name = $2")
+        .bind(zone_id)
+        .bind(name)
+        .fetch_optional(c)
+        .await?)
+}
+
+/// Add the principal `id` of `kind` with a password hash.
+pub(crate) async fn insert_with_password(
+    c: &mut PgConnection,
+    id: Uuid,
+    zone_id: Uuid,
+    name: &str,
+    kind: &str,
+    password_hash: &str,
+) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO principals (principal_id, zone_id, name, kind, password_hash) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(id)
+    .bind(zone_id)
+    .bind(name)
+    .bind(kind)
+    .bind(password_hash)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// The built-in `public` group of the zone, with every user of the zone as member.
+pub(crate) async fn ensure_public_group(c: &mut PgConnection, zone_id: Uuid) -> Result<(), OpError> {
+    sqlx::query(
+        "INSERT INTO principals (principal_id, zone_id, name, kind, legacy_id) \
+         VALUES ($1, $2, 'public', 'group', nextval('rods_legacy_id_seq')) \
+         ON CONFLICT (zone_id, name) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(zone_id)
+    .execute(&mut *c)
+    .await?;
+    sqlx::query(
+        "INSERT INTO principal_memberships (group_id, member_id) \
+         SELECT g.principal_id, u.principal_id FROM principals g JOIN principals u ON u.zone_id = g.zone_id \
+         WHERE g.zone_id = $1 AND g.name = 'public' AND g.kind = 'group' AND u.kind <> 'group' \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(zone_id)
+    .execute(c)
+    .await?;
+    Ok(())
+}
+
+/// Set the password hash of `name` in `zone`; the principal's id, if it exists.
+pub(crate) async fn set_password_hash_by_name(c: &mut PgConnection, name: &str, zone: &str, hash: &str) -> Result<Option<Uuid>, OpError> {
+    Ok(sqlx::query_scalar(
+        "UPDATE principals p SET password_hash = $1 FROM zones z \
+         WHERE z.zone_id = p.zone_id AND p.name = $2 AND z.name = $3 RETURNING p.principal_id",
+    )
+    .bind(hash)
+    .bind(name)
+    .bind(zone)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// The encrypted native-auth secret (`None` clears it).
+pub(crate) async fn set_native_secret(c: &mut PgConnection, id: Uuid, secret: Option<Vec<u8>>) -> Result<(), OpError> {
+    sqlx::query("UPDATE principals SET native_secret = $1 WHERE principal_id = $2")
+        .bind(secret)
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn native_secret(c: &mut PgConnection, id: Uuid) -> Result<Option<Vec<u8>>, OpError> {
+    Ok(sqlx::query_scalar::<_, Option<Vec<u8>>>("SELECT native_secret FROM principals WHERE principal_id = $1")
+        .bind(id)
+        .fetch_optional(c)
+        .await?
+        .flatten())
+}

@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use sqlx::Row;
 
 use crate::irods_native::{NativeBuf, NativeReader};
 use crate::irods_wire::{write_msg, write_msg_bytes, xml_escape, xml_tag, IrodsStream};
@@ -79,27 +78,14 @@ pub(super) async fn object_exists(state: &AppState, path: &str) -> Result<bool> 
         return Ok(false);
     };
     let coll = if coll.is_empty() { "/" } else { coll };
-    Ok(sqlx::query(
-        "SELECT 1 FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path = $1 AND d.name = $2",
-    )
-    .bind(coll)
-    .bind(name)
-    .fetch_optional(&state.pool)
-    .await?
-    .is_some())
+    Ok(crate::catalog::objects::find_id_raw(&mut *state.pool.acquire().await?, coll, name).await?.is_some())
 }
 
 async fn stored_checksum(state: &AppState, conn: &ConnState, fd: i32) -> Result<String> {
     let Some(f) = conn.open_files.get(&fd) else {
         return Ok(String::new());
     };
-    Ok(sqlx::query("SELECT irods_checksum(checksum) FROM replicas WHERE replica_id = $1")
-        .bind(f.replica_id)
-        .fetch_optional(&state.pool)
-        .await?
-        .map(|r| r.get::<String, _>(0))
-        .unwrap_or_default())
+    Ok(crate::catalog::replicas::irods_checksum(&mut *state.pool.acquire().await?, f.replica_id).await?.unwrap_or_default())
 }
 
 pub(super) async fn handle_data_obj_put(

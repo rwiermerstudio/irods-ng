@@ -2,7 +2,6 @@
 use rods_core::TargetKind;
 use anyhow::Result;
 use rods_core::PermissionLevel;
-use sqlx::Row;
 
 use crate::acl;
 use crate::irods_native::{NativeBuf, NativeReader};
@@ -98,113 +97,42 @@ pub(super) async fn handle_open_collection(
 
     let mut entries = std::collections::VecDeque::new();
 
-    // 1. Direct subcollections (ACL-filtered for non-admin)
-    let sub_rows = if claims.is_admin {
-        sqlx::query(
-            "SELECT c.path, COALESCE(c.legacy_id::text, c.collection_id::text), u.name, \
-                    EXTRACT(EPOCH FROM c.created_at)::bigint, EXTRACT(EPOCH FROM c.modified_at)::bigint \
-             FROM collections c JOIN principals u ON u.principal_id = c.owner_id \
-             WHERE c.parent_id = $1 ORDER BY c.path",
-        )
-        .bind(coll_id)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT c.path, COALESCE(c.legacy_id::text, c.collection_id::text), u.name, \
-                    EXTRACT(EPOCH FROM c.created_at)::bigint, EXTRACT(EPOCH FROM c.modified_at)::bigint \
-             FROM collections c JOIN principals u ON u.principal_id = c.owner_id \
-             WHERE c.parent_id = $1 AND (c.owner_id = $2 OR EXISTS ( \
-                 SELECT 1 FROM acls a WHERE a.target_kind = 'collection' AND a.target_id = c.collection_id \
-                   AND a.permission_level >= 1020 AND (a.principal_id = $2 OR EXISTS ( \
-                       SELECT 1 FROM principal_memberships pm WHERE pm.group_id = a.principal_id AND pm.member_id = $2 \
-                   )) \
-             )) ORDER BY c.path",
-        )
-        .bind(coll_id)
-        .bind(claims.principal_id)
-        .fetch_all(&state.pool)
-        .await?
-    };
-
-    for r in sub_rows {
+    use crate::catalog::listing;
+    let viewer = (!claims.is_admin)
+        .then(|| listing::Viewer { principal: claims.principal_id, min: PermissionLevel::ReadMetadata.as_i16() });
+    let mut c = state.pool.acquire().await?;
+    // Subcollections, then data objects with their best replica; ACL-filtered for a non-admin.
+    for r in listing::wire_subcollections(&mut c, coll_id, viewer.as_ref()).await? {
         entries.push_back(CollEntry {
             obj_type: COLL_OBJ_T,
-            coll_name: r.get(0),
+            coll_name: r.path,
             data_name: String::new(),
-            data_id: r.get(1),
+            data_id: r.id,
             data_size: 0,
-            create_time: r.get(3),
-            modify_time: r.get(4),
+            create_time: r.created,
+            modify_time: r.modified,
             chksum: String::new(),
             resource: String::new(),
             phy_path: String::new(),
-            owner_name: r.get(2),
+            owner_name: r.owner,
         });
     }
-
-    // 2. Direct data objects (ACL-filtered for non-admin, latest good replica)
-    let obj_rows = if claims.is_admin {
-        sqlx::query(
-            "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text), u.name, \
-                    COALESCE(rep.size_bytes, 0), irods_checksum(rep.checksum), \
-                    COALESCE(res.name, ''), COALESCE(rep.physical_path, ''), \
-                    EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
-             FROM data_objects d \
-             JOIN principals u ON u.principal_id = d.owner_id \
-             LEFT JOIN LATERAL ( \
-                 SELECT r.size_bytes, r.checksum, r.physical_path, r.resource_id \
-                 FROM replicas r WHERE r.object_id = d.object_id \
-                 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1 \
-             ) rep ON TRUE \
-             LEFT JOIN resources res ON res.resource_id = rep.resource_id \
-             WHERE d.collection_id = $1 ORDER BY d.name",
-        )
-        .bind(coll_id)
-        .fetch_all(&state.pool)
-        .await?
-    } else {
-        sqlx::query(
-            "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text), u.name, \
-                    COALESCE(rep.size_bytes, 0), irods_checksum(rep.checksum), \
-                    COALESCE(res.name, ''), COALESCE(rep.physical_path, ''), \
-                    EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
-             FROM data_objects d \
-             JOIN principals u ON u.principal_id = d.owner_id \
-             LEFT JOIN LATERAL ( \
-                 SELECT r.size_bytes, r.checksum, r.physical_path, r.resource_id \
-                 FROM replicas r WHERE r.object_id = d.object_id \
-                 ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1 \
-             ) rep ON TRUE \
-             LEFT JOIN resources res ON res.resource_id = rep.resource_id \
-             WHERE d.collection_id = $1 AND (d.owner_id = $2 OR EXISTS ( \
-                 SELECT 1 FROM acls a WHERE a.target_kind = 'object' AND a.target_id = d.object_id \
-                   AND a.permission_level >= 1020 AND (a.principal_id = $2 OR EXISTS ( \
-                       SELECT 1 FROM principal_memberships pm WHERE pm.group_id = a.principal_id AND pm.member_id = $2 \
-                   )) \
-             )) ORDER BY d.name",
-        )
-        .bind(coll_id)
-        .bind(claims.principal_id)
-        .fetch_all(&state.pool)
-        .await?
-    };
-
-    for r in obj_rows {
+    for r in listing::wire_objects(&mut c, coll_id, viewer.as_ref()).await? {
         entries.push_back(CollEntry {
             obj_type: DATA_OBJ_T,
             coll_name: path.to_string(),
-            data_name: r.get(0),
-            data_id: r.get(1),
-            data_size: r.get(3),
-            create_time: r.get(7),
-            modify_time: r.get(8),
-            chksum: r.get(4),
-            resource: r.get(5),
-            phy_path: r.get(6),
-            owner_name: r.get(2),
+            data_name: r.name,
+            data_id: r.id,
+            data_size: r.size,
+            create_time: r.created,
+            modify_time: r.modified,
+            chksum: r.checksum.unwrap_or_default(),
+            resource: r.resource,
+            phy_path: r.physical_path,
+            owner_name: r.owner,
         });
     }
+    drop(c);
 
     if conn.open_colls.len() >= MAX_OPEN_COLLS {
         return Err(IrodsError::new(SYS_INTERNAL_ERR, "too many open collections").into());

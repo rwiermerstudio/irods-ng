@@ -88,3 +88,15 @@ pub(crate) async fn distinct_values(c: &mut PgConnection, attr: &str) -> Result<
         .fetch_all(c)
         .await?)
 }
+
+/// (attribute, value, unit) on a target, by attribute and value.
+pub(crate) async fn list(c: &mut PgConnection, kind: &str, id: Uuid) -> Result<Vec<(String, String, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT attribute, value, unit FROM avus \
+         WHERE target_kind = $1 AND target_id = $2 ORDER BY attribute, value",
+    )
+    .bind(kind)
+    .bind(id)
+    .fetch_all(c)
+    .await?)
+}

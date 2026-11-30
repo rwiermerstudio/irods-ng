@@ -18,25 +18,12 @@ cd "$(dirname "$0")/.."
 # Files outside catalog/ that still contain SQL.
 SQL_ALLOWED=(
   acl.rs
-  auth.rs
   delay.rs
   genquery1.rs
-  http/avus.rs
-  http/mod.rs
   http/objects.rs
-  http/users.rs
-  irods/coll.rs
-  irods/data_obj.rs
-  irods/fd_info.rs
   irods/misc.rs
   irods/query.rs
-  irods/replica.rs
-  irods/specific_query.rs
   irods/ticket.rs
-  irods/transfer.rs
-  main.rs
-  native_pw.rs
-  pam_temp.rs
   query.rs
   quota.rs
   tickets.rs

@@ -2,7 +2,6 @@
 //! (`iphymv`), on top of the HTTP API's replicate and trim.
 use anyhow::Result;
 use rods_core::{ReplicateRequest, TrimRequest};
-use sqlx::Row;
 
 use crate::ctx::OpCtx;
 use crate::error::OpError;
@@ -128,17 +127,10 @@ pub(super) async fn handle_data_obj_phymv(
         return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
     };
     // The source replica: -n, else -S, else the first good replica not on the destination.
-    let rows = sqlx::query(
-        "SELECT r.replica_num, res.name FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
-         JOIN data_objects d ON d.object_id = r.object_id JOIN collections c ON c.collection_id = d.collection_id \
-         WHERE c.path || '/' || d.name = $1 AND r.status = 'good' ORDER BY r.replica_num",
-    )
-    .bind(&inp.path)
-    .fetch_all(&state.pool)
-    .await?;
+    let rows = crate::catalog::replicas::good_on_path(&mut *state.pool.acquire().await?, &inp.path).await?;
     let want_num: Option<i32> = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let want_resc = kw(&inp.kvp, RESC_NAME_KW);
-    let src = rows.iter().map(|r| (r.get::<i32, _>(0), r.get::<String, _>(1))).find(|(n, res)| match (want_num, want_resc) {
+    let src = rows.into_iter().find(|(n, res)| match (want_num, want_resc) {
         (Some(w), _) => *n == w,
         (None, Some(w)) => res == w,
         (None, None) => *res != dest,

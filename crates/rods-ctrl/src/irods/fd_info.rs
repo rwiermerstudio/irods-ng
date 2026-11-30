@@ -93,15 +93,10 @@ async fn describe_fd(state: &AppState, conn: &mut ConnState, fd: i32) -> Result<
         }
         (None, true) => String::new(),
     };
-    let (replica_num, resc_name, data_id): (i32, String, i64) = sqlx::query_as(
-        "SELECT r.replica_num, res.name, COALESCE(d.legacy_id, 0)::bigint \
-         FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
-         JOIN data_objects d ON d.object_id = r.object_id WHERE r.replica_id = $1",
-    )
-    .bind(f.replica_id)
-    .fetch_optional(&state.pool)
-    .await?
-    .unwrap_or((0, f.resc_name.clone(), 0));
+    let (replica_num, resc_name, data_id) =
+        crate::catalog::replicas::number_resource_data_id(&mut *state.pool.acquire().await?, f.replica_id)
+            .await?
+            .unwrap_or((0, f.resc_name.clone(), 0));
     let reply = serde_json::json!({
         "l1desc_index": fd,
         "operation_type": if f.writable { 1 } else { 2 },

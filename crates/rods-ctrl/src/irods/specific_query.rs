@@ -49,18 +49,12 @@ async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -
         "findQueryByAlias" => pairs(&|a| a == args[0]),
         "ShowCollAcls" => {
             let Some(claims) = conn.claims.as_ref() else { return Ok(Some(Vec::new())) };
-            let rows: Vec<(String, String, i16, String)> = sqlx::query_as(
-                "SELECT p.name, z.name, a.permission_level, p.kind FROM acls a \
-                 JOIN collections c ON a.target_kind = 'collection' AND a.target_id = c.collection_id \
-                 JOIN principals p ON p.principal_id = a.principal_id JOIN zones z ON z.zone_id = p.zone_id \
-                 WHERE c.path = $1 AND ($2 OR c.owner_id = $3 OR EXISTS (SELECT 1 FROM acls m \
-                   WHERE m.target_kind = 'collection' AND m.target_id = c.collection_id AND m.principal_id = $3)) \
-                 ORDER BY p.name",
+            let rows = crate::catalog::acls::collection_entries(
+                &mut *state.pool.acquire().await?,
+                &args[0],
+                claims.is_admin,
+                claims.principal_id,
             )
-            .bind(&args[0])
-            .bind(claims.is_admin)
-            .bind(claims.principal_id)
-            .fetch_all(&state.pool)
             .await?;
             rows.into_iter()
                 .map(|(user, zone, level, kind)| {

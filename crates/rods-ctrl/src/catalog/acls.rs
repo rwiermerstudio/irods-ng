@@ -123,3 +123,26 @@ pub(crate) async fn subtree_object_ids(c: &mut PgConnection, root: &LogicalPath)
     .fetch_all(c)
     .await?)
 }
+
+/// The ACL entries on the collection at `path` as (name, zone, level, kind), sorted by name,
+/// if `viewer` may see them: an admin, the owner, or a principal with an entry of its own.
+pub(crate) async fn collection_entries(
+    c: &mut PgConnection,
+    path: &str,
+    is_admin: bool,
+    viewer: Uuid,
+) -> Result<Vec<(String, String, i16, String)>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.name, z.name, a.permission_level, p.kind FROM acls a \
+         JOIN collections c ON a.target_kind = 'collection' AND a.target_id = c.collection_id \
+         JOIN principals p ON p.principal_id = a.principal_id JOIN zones z ON z.zone_id = p.zone_id \
+         WHERE c.path = $1 AND ($2 OR c.owner_id = $3 OR EXISTS (SELECT 1 FROM acls m \
+           WHERE m.target_kind = 'collection' AND m.target_id = c.collection_id AND m.principal_id = $3)) \
+         ORDER BY p.name",
+    )
+    .bind(path)
+    .bind(is_admin)
+    .bind(viewer)
+    .fetch_all(c)
+    .await?)
+}

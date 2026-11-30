@@ -8,7 +8,7 @@ use std::pin::Pin;
 use anyhow::Result;
 use argon2::password_hash::PasswordHash;
 use argon2::{Argon2, PasswordVerifier};
-use sqlx::{PgPool, Row};
+use sqlx::PgPool;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
@@ -61,22 +61,13 @@ impl AuthProvider for DefaultAuthProvider {
         zone: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<Option<PrincipalRecord>>> + Send + 'a>> {
         Box::pin(async move {
-            let row = sqlx::query(
-                "SELECT p.principal_id, p.name, z.name AS zone_name, p.kind, p.password_hash \
-                 FROM principals p JOIN zones z ON z.zone_id = p.zone_id \
-                 WHERE p.name = $1 AND z.name = $2",
-            )
-            .bind(username)
-            .bind(zone)
-            .fetch_optional(pool)
-            .await?;
-
+            let row = crate::catalog::principals::auth_row(&mut *pool.acquire().await?, username, zone).await?;
             Ok(row.map(|r| PrincipalRecord {
-                principal_id: r.get("principal_id"),
-                username: r.get("name"),
-                zone_name: r.get("zone_name"),
-                kind: r.get("kind"),
-                password_hash: r.get("password_hash"),
+                principal_id: r.principal_id,
+                username: r.name,
+                zone_name: r.zone_name,
+                kind: r.kind,
+                password_hash: r.password_hash,
             }))
         })
     }

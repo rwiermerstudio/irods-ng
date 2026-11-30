@@ -61,26 +61,19 @@ pub fn open(key: &[u8; 32], principal_id: Uuid, blob: &[u8]) -> Option<rods_core
 
 /// Record a newly set password: the encrypted secret when enabled (`key` is Some),
 /// otherwise clear any old one.
-pub async fn store<'e, E>(executor: E, key: Option<&[u8; 32]>, principal_id: Uuid, password: &str) -> sqlx::Result<()>
-where
-    E: sqlx::PgExecutor<'e>,
-{
+pub(crate) async fn store(
+    c: &mut sqlx::PgConnection,
+    key: Option<&[u8; 32]>,
+    principal_id: Uuid,
+    password: &str,
+) -> Result<(), crate::error::OpError> {
     let secret = key.map(|k| seal(k, principal_id, password));
-    sqlx::query("UPDATE principals SET native_secret = $1 WHERE principal_id = $2")
-        .bind(secret)
-        .bind(principal_id)
-        .execute(executor)
-        .await?;
-    Ok(())
+    crate::catalog::principals::set_native_secret(c, principal_id, secret).await
 }
 
 /// The stored password of a principal, if native passwords are enabled and one was set.
 pub async fn load(pool: &sqlx::PgPool, key: &[u8; 32], principal_id: Uuid) -> Result<Option<rods_core::Zeroizing<String>>> {
-    let blob: Option<Vec<u8>> = sqlx::query_scalar("SELECT native_secret FROM principals WHERE principal_id = $1")
-        .bind(principal_id)
-        .fetch_optional(pool)
-        .await?
-        .flatten();
+    let blob = crate::catalog::principals::native_secret(&mut *pool.acquire().await?, principal_id).await?;
     Ok(blob.and_then(|b| open(key, principal_id, &b)))
 }
 

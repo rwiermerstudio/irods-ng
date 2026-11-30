@@ -87,3 +87,63 @@ pub(crate) async fn replicas_of(c: &mut PgConnection, object_ids: &[Uuid]) -> Re
     .fetch_all(c)
     .await?)
 }
+
+/// A subcollection as the wire's `rcOpenCollection` lists it.
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct WireColl {
+    pub path: String,
+    /// The legacy numeric id, else the UUID.
+    pub id: String,
+    pub owner: String,
+    pub created: i64,
+    pub modified: i64,
+}
+
+pub(crate) async fn wire_subcollections(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<WireColl>, OpError> {
+    const BASE: &str = "SELECT c.path, COALESCE(c.legacy_id::text, c.collection_id::text) AS id, u.name AS owner, \
+                               EXTRACT(EPOCH FROM c.created_at)::bigint AS created, \
+                               EXTRACT(EPOCH FROM c.modified_at)::bigint AS modified \
+                        FROM collections c JOIN principals u ON u.principal_id = c.owner_id \
+                        WHERE c.parent_id = $1";
+    let Some(v) = viewer else {
+        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY c.path")).bind(coll_id).fetch_all(c).await?);
+    };
+    let sql = format!("{BASE} AND {} ORDER BY c.path", visible("c", "collection_id", "collection"));
+    Ok(sqlx::query_as(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+}
+
+/// A data object as the wire lists it, with its best replica (good first, then by number).
+#[derive(Debug, sqlx::FromRow)]
+pub(crate) struct WireObj {
+    pub name: String,
+    pub id: String,
+    pub owner: String,
+    pub size: i64,
+    pub checksum: Option<String>,
+    pub resource: String,
+    pub physical_path: String,
+    pub created: i64,
+    pub modified: i64,
+}
+
+pub(crate) async fn wire_objects(c: &mut PgConnection, coll_id: Uuid, viewer: Option<&Viewer>) -> Result<Vec<WireObj>, OpError> {
+    const BASE: &str = "SELECT d.name, COALESCE(d.legacy_id::text, d.object_id::text) AS id, u.name AS owner, \
+                               COALESCE(rep.size_bytes, 0) AS size, irods_checksum(rep.checksum) AS checksum, \
+                               COALESCE(res.name, '') AS resource, COALESCE(rep.physical_path, '') AS physical_path, \
+                               EXTRACT(EPOCH FROM d.created_at)::bigint AS created, \
+                               EXTRACT(EPOCH FROM d.modified_at)::bigint AS modified \
+                        FROM data_objects d \
+                        JOIN principals u ON u.principal_id = d.owner_id \
+                        LEFT JOIN LATERAL ( \
+                            SELECT r.size_bytes, r.checksum, r.physical_path, r.resource_id \
+                            FROM replicas r WHERE r.object_id = d.object_id \
+                            ORDER BY (r.status = 'good') DESC, r.replica_num ASC LIMIT 1 \
+                        ) rep ON TRUE \
+                        LEFT JOIN resources res ON res.resource_id = rep.resource_id \
+                        WHERE d.collection_id = $1";
+    let Some(v) = viewer else {
+        return Ok(sqlx::query_as(&format!("{BASE} ORDER BY d.name")).bind(coll_id).fetch_all(c).await?);
+    };
+    let sql = format!("{BASE} AND {} ORDER BY d.name", visible("d", "object_id", "object"));
+    Ok(sqlx::query_as(&sql).bind(coll_id).bind(v.principal).bind(v.min).fetch_all(c).await?)
+}

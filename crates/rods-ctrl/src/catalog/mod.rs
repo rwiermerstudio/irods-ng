@@ -21,6 +21,7 @@ pub(crate) mod resources;
 pub(crate) mod resolve;
 pub(crate) mod rules;
 pub(crate) mod stat;
+pub(crate) mod temp_passwords;
 
 pub(crate) use resolve::{resolve, Target};
 
@@ -51,4 +52,10 @@ pub(crate) async fn prune_outbox(c: &mut sqlx::PgConnection, older_than_secs: i6
     .execute(c)
     .await?
     .rows_affected())
+}
+
+/// A round trip to the database (`/readyz`).
+pub(crate) async fn ping(c: &mut sqlx::PgConnection) -> Result<(), crate::error::OpError> {
+    sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(c).await?;
+    Ok(())
 }

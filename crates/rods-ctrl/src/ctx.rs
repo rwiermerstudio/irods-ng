@@ -207,7 +207,7 @@ impl Profile {
         locks: true,
         pre_peps: true,
         post_peps: true,
-        fanout: false,
+        fanout: true,
         outbox: true,
         overwrite: Overwrite::InPlace,
         new_replica: ReplicaStatus::Good,
@@ -239,7 +239,7 @@ impl Profile {
         locks: true,
         pre_peps: false,
         post_peps: true,
-        fanout: false,
+        fanout: true,
         outbox: true,
         overwrite: Overwrite::InPlace,
         new_replica: ReplicaStatus::Intermediate,
@@ -426,7 +426,7 @@ mod tests {
         assert!(h.locks && w.locks && i.locks);
         assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
         assert!(!h.post_peps && w.post_peps && i.post_peps);
-        assert!(h.fanout && !w.fanout && !i.fanout);
+        assert!(h.fanout && w.fanout && i.fanout);
         assert!(h.outbox && w.outbox && i.outbox);
         assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));
         assert_eq!(w.new_replica, ReplicaStatus::Good);

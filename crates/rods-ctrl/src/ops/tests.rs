@@ -1328,3 +1328,65 @@ async fn an_http_upload_resumes_in_place_and_knows_whether_it_created_the_object
     assert_eq!(e.mover.get(&first.replica).unwrap(), b"three");
     assert_eq!(replica_row(&e, first.replica.replica_id).await.0, ReplicaStatus::Good);
 }
+
+// ---------------------------------------------------------------------------------------
+// post-PEPs
+// ---------------------------------------------------------------------------------------
+
+/// A rule engine that allows every PEP and records what it was sent, with post-PEPs fired
+/// synchronously so that a test sees them as soon as the op returns.
+struct RecordingEngine(std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>);
+
+impl RecordingEngine {
+    async fn install(e: &mut Env, peps: &[crate::pep::PepId]) -> Self {
+        use crate::pep::{PepDispatcher, PepPostMode, PepSettings};
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rec = seen.clone();
+        let app = axum::Router::new().route(
+            "/v1/exec_pep",
+            axum::routing::post(move |axum::Json(v): axum::Json<serde_json::Value>| {
+                let rec = rec.clone();
+                async move {
+                    rec.lock().unwrap().push(v);
+                    axum::Json(serde_json::json!({ "allowed": true }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let settings = PepSettings { post_mode: PepPostMode::Sync, ..Default::default() };
+        let pep =
+            PepDispatcher::new_with_audit(Some(url), true, crate::audit::AuditEmitter::noop(), Default::default(), settings);
+        let names: Vec<String> = peps.iter().map(|id| id.candidate_names()[1].to_string()).collect();
+        pep.load_manifest(&names, "test");
+        e.state.pep = pep;
+        RecordingEngine(seen)
+    }
+
+    /// What the PEPs called since the last `take` were sent.
+    fn take(&self) -> Vec<serde_json::Value> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_fires_the_avu_post_pep_with_imeta_names(pool: PgPool) {
+    use super::metadata::{apply, ApplyReq, AvuOp, AvuTarget};
+    use crate::pep::PepId;
+    let mut e = env(pool).await;
+    let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForModifyAVUMetadata]).await;
+    let alice = claims(&e, ALICE).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    for prof in PROFILES {
+        let op = AvuOp::Add { attr: "a".into(), value: "v".into(), unit: String::new() };
+        apply(&ctx(&e, &alice, prof), ApplyReq { target: AvuTarget::Path(p(&home)), ops: vec![op], pep: Default::default() })
+            .await
+            .unwrap();
+        let seen = engine.take();
+        assert_eq!(seen.len(), 1, "{}", prof.name);
+        let c = &seen[0];
+        assert_eq!(c["pep"], "acPostProcForModifyAVUMetadata", "{}", prof.name);
+        assert_eq!((c["option"].as_str(), c["target_type"].as_str(), c["obj_path"].as_str()), (Some("add"), Some("-C"), Some(home.as_str())));
+    }
+}

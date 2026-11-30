@@ -28,7 +28,7 @@ pub(super) async fn set_acl(state: &AppState, claims: &SessionClaims, p: SetAclP
             level: p.permission.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null),
         },
     };
-    let ctx = OpCtx::from_internal(state, claims, claims.is_admin);
+    let ctx = OpCtx::from_internal(state, claims, claims.is_admin, super::pep_depth());
     match ops::acl::set(&ctx, SetAclReq { path, change, recursive: p.recursive, access_level: p.permission }).await {
         Ok(()) => done(),
         Err(OpError::NotFound(_) | OpError::Invalid(_)) => not_found(),
@@ -99,7 +99,7 @@ async fn apply(
     let Some(target) = target else {
         return not_found();
     };
-    let ctx = OpCtx::from_internal(state, claims, claims.is_admin);
+    let ctx = OpCtx::from_internal(state, claims, claims.is_admin, super::pep_depth());
     match ops::metadata::apply(&ctx, ApplyReq { target, ops, pep: Default::default() }).await {
         Ok(()) => done(),
         Err(OpError::NotFound(_)) => not_found(),

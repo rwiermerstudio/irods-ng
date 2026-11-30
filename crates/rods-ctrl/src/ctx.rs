@@ -237,7 +237,7 @@ impl Profile {
         acl: true,
         quota: true,
         locks: true,
-        pre_peps: false,
+        pre_peps: true,
         post_peps: true,
         fanout: true,
         outbox: true,
@@ -329,15 +329,16 @@ impl<'a> OpCtx<'a> {
         Self::new(state, claims, Frontend::Http, &Profile::HTTP, PepScope::for_claims(claims, 0), None)
     }
 
-    /// For the internal RPC: rules call back in at PEP depth 1. `privileged` is true when
-    /// the rule asked to run as admin.
-    pub(crate) fn from_internal(state: &'a AppState, claims: &'a SessionClaims, privileged: bool) -> Self {
+    /// For the internal RPC: rules call back in at the PEP depth the rule engine reports
+    /// (at least 1), so a policy that calls back into its own PEP stops at `max_depth`.
+    /// `privileged` is true when the rule asked to run as admin.
+    pub(crate) fn from_internal(state: &'a AppState, claims: &'a SessionClaims, privileged: bool, depth: u8) -> Self {
         Self::new(
             state,
             claims,
             Frontend::Internal { privileged },
             &Profile::INTERNAL,
-            PepScope::for_claims(claims, 1),
+            PepScope::for_claims(claims, depth.max(1)),
             None,
         )
     }
@@ -424,7 +425,7 @@ mod tests {
         assert!(h.acl && w.acl && i.acl);
         assert!(h.quota && w.quota && i.quota);
         assert!(h.locks && w.locks && i.locks);
-        assert!(h.pre_peps && w.pre_peps && !i.pre_peps);
+        assert!(h.pre_peps && w.pre_peps && i.pre_peps);
         assert!(h.post_peps && w.post_peps && i.post_peps);
         assert!(h.fanout && w.fanout && i.fanout);
         assert!(h.outbox && w.outbox && i.outbox);

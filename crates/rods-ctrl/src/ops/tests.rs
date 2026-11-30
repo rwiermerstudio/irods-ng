@@ -1242,4 +1242,12 @@ async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPo
             assert!(policy.0.lock().unwrap().is_empty(), "{}", prof.name);
         }
     }
+
+    // A rule that calls back from deep inside nested PEPs is past the re-entrancy guard.
+    policy.0.lock().unwrap().clear();
+    let deep = OpCtx::from_internal(&e.state, &alice, false, 4);
+    create(&deep, CreateReq { path: p(&format!("/{ZONE}/home/{ALICE}/deep")), parents: false }).await.unwrap();
+    assert!(policy.0.lock().unwrap().is_empty());
+    let shallow = OpCtx::from_internal(&e.state, &alice, false, 0);
+    assert_eq!(shallow.pep.depth, 1, "the internal RPC is never at depth 0");
 }

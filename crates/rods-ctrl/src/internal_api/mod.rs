@@ -280,6 +280,16 @@ impl Msi {
     }
 }
 
+tokio::task_local! {
+    /// The PEP depth of the internal RPC request being served.
+    static PEP_DEPTH: u8;
+}
+
+/// The PEP depth the ops of this request run at (1 outside a request).
+fn pep_depth() -> u8 {
+    PEP_DEPTH.try_with(|d| *d).unwrap_or(1)
+}
+
 pub async fn internal_msi(
     State(state): State<AppState>,
     uds_trusted: Option<axum::Extension<UdsPeerTrusted>>,
@@ -304,9 +314,15 @@ pub async fn internal_msi(
         tracing::warn!(op = %req.op, "unknown internal msi op");
         return reply(err::SYS_NOT_SUPPORTED, serde_json::json!({ "error": format!("unknown op: {:?}", req.op) }));
     };
+    // The PEP depth of the rule that calls back (the rule engine sends it once nested).
+    let depth = headers
+        .get("x-rods-pep-depth")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u8>().ok())
+        .unwrap_or(1);
     // Every operation below acts as `claims` (the rule's client user unless elevated) and
     // checks its permissions; a denial is err::CAT_NO_ACCESS_PERMISSION, as on iRODS.
-    match dispatch(&state, &claims, msi).await {
+    match PEP_DEPTH.scope(depth, dispatch(&state, &claims, msi)).await {
         Err(ApiError(StatusCode::FORBIDDEN, msg)) => reply(err::CAT_NO_ACCESS_PERMISSION, serde_json::json!({ "error": msg })),
         other => other,
     }

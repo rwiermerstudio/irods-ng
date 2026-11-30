@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::catalog::collections::{self, CollRow};
 use crate::catalog::objects;
 use crate::catalog::replicas::{self, ReplicaFile};
-use crate::ctx::{OpCtx, TrashLayout};
+use crate::ctx::OpCtx;
 use crate::error::OpError;
 use crate::mover::{self, ReplicaLoc};
 use crate::path::LogicalPath;
@@ -90,7 +90,7 @@ pub(crate) fn is_in_trash(zone: &str, path: &LogicalPath) -> bool {
     path != &root && path.is_under(&root)
 }
 
-/// Where `path` goes in the user's trash with `TrashLayout::Mirror`. Paths in the user's
+/// Where `path` goes in the user's trash. Paths in the user's
 /// own home keep their relative path (`/z/home/u/a/b` -> `/z/trash/home/u/a/b`); other
 /// paths keep everything below `/z/home/` (`/z/home/grp/x` -> `/z/trash/home/u/grp/x`),
 /// like iRODS.
@@ -120,10 +120,7 @@ async fn trash_destination(
 ) -> Result<(CollRow, String), OpError> {
     let zone = &ctx.state.zone_name;
     let user = &ctx.claims.username;
-    let dst = match ctx.profile.trash_layout {
-        TrashLayout::Mirror => trash_path(zone, user, path),
-        TrashLayout::Flat => user_trash_home(zone, user).join(path.name()),
-    };
+    let dst = trash_path(zone, user, path);
     let (dst_parent, dst_name) = dst.split().ok_or_else(|| OpError::Invalid("cannot trash /".into()))?;
     let pid = collections::ensure_chain(c, &dst_parent, ctx.claims.principal_id).await?;
     let parent = collections::by_id(c, pid)

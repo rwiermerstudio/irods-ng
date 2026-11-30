@@ -1105,3 +1105,23 @@ async fn locked_objects_refuse_writes_renames_and_unlinks_under_every_profile(po
         assert_eq!(obj_at(&e, &path).await, Some(h.object_id));
     }
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_records_a_put_in_the_outbox(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "oResc").await;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        let ctx = ctx(&e, &alice, prof);
+        let h = write_file(&e, &ctx, &format!("/{ZONE}/home/{ALICE}/{}/f", prof.name), b"abc").await;
+        let (n, bytes): (i64, Option<i64>) = sqlx::query_as(
+            "SELECT COUNT(*), MAX((payload->>'bytes_written')::BIGINT) FROM outbox_events \
+             WHERE topic = 'object.put' AND payload->>'replica_id' = $1",
+        )
+        .bind(h.replica.replica_id.to_string())
+        .fetch_one(&e.state.pool)
+        .await
+        .unwrap();
+        assert_eq!((n, bytes), (1, Some(3)), "{}", prof.name);
+    }
+}

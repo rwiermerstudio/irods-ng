@@ -25,3 +25,6 @@ the service layer (`ops/`) and a non-Yoda case turns out to be unimplemented.
 - **ACL changes from rules.** The internal `set_acl` RPC takes the first principal with a
   given name in any zone and revokes on an access level it does not know
   (`Profile::principal_zone`, `crates/rods-ctrl/src/internal_api.rs`).
+- **Outbox.** Every put, replication and trim writes an `outbox_events` row on all
+  three front ends, but nothing publishes or prunes them yet, so the table only grows.
+  A deployment that wants change events (or a bounded table) needs a consumer.

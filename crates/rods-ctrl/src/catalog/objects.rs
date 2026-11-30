@@ -143,3 +143,12 @@ pub(crate) async fn delete_if_empty(c: &mut PgConnection, id: Uuid) -> Result<()
     .await?;
     Ok(())
 }
+
+/// Lock the object's row for the rest of the transaction; `false` if it is gone.
+pub(crate) async fn lock(c: &mut PgConnection, id: Uuid) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar::<_, Uuid>("SELECT object_id FROM data_objects WHERE object_id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(c)
+        .await?
+        .is_some())
+}

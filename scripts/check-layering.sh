@@ -40,7 +40,6 @@ SQL_ALLOWED=(
   pam_temp.rs
   query.rs
   quota.rs
-  repl.rs
   tickets.rs
 )
 

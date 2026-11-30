@@ -300,3 +300,92 @@ pub(crate) async fn set_size(c: &mut PgConnection, replica_id: Uuid, size_bytes:
         .await?;
     Ok(())
 }
+
+/// Whether `resource` holds a good replica of the object.
+pub(crate) async fn has_good_on(c: &mut PgConnection, object_id: Uuid, resource_id: Uuid) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM replicas WHERE object_id = $1 AND resource_id = $2 AND status = 'good')",
+    )
+    .bind(object_id)
+    .bind(resource_id)
+    .fetch_one(c)
+    .await?)
+}
+
+/// The resources holding a good replica of the object.
+pub(crate) async fn good_resource_ids(c: &mut PgConnection, object_id: Uuid) -> Result<Vec<Uuid>, OpError> {
+    Ok(sqlx::query_scalar("SELECT resource_id FROM replicas WHERE object_id = $1 AND status = 'good'")
+        .bind(object_id)
+        .fetch_all(c)
+        .await?)
+}
+
+/// The replica a replication copies from.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct Source {
+    pub replica_id: Uuid,
+    pub physical_path: String,
+    pub size_bytes: i64,
+    pub checksum: Option<String>,
+    pub mover_url: String,
+}
+
+/// The lowest-numbered good replica on an `up` resource.
+pub(crate) async fn replication_source(c: &mut PgConnection, object_id: Uuid) -> Result<Option<Source>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_id, r.physical_path, r.size_bytes, r.checksum, res.mover_url \
+         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+         WHERE r.object_id = $1 AND r.status = 'good' AND res.status = 'up' \
+         ORDER BY r.replica_num ASC LIMIT 1",
+    )
+    .bind(object_id)
+    .fetch_optional(c)
+    .await?)
+}
+
+/// Whether a replica of the object already lives in the file `physical_path` on the mover
+/// at `mover_url` (replicas keep their physical path on every resource).
+pub(crate) async fn shares_file(c: &mut PgConnection, object_id: Uuid, physical_path: &str, mover_url: &str) -> Result<bool, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM replicas r JOIN resources res ON res.resource_id = r.resource_id \
+         WHERE r.object_id = $1 AND r.physical_path = $2 AND rtrim(res.mover_url, '/') = rtrim($3, '/'))",
+    )
+    .bind(object_id)
+    .bind(physical_path)
+    .bind(mover_url)
+    .fetch_one(c)
+    .await?)
+}
+
+/// Delete a replica row that is still `intermediate`.
+pub(crate) async fn delete_intermediate(c: &mut PgConnection, replica_id: Uuid) -> Result<(), OpError> {
+    sqlx::query("DELETE FROM replicas WHERE replica_id = $1 AND status = $2")
+        .bind(replica_id)
+        .bind(rods_core::ReplicaStatus::Intermediate)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+/// A good replica as `itrim` considers it.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct TrimCandidate {
+    pub replica_id: Uuid,
+    pub replica_num: i32,
+    pub resource_id: Uuid,
+    pub physical_path: String,
+    pub mover_url: String,
+    pub resource_name: String,
+}
+
+/// The good replicas of an object, highest replica number first.
+pub(crate) async fn trim_candidates(c: &mut PgConnection, object_id: Uuid) -> Result<Vec<TrimCandidate>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT r.replica_id, r.replica_num, r.resource_id, r.physical_path, res.mover_url, res.name AS resource_name \
+         FROM replicas r JOIN resources res ON r.resource_id = res.resource_id \
+         WHERE r.object_id = $1 AND r.status = 'good' ORDER BY r.replica_num DESC",
+    )
+    .bind(object_id)
+    .fetch_all(c)
+    .await?)
+}

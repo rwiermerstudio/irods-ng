@@ -882,9 +882,8 @@ async fn replicate_and_trim_go_through_the_mover(pool: PgPool) {
     e.mover.put(&fake_loc(src_rid), b"hello");
     let claims = crate::authenticate(&e.admin, &e.state).unwrap();
 
-    let resp = crate::repl::replicate_inner(
-        &e.state,
-        &claims,
+    let resp = crate::ops::replica::replicate(
+        &crate::ctx::OpCtx::from_http(&e.state, &claims),
         &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
     )
     .await
@@ -893,9 +892,8 @@ async fn replicate_and_trim_go_through_the_mover(pool: PgPool) {
     assert_eq!(e.mover.get_id(resp.replica_id).unwrap(), b"hello");
     assert_eq!(good_replicas(&e.state.pool, &path).await.len(), 2);
 
-    let trimmed = crate::repl::trim_inner(
-        &e.state,
-        &claims,
+    let trimmed = crate::ops::replica::trim(
+        &crate::ctx::OpCtx::from_http(&e.state, &claims),
         &rods_core::TrimRequest { logical_path: path.clone(), resource_name: None, min_copies: Some(1) },
         None,
     )
@@ -906,22 +904,20 @@ async fn replicate_and_trim_go_through_the_mover(pool: PgPool) {
     assert_eq!(good_replicas(&e.state.pool, &path).await, vec![(src_rid, 0)]);
 
     // A trim whose file delete fails keeps the replica.
-    crate::repl::replicate_inner(
-        &e.state,
-        &claims,
+    crate::ops::replica::replicate(
+        &crate::ctx::OpCtx::from_http(&e.state, &claims),
         &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
     )
     .await
     .expect("replicate again");
     e.mover.fail_next("delete");
-    let r = crate::repl::trim_inner(
-        &e.state,
-        &claims,
+    let r = crate::ops::replica::trim(
+        &crate::ctx::OpCtx::from_http(&e.state, &claims),
         &rods_core::TrimRequest { logical_path: path.clone(), resource_name: None, min_copies: Some(1) },
         None,
     )
     .await;
-    assert_eq!(r.unwrap_err().0, StatusCode::BAD_GATEWAY);
+    assert_eq!(r.unwrap_err().http_status(), StatusCode::BAD_GATEWAY);
     assert_eq!(good_replicas(&e.state.pool, &path).await.len(), 2);
 }
 
@@ -935,15 +931,14 @@ async fn replicate_checks_the_size_and_cleans_up(pool: PgPool) {
     // The catalog says 5 bytes; the stored file has 6.
     e.mover.put(&fake_loc(src_rid), b"hello!");
     let claims = crate::authenticate(&e.admin, &e.state).unwrap();
-    let r = crate::repl::replicate_inner(
-        &e.state,
-        &claims,
+    let r = crate::ops::replica::replicate(
+        &crate::ctx::OpCtx::from_http(&e.state, &claims),
         &rods_core::ReplicateRequest { logical_path: path.clone(), target_resource: Some("otherResc".into()) },
     )
     .await;
     let err = r.unwrap_err();
-    assert_eq!(err.0, StatusCode::BAD_GATEWAY);
-    assert!(err.1.contains("byte count mismatch"), "{}", err.1);
+    assert_eq!(err.http_status(), StatusCode::BAD_GATEWAY);
+    assert!(err.to_string().contains("byte count mismatch"), "{err}");
     // The new replica's row and file are gone.
     let replicas: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replicas").fetch_one(&e.state.pool).await.unwrap();
     assert_eq!(replicas, 1);

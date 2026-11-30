@@ -522,7 +522,7 @@ pub(super) async fn handle_mod_acl(
     }
 }
 
-/// A failed resource admin op as `iadmin` sees it; a missing resource is
+/// A failed resource or user admin op as `iadmin` sees it; a missing resource is
 /// `SYS_RESC_DOES_NOT_EXIST`, as on iRODS.
 fn resc_err(e: crate::error::OpError) -> IrodsError {
     use crate::error::OpError;
@@ -535,17 +535,6 @@ fn resc_err(e: crate::error::OpError) -> IrodsError {
         _ => SYS_INTERNAL_ERR,
     };
     IrodsError::new(code, e.public_message())
-}
-
-fn map_resc_api_err(err: &crate::ApiError) -> i32 {
-    use axum::http::StatusCode;
-    match err.0 {
-        StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
-        StatusCode::NOT_FOUND => -78000,    // SYS_RESC_DOES_NOT_EXIST
-        StatusCode::CONFLICT => CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME,
-        StatusCode::FORBIDDEN => CAT_NO_ACCESS_PERMISSION,
-        _ => SYS_INTERNAL_ERR,
-    }
 }
 
 /// Decode `generalAdminInp_PI` (`arg0..arg9`) from either binary NATIVE_PROT
@@ -658,9 +647,7 @@ pub(super) async fn handle_general_admin(
             } else {
                 a4.clone()
             };
-            if let Err(e) = crate::acl::modify_user_inner(state, &a2, &a3, &value).await {
-                return Err(IrodsError::new(map_resc_api_err(&e), &e.1).into());
-            }
+            ops::user::modify(&conn.op_ctx(state)?, &a2, &a3, &value).await.map_err(resc_err)?;
         }
         ("modify", "group") if a3 == "add" => {
             let g: Option<Uuid> = sqlx::query_scalar(

@@ -93,3 +93,37 @@ pub(crate) async fn remove_member(c: &mut PgConnection, group: Uuid, member: Uui
         .await?;
     Ok(())
 }
+
+/// A non-group principal with its zone name.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub(crate) struct UserRow {
+    pub principal_id: Uuid,
+    pub name: String,
+    pub kind: String,
+    pub zone: String,
+}
+
+/// Some user (not a group) called `name`, in whichever zone.
+pub(crate) async fn find_user_any_zone(c: &mut PgConnection, name: &str) -> Result<Option<UserRow>, OpError> {
+    Ok(sqlx::query_as(
+        "SELECT p.principal_id, p.name, p.kind, z.name AS zone FROM principals p \
+         JOIN zones z ON z.zone_id = p.zone_id WHERE p.name = $1 AND p.kind <> 'group' LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(c)
+    .await?)
+}
+
+pub(crate) async fn set_password_hash(c: &mut PgConnection, id: Uuid, hash: &str) -> Result<(), OpError> {
+    sqlx::query("UPDATE principals SET password_hash = $1 WHERE principal_id = $2")
+        .bind(hash)
+        .bind(id)
+        .execute(c)
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn set_kind(c: &mut PgConnection, id: Uuid, kind: &str) -> Result<(), OpError> {
+    sqlx::query("UPDATE principals SET kind = $1 WHERE principal_id = $2").bind(kind).bind(id).execute(c).await?;
+    Ok(())
+}

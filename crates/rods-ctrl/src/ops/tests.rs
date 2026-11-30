@@ -1000,3 +1000,35 @@ async fn resource_admin(pool: PgPool) {
     assert!(matches!(delete(&ctx, "pt").await, Err(OpError::NotFound(_))));
     assert!(!list(&ctx).await.unwrap().iter().any(|r| r.name == "pt"));
 }
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn user_modify_rules(pool: PgPool) {
+    use super::user::modify;
+    let e = env(pool).await;
+    let admin = claims(&e, ADMIN).await;
+    let alice = claims(&e, ALICE).await;
+    let as_admin = ctx(&e, &admin, &Profile::HTTP);
+    let as_alice = ctx(&e, &alice, &Profile::HTTP);
+    let hash = || async {
+        sqlx::query_scalar::<_, Option<String>>("SELECT password_hash FROM principals WHERE name = $1")
+            .bind(ALICE)
+            .fetch_one(&e.state.pool)
+            .await
+            .unwrap()
+    };
+
+    let before = hash().await;
+    let u = modify(&as_alice, ALICE, " Password ", "n3w").await.unwrap();
+    assert_eq!((u.name.as_str(), u.zone.as_str()), (ALICE, ZONE));
+    assert_ne!(hash().await, before, "anyone may change their own password");
+    assert!(matches!(modify(&as_alice, ALICE, "type", "admin").await, Err(OpError::Denied(_))));
+    assert!(matches!(modify(&as_alice, ADMIN, "password", "x").await, Err(OpError::Denied(_))));
+
+    assert_eq!(modify(&as_admin, &format!("{ALICE}#{ZONE}"), "type", "rodsadmin").await.unwrap().kind, "admin");
+    assert_eq!(modify(&as_admin, ALICE, "kind", " GroupAdmin ").await.unwrap().kind, "groupadmin");
+    assert!(matches!(modify(&as_admin, ALICE, "type", "wizard").await, Err(OpError::Invalid(_))));
+    assert!(matches!(modify(&as_admin, ALICE, "shoe_size", "9").await, Err(OpError::Invalid(_))));
+    assert!(matches!(modify(&as_admin, ALICE, "password", "").await, Err(OpError::Invalid(_))));
+    assert!(matches!(modify(&as_admin, "nobody", "type", "user").await, Err(OpError::NotFound(_))));
+    assert!(matches!(modify(&as_admin, "public", "type", "user").await, Err(OpError::NotFound(_))), "groups are not users");
+}

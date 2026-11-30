@@ -173,12 +173,12 @@ pub(crate) async fn rebalance(ctx: &OpCtx<'_>, name: &str, actor: &str) -> Resul
     let objects = cat::objects_with_good_replicas(&mut *state.pool.acquire().await?, &leaf_ids).await?;
     for oid in objects {
         for leaf in &leaves {
-            match crate::repl::replicate_object_to_leaf(state, oid, leaf, actor, false).await {
+            match super::replica::replicate_to_leaf(state, oid, leaf, actor, false).await {
                 Ok(Some(_)) => summary.replicated += 1,
                 Ok(None) => {}
                 Err(e) => {
                     summary.failed += 1;
-                    summary.errors.push(format!("{oid} -> {}: {}", leaf.name, e.1));
+                    summary.errors.push(format!("{oid} -> {}: {e}", leaf.name));
                 }
             }
         }

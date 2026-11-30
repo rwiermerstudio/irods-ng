@@ -324,6 +324,8 @@ async fn rename_objects_and_collections(pool: PgPool) {
         }
 
         // Errors.
+        let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/dst/b.txt"))).await;
+        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: onto itself: {r:?}", prof.name);
         let r = rename(&ctx, mv(&format!("{base}/dst"), &format!("{base}/dst/inner"))).await;
         assert!(matches!(r, Err(OpError::Invalid(_))), "{}: {r:?}", prof.name);
         let r = rename(&ctx, mv(&format!("{base}/nope"), &format!("{base}/x"))).await;

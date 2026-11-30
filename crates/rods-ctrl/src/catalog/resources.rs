@@ -38,3 +38,12 @@ pub(crate) async fn find_id(c: &mut PgConnection, name: &str) -> Result<Option<U
         .fetch_optional(c)
         .await?)
 }
+
+/// The mover URL of the first resource (by name) that is up and has one.
+pub(crate) async fn first_up_mover_url(c: &mut PgConnection) -> Result<String, OpError> {
+    Ok(sqlx::query_scalar(
+        "SELECT mover_url FROM resources WHERE mover_url <> '' AND status = 'up' ORDER BY name LIMIT 1",
+    )
+    .fetch_one(c)
+    .await?)
+}

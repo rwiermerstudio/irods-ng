@@ -21,7 +21,6 @@ SQL_ALLOWED=(
   auth.rs
   delay.rs
   genquery1.rs
-  internal_api.rs
   irods/coll.rs
   irods/data_obj.rs
   irods/fd_info.rs

@@ -156,6 +156,8 @@ pub(crate) struct Profile {
     /// object exists.
     pub copy_checks_dst_coll: bool,
     pub copy_post_pep: CopyPostPep,
+    /// A stat needs `ReadMetadata` on its target (msiObjStat runs without the check).
+    pub stat_checks_acl: bool,
 }
 
 impl Profile {
@@ -185,6 +187,7 @@ impl Profile {
         read_pick: ReadPick::GoodOnUp,
         copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
+        stat_checks_acl: true,
     };
 
     /// iRODS wire protocol (iCommands, python-irodsclient, Yoda).
@@ -213,6 +216,7 @@ impl Profile {
         read_pick: ReadPick::FirstPreferGood,
         copy_checks_dst_coll: true,
         copy_post_pep: CopyPostPep::AcPostProcForCopy,
+        stat_checks_acl: true,
     };
 
     /// Internal rule-engine RPC (microservices called from Python rules).
@@ -241,6 +245,7 @@ impl Profile {
         read_pick: ReadPick::FirstPreferGood,
         copy_checks_dst_coll: false,
         copy_post_pep: CopyPostPep::ResourceModified,
+        stat_checks_acl: false,
     };
 }
 
@@ -422,6 +427,7 @@ mod tests {
         assert!(!h.copy_checks_dst_coll && w.copy_checks_dst_coll && !i.copy_checks_dst_coll);
         assert_eq!(w.copy_post_pep, CopyPostPep::AcPostProcForCopy);
         assert_eq!(i.copy_post_pep, CopyPostPep::ResourceModified);
+        assert!(h.stat_checks_acl && w.stat_checks_acl && !i.stat_checks_acl);
         assert!(h.mkdir_existing_is_error && !w.mkdir_existing_is_error && !i.mkdir_existing_is_error);
         assert_eq!((h.trash_layout, w.trash_layout), (TrashLayout::Flat, TrashLayout::Mirror));
         assert!(h.rename_into_existing_coll && !w.rename_into_existing_coll && !i.rename_into_existing_coll);

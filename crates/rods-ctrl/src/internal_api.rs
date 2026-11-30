@@ -15,6 +15,7 @@ use sqlx::Row;
 use uuid::Uuid;
 
 use crate::acl;
+use crate::error::OpError;
 use crate::{mover, ops};
 use crate::genquery1::{self, GenQuery1Req, GenQuery1Resp};
 use crate::{authenticate, ApiError, AppState};
@@ -276,69 +277,33 @@ async fn msi_op(
             }
         }
         "obj_stat" => {
-            let path = s("path");
-            let t = path.trim_end_matches('/');
-            if let Some(row) = sqlx::query(
-                "SELECT COALESCE(c.legacy_id::text, c.collection_id::text), u.name, z.name, \
-                        EXTRACT(EPOCH FROM c.created_at)::bigint, EXTRACT(EPOCH FROM c.modified_at)::bigint \
-                 FROM collections c JOIN principals u ON u.principal_id = c.owner_id JOIN zones z ON z.zone_id = u.zone_id \
-                 WHERE c.path = $1",
-            )
-            .bind(t)
-            .fetch_optional(&state.pool)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            {
-                return Ok(Json(InternalMsiResp {
-                    status: 0,
-                    data: serde_json::json!({
-                        "objSize": 0,
-                        "objType": 2,
-                        "dataId": row.get::<String, _>(0),
-                        "ownerName": row.get::<String, _>(1),
-                        "ownerZone": row.get::<String, _>(2),
-                        "createTime": format!("{:011}", row.get::<i64, _>(3)),
-                        "modifyTime": format!("{:011}", row.get::<i64, _>(4)),
-                        "chksum": "",
-                    }),
-                }));
-            }
-            if let Some((cp, name)) = t.rsplit_once('/') {
-                let cp = if cp.is_empty() { "/" } else { cp };
-                if let Some(row) = sqlx::query(
-                    "SELECT COALESCE(d.legacy_id::text, d.object_id::text), u.name, z.name, \
-                            COALESCE((SELECT r.size_bytes FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), 0), \
-                            irods_checksum((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1)), \
-                            EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
-                     FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                     JOIN principals u ON u.principal_id = d.owner_id JOIN zones z ON z.zone_id = u.zone_id \
-                     WHERE c.path = $1 AND d.name = $2",
-                )
-                .bind(cp)
-                .bind(name)
-                .fetch_optional(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-                {
-                    return Ok(Json(InternalMsiResp {
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            let st = match crate::path::LogicalPath::parse(&s("path")) {
+                Ok(path) => crate::ops::stat::stat(&ctx, &path).await,
+                Err(e) => Err(e),
+            };
+            match st {
+                Ok(st) => {
+                    let r = st.row;
+                    Ok(Json(InternalMsiResp {
                         status: 0,
                         data: serde_json::json!({
-                            "objSize": row.get::<i64, _>(3),
-                            "objType": 1,
-                            "dataId": row.get::<String, _>(0),
-                            "ownerName": row.get::<String, _>(1),
-                            "ownerZone": row.get::<String, _>(2),
-                            "chksum": row.get::<String, _>(4),
-                            "createTime": format!("{:011}", row.get::<i64, _>(5)),
-                            "modifyTime": format!("{:011}", row.get::<i64, _>(6)),
+                            "objSize": r.size,
+                            "objType": if st.kind == TargetKind::Collection { 2 } else { 1 },
+                            "dataId": r.id_str,
+                            "ownerName": r.owner,
+                            "ownerZone": r.owner_zone,
+                            "chksum": r.checksum,
+                            "createTime": format!("{:011}", r.ctime),
+                            "modifyTime": format!("{:011}", r.mtime),
                         }),
-                    }));
+                    }))
                 }
+                Err(OpError::NotFound(_) | OpError::Invalid(_)) => {
+                    Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }))
+                }
+                Err(e) => Err(e.into()),
             }
-            Ok(Json(InternalMsiResp {
-                status: err::USER_FILE_DOES_NOT_EXIST,
-                data: serde_json::json!({}),
-            }))
         }
         "check_access" => {
             let path = s("path");
@@ -723,26 +688,19 @@ async fn msi_op(
         "chksum_object" => {
             // msiDataObjChksum: the catalog checksum, or (when missing or `force`) one the
             // mover computes over the stored bytes.
-            let path = s("path");
-            let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
             let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
-            let Some(src) = rule_read(&ctx, &path).await? else {
-                return Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }));
+            let force = p.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            let sum = match crate::path::LogicalPath::parse(&s("path")) {
+                Ok(path) => crate::ops::checksum::checksum(&ctx, crate::ops::checksum::ChecksumReq { path, force, verify: false }).await,
+                Err(e) => Err(e),
             };
-            let have = src.irods_checksum.clone().unwrap_or_default();
-            if !force && !have.is_empty() {
-                return Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": have }) }));
+            match sum {
+                Ok(sum) => Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": sum }) })),
+                Err(OpError::NotFound(_) | OpError::Invalid(_)) => {
+                    Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({}) }))
+                }
+                Err(e) => Err(e.into()),
             }
-            let sum = state.mover.checksum(&src.replica)
-                .await
-                .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("{e:#}")))?;
-            sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
-                .bind(&sum)
-                .bind(src.replica.replica_id)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({ "checksum": sum }) }))
         }
         "unlink_object" => {
             use crate::ops::unlink::{unlink, UnlinkMode, UnlinkReq};

@@ -674,3 +674,89 @@ async fn copy_under_wire_and_internal(pool: PgPool) {
         assert!(matches!(r, Err(OpError::Denied(_))), "{r:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// stat / truncate / checksum
+// ---------------------------------------------------------------------------------------
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn stat_collections_and_objects(pool: PgPool) {
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let admin = claims(&e, ADMIN).await;
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let path = format!("{home}/s.txt");
+    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &path, b"12345").await;
+
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let coll = super::stat::stat(&wire, &p(&home)).await.unwrap();
+    assert_eq!((coll.kind, coll.row.size, coll.row.checksum.as_str()), (TargetKind::Collection, 0, ""));
+    assert_eq!(coll.row.owner, ALICE);
+    let obj = super::stat::stat(&wire, &p(&path)).await.unwrap();
+    assert_eq!((obj.kind, obj.row.size), (TargetKind::Object, 5));
+    assert!(obj.row.checksum.starts_with("sha2:"));
+    assert!(matches!(super::stat::stat(&wire, &p(&format!("/{ZONE}"))).await, Err(OpError::Denied(_))));
+    assert!(matches!(super::stat::stat(&wire, &p(&format!("{home}/none"))).await, Err(OpError::NotFound(_))));
+
+    // Without a good replica an object has size 0 and no checksum.
+    sqlx::query("UPDATE replicas SET status = 'stale'").execute(&e.state.pool).await.unwrap();
+    let stale = super::stat::stat(&wire, &p(&path)).await.unwrap();
+    assert_eq!((stale.row.size, stale.row.checksum.as_str()), (0, ""));
+
+    // Someone else's object: Denied on the wire, visible to msiObjStat.
+    let theirs = format!("/{ZONE}/home/{ADMIN}/t.txt");
+    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
+    assert!(matches!(super::stat::stat(&wire, &p(&theirs)).await, Err(OpError::Denied(_))));
+    assert!(super::stat::lookup(&wire, &p(&theirs)).await.unwrap().is_some());
+    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    assert_eq!(super::stat::stat(&internal, &p(&theirs)).await.unwrap().row.size, 1);
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn truncate_and_checksum(pool: PgPool) {
+    use super::checksum::{checksum, ChecksumReq};
+    use super::truncate::truncate;
+    let e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let alice = claims(&e, ALICE).await;
+    let admin = claims(&e, ADMIN).await;
+    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let home = format!("/{ZONE}/home/{ALICE}");
+    let path = format!("{home}/t.txt");
+    let h = write_file(&e, &wire, &path, b"hello world").await;
+    let rid = h.replica.replica_id;
+
+    // A missing object is CAT_NO_ROWS_FOUND; someone else's needs ModifyObject.
+    let missing = truncate(&wire, &p(&format!("{home}/none")), 1).await.unwrap_err();
+    assert_eq!(missing.irods_code(), crate::error::code::CAT_NO_ROWS_FOUND);
+    let theirs = format!("/{ZONE}/home/{ADMIN}/x.txt");
+    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
+    assert!(matches!(truncate(&wire, &p(&theirs), 0).await, Err(OpError::Denied(_))));
+
+    truncate(&wire, &p(&path), 5).await.unwrap();
+    assert_eq!(e.mover.get_id(rid).unwrap(), b"hello");
+    assert_eq!(replica_row(&e, rid).await.1, 5);
+    e.mover.fail_next("truncate");
+    let failed = truncate(&wire, &p(&path), 1).await.unwrap_err();
+    assert_eq!(failed.irods_code(), crate::error::code::UNIX_FILE_TRUNCATE_ERR);
+    assert_eq!(replica_row(&e, rid).await.1, 5, "the size follows the stored bytes");
+
+    // The stored checksum is now stale: plain returns it, -K catches it, -f fixes it.
+    let req = |force, verify| ChecksumReq { path: p(&path), force, verify };
+    let stale = checksum(&wire, req(false, false)).await.unwrap();
+    assert!(matches!(checksum(&wire, req(false, true)).await, Err(OpError::ChecksumMismatch)));
+    let fresh = checksum(&wire, req(true, false)).await.unwrap();
+    assert_ne!(stale, fresh);
+    assert_eq!(replica_row(&e, rid).await.2.as_deref(), Some(fresh.as_str()));
+    assert_eq!(checksum(&wire, req(false, true)).await.unwrap(), fresh);
+
+    // Without a stored checksum one is computed and recorded.
+    sqlx::query("UPDATE replicas SET checksum = NULL WHERE replica_id = $1").bind(rid).execute(&e.state.pool).await.unwrap();
+    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    assert_eq!(checksum(&internal, req(false, false)).await.unwrap(), fresh);
+    assert_eq!(replica_row(&e, rid).await.2.as_deref(), Some(fresh.as_str()));
+    e.mover.fail_next("checksum");
+    assert!(matches!(checksum(&internal, req(true, false)).await, Err(OpError::Mover(_))));
+    assert!(matches!(checksum(&wire, ChecksumReq { path: p(&theirs), force: false, verify: false }).await, Err(OpError::Denied(_))));
+}

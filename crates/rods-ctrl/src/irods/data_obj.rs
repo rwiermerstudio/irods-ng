@@ -12,7 +12,7 @@ use crate::irods_native::{
 use crate::irods_wire::{
     write_msg, write_msg_bytes, xml_escape, xml_kvp, xml_tag, IrodsStream,
 };
-use crate::mover::{self, ReplicaLoc};
+use crate::mover;
 use crate::ops;
 use crate::AppState;
 
@@ -69,93 +69,50 @@ pub(super) async fn handle_obj_stat(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
-    let path = if conn.native_prot {
+    use crate::error::OpError;
+    let ctx = conn.op_ctx(state)?;
+    let raw = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         parse_data_obj_inp_native(&mut r).obj_path
     } else {
         xml_tag(xml, "objPath").unwrap_or_default()
     };
-    let path = path.trim_end_matches('/');
-    let path = if path.is_empty() { "/" } else { path };
-
-    if let Some(row) = sqlx::query(
-        "SELECT c.collection_id, COALESCE(c.legacy_id::text, c.collection_id::text), \
-                u.name, z.name, \
-                EXTRACT(EPOCH FROM c.created_at)::bigint, EXTRACT(EPOCH FROM c.modified_at)::bigint \
-         FROM collections c \
-         JOIN principals u ON u.principal_id = c.owner_id \
-         JOIN zones z ON z.zone_id = u.zone_id \
-         WHERE c.path = $1",
-    )
-    .bind(path)
-    .fetch_optional(&state.pool)
-    .await?
-    {
-        let cid: Uuid = row.get(0);
-        if !claims.is_admin
-            && acl::effective_permission(&state.pool, claims, TargetKind::Collection, cid)
-                .await
-                .unwrap_or(PermissionLevel::Null)
-                < PermissionLevel::ReadMetadata
-            && !super::ticket::ticket_allows(state, conn, path, None, false, false).await?
-        {
-            return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-        }
-        let id_str: String = row.get(1);
-        let owner: String = row.get(2);
-        let zone: String = row.get(3);
-        let ctime: i64 = row.get(4);
-        let mtime: i64 = row.get(5);
-        write_obj_stat_reply(stream, conn, 0, COLL_OBJ_T, &id_str, "", &owner, &zone, ctime, mtime).await?;
+    let raw = if raw.trim_end_matches('/').is_empty() { "/" } else { raw.as_str() };
+    let Ok(path) = crate::path::LogicalPath::parse(raw) else {
+        write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
         return Ok(());
-    }
-
-    if let Some((coll_path, obj_name)) = path.rsplit_once('/') {
-        let coll_path = if coll_path.is_empty() { "/" } else { coll_path };
-        if let Some(row) = sqlx::query(
-            "SELECT d.object_id, COALESCE(d.legacy_id::text, d.object_id::text), \
-                    u.name, z.name, \
-                    COALESCE((SELECT r.size_bytes FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1), 0), \
-                    irods_checksum((SELECT r.checksum FROM replicas r WHERE r.object_id = d.object_id AND r.status = 'good' ORDER BY r.replica_num LIMIT 1)), \
-                    EXTRACT(EPOCH FROM d.created_at)::bigint, EXTRACT(EPOCH FROM d.modified_at)::bigint \
-             FROM data_objects d \
-             JOIN collections c ON c.collection_id = d.collection_id \
-             JOIN principals u ON u.principal_id = d.owner_id \
-             JOIN zones z ON z.zone_id = u.zone_id \
-             WHERE c.path = $1 AND d.name = $2",
-        )
-        .bind(coll_path)
-        .bind(obj_name)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            let oid: Uuid = row.get(0);
-            if !claims.is_admin
-                && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-                    .await
-                    .unwrap_or(PermissionLevel::Null)
-                    < PermissionLevel::ReadMetadata
-                && !super::ticket::ticket_allows(state, conn, path, Some(oid), false, false).await?
-            {
-                return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into());
-            }
-            let id_str: String = row.get(1);
-            let owner: String = row.get(2);
-            let zone: String = row.get(3);
-            let size: i64 = row.get(4);
-            let chksum: String = row.get(5);
-            let ctime: i64 = row.get(6);
-            let mtime: i64 = row.get(7);
-            write_obj_stat_reply(stream, conn, size, DATA_OBJ_T, &id_str, &chksum, &owner, &zone, ctime, mtime).await?;
+    };
+    let s = match ops::stat::stat(&ctx, &path).await {
+        Ok(s) => s,
+        Err(OpError::NotFound(_)) => {
+            write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
             return Ok(());
         }
-    }
-
-    write_msg(stream, "RODS_API_REPLY", USER_FILE_DOES_NOT_EXIST, "", "", &[]).await?;
-    Ok(())
+        // Without ReadMetadata only a session ticket shows the target; otherwise it does
+        // not exist.
+        Err(OpError::Denied(_)) => match ops::stat::lookup(&ctx, &path).await? {
+            Some(s)
+                if super::ticket::ticket_allows(
+                    state,
+                    conn,
+                    path.as_str(),
+                    (s.kind == TargetKind::Object).then_some(s.row.id),
+                    false,
+                    false,
+                )
+                .await? =>
+            {
+                s
+            }
+            _ => return Err(IrodsError::code(USER_FILE_DOES_NOT_EXIST).into()),
+        },
+        Err(e) => return Err(e.into()),
+    };
+    let obj_type = if s.kind == TargetKind::Collection { COLL_OBJ_T } else { DATA_OBJ_T };
+    let r = &s.row;
+    write_obj_stat_reply(stream, conn, r.size, obj_type, &r.id_str, &r.checksum, &r.owner, &r.owner_zone, r.ctime, r.mtime)
+        .await
 }
-
 
 pub(super) async fn handle_data_obj_open(
     stream: &mut IrodsStream,
@@ -690,7 +647,7 @@ pub(super) async fn handle_data_obj_truncate(
     xml: &str,
     raw_bytes: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
+    let ctx = conn.op_ctx(state)?;
     let (path, new_size) = if conn.native_prot {
         let mut r = NativeReader::new(raw_bytes);
         let inp = parse_data_obj_inp_native(&mut r);
@@ -701,75 +658,11 @@ pub(super) async fn handle_data_obj_truncate(
             xml_tag(xml, "dataSize").and_then(|s| s.parse().ok()).unwrap_or(0),
         )
     };
-    // Yoda's pep_api_data_obj_truncate_pre (can_data_write) only looks at locks on the
-    // data object itself, so truncating a missing object reaches the catalog and fails
-    // with CAT_NO_ROWS_FOUND even inside a locked folder. The portal relies on that.
-    let oid = match path.trim_end_matches('/').rsplit_once('/') {
-        Some((cp, name)) => sqlx::query_scalar::<_, Uuid>(
-            "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-             WHERE c.path = $1 AND d.name = $2 LIMIT 1",
-        )
-        .bind(cp)
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await?,
-        None => None,
-    };
-    let Some(oid) = oid else {
+    let Ok(path) = crate::path::LogicalPath::parse(&path) else {
         return Err(IrodsError::code(CAT_NO_ROWS_FOUND).into());
     };
-    if let crate::pep::PepDecision::Deny { code, reason } = state
-        .pep
-        .check_pre(crate::pep::PepId::ApiDataObjTruncatePre, 0, || {
-            let mut ctx = conn.base_pep_ctx(state);
-            ctx.obj_path = path.trim_end_matches('/').to_string();
-            ctx.data_size = new_size as i64;
-            ctx
-        })
-        .await
-    {
-        return Err(IrodsError::new(code, &reason).into());
-    }
-    // Truncating is a write, as on iRODS (and as the other write paths check).
-    if acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-        .await
-        .unwrap_or(PermissionLevel::Null)
-        < PermissionLevel::ModifyObject
-    {
-        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no permission to truncate").into());
-    }
-    if let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') {
-        if let Some(row) = sqlx::query(
-            "SELECT r.replica_id, r.physical_path, res.mover_url \
-             FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-             JOIN replicas r ON r.object_id = d.object_id \
-             JOIN resources res ON res.resource_id = r.resource_id \
-             WHERE c.path = $1 AND d.name = $2 LIMIT 1",
-        )
-        .bind(cp)
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await?
-        {
-            let rid: Uuid = row.get(0);
-            let ppath: String = row.get(1);
-            let murl: String = row.get(2);
-            let loc = ReplicaLoc { replica_id: rid, physical_path: ppath, mover_url: murl };
-            // The catalog size follows the stored bytes, so it only changes if the mover did.
-            if let Err(e) = state.mover.truncate(&loc, new_size).await {
-                tracing::warn!(path = %path, error = %format!("{e:#}"), "DATA_OBJ_TRUNCATE: mover truncate failed");
-                return Err(IrodsError::new(UNIX_FILE_TRUNCATE_ERR, "truncate failed on the storage resource").into());
-            }
-            sqlx::query("UPDATE replicas SET size_bytes = $1, modified_at = NOW() WHERE replica_id = $2")
-                .bind(new_size as i64)
-                .bind(rid)
-                .execute(&state.pool)
-                .await?;
-            write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
-            return Ok(());
-        }
-    }
-    write_msg(stream, "RODS_API_REPLY", CAT_NO_ROWS_FOUND, "", "", &[]).await?;
+    ops::truncate::truncate(&ctx, &path, new_size).await?;
+    write_msg(stream, "RODS_API_REPLY", 0, "", "", &[]).await?;
     Ok(())
 }
 
@@ -780,65 +673,23 @@ pub(super) async fn handle_data_obj_chksum(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?;
+    let ctx = conn.op_ctx(state)?;
     let (path, kvp) = if conn.native_prot {
         let inp = parse_data_obj_inp_native(&mut NativeReader::new(raw));
         (inp.obj_path, inp.kvp)
     } else {
         (xml_tag(xml, "objPath").unwrap_or_default(), xml_kvp(xml))
     };
+    let Ok(path) = crate::path::LogicalPath::parse(&path) else {
+        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
+    };
     // ichksum -f recomputes, -K verifies the stored checksum against the replica.
-    let force = kvp.contains_key("forceChksum");
-    let verify = kvp.contains_key("verifyChksum");
-    let Some((cp, name)) = path.trim_end_matches('/').rsplit_once('/') else {
-        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
+    let req = ops::checksum::ChecksumReq {
+        path,
+        force: kvp.contains_key("forceChksum"),
+        verify: kvp.contains_key("verifyChksum"),
     };
-    let Some(row) = sqlx::query(
-        "SELECT r.replica_id, r.physical_path, res.mover_url, irods_checksum(r.checksum), d.object_id \
-         FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-         JOIN replicas r ON r.object_id = d.object_id \
-         JOIN resources res ON res.resource_id = r.resource_id \
-         WHERE c.path = $1 AND d.name = $2 \
-         ORDER BY (r.status = 'good') DESC, r.replica_num LIMIT 1",
-    )
-    .bind(cp)
-    .bind(name)
-    .fetch_optional(&state.pool)
-    .await?
-    else {
-        return Err(IrodsError::new(USER_FILE_DOES_NOT_EXIST, "no such data object").into());
-    };
-    let rid: Uuid = row.get(0);
-    let ppath: String = row.get(1);
-    let murl: String = row.get(2);
-    let stored: String = row.get(3);
-    let oid: Uuid = row.get(4);
-    if !claims.is_admin
-        && acl::effective_permission(&state.pool, claims, TargetKind::Object, oid)
-            .await
-            .unwrap_or(PermissionLevel::Null)
-            < PermissionLevel::ReadObject
-    {
-        return Err(IrodsError::new(CAT_NO_ACCESS_PERMISSION, "no read permission").into());
-    }
-    let mut chksum = stored.clone();
-    if stored.is_empty() || force || verify {
-        let Some(actual) = mover_checksum(state, rid, &ppath, &murl).await else {
-            return Err(IrodsError::new(SYS_INTERNAL_ERR, "cannot checksum the replica").into());
-        };
-        if verify {
-            if !stored.is_empty() && stored != actual {
-                return Err(IrodsError::new(USER_CHKSUM_MISMATCH, "checksum mismatch").into());
-            }
-        } else {
-            sqlx::query("UPDATE replicas SET checksum = $1 WHERE replica_id = $2")
-                .bind(&actual)
-                .bind(rid)
-                .execute(&state.pool)
-                .await?;
-            chksum = actual;
-        }
-    }
+    let chksum = ops::checksum::checksum(&ctx, req).await?;
     if conn.native_prot {
         // STR_PI: str myStr[META_STR_LEN];
         let mut b = NativeBuf::new();
@@ -850,16 +701,6 @@ pub(super) async fn handle_data_obj_chksum(
     }
     Ok(())
 }
-
-/// SHA-256 of a replica as computed by its mover, in the iRODS `sha2:<base64>` spelling.
-async fn mover_checksum(state: &AppState, rid: Uuid, ppath: &str, murl: &str) -> Option<String> {
-    if murl.is_empty() {
-        return None;
-    }
-    let loc = ReplicaLoc { replica_id: rid, physical_path: ppath.to_string(), mover_url: murl.to_string() };
-    state.mover.checksum(&loc).await.ok()
-}
-
 
 pub(super) async fn handle_data_obj_copy(
     stream: &mut IrodsStream,

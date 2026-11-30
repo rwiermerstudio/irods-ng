@@ -5,10 +5,13 @@
 //! never see transport types; front-end differences that still exist are switches in
 //! `ctx::Profile`.
 
+pub(crate) mod checksum;
 pub(crate) mod collection;
 pub(crate) mod copy;
 pub(crate) mod read;
 pub(crate) mod rename;
+pub(crate) mod stat;
+pub(crate) mod truncate;
 pub(crate) mod unlink;
 pub(crate) mod write;
 

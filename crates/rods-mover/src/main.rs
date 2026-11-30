@@ -4,6 +4,7 @@ mod storage;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use axum::body::Bytes;
@@ -25,7 +26,7 @@ use tracing::info;
 use uuid::Uuid;
 
 use crate::glacier::{GlacierRestoreResult, GlacierStatus};
-use crate::storage::{build_storage_backend, BackendInfo, StorageBackend};
+use crate::storage::{build_storage_backend, BackendInfo, StorageBackend, StorageError};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -243,7 +244,7 @@ impl Args {
 
 #[derive(Clone)]
 struct AppState {
-    storage: StorageBackend,
+    storage: Arc<dyn StorageBackend>,
     ctrl_vk: VerifyingKey,
     mover_sk: SigningKey,
 }
@@ -268,19 +269,18 @@ impl IntoResponse for ApiError {
     }
 }
 
-fn map_storage_err(err: anyhow::Error, not_found_status: StatusCode) -> ApiError {
-    let msg = format!("{err:#}");
-    if msg.contains("invalid physical_path traversal") || msg.contains("empty object key") {
-        ApiError(StatusCode::BAD_REQUEST, msg)
-    } else if msg.contains("range out of bounds") || msg.contains("malformed range") {
-        ApiError(StatusCode::RANGE_NOT_SATISFIABLE, msg)
-    } else if msg.contains("InvalidObjectState") {
-        ApiError(
+/// The HTTP answer for a failed storage operation. `fallback_status` is used for errors
+/// that are not the client's fault in a way the mover can tell (I/O errors, missing
+/// objects, backend failures); each handler picks what fits its operation.
+fn map_storage_err(err: StorageError, fallback_status: StatusCode) -> ApiError {
+    match err {
+        StorageError::InvalidPath(msg) => ApiError(StatusCode::BAD_REQUEST, msg),
+        StorageError::RangeNotSatisfiable(msg) => ApiError(StatusCode::RANGE_NOT_SATISFIABLE, msg),
+        StorageError::Archived(_) => ApiError(
             StatusCode::CONFLICT,
             "object is archived in S3 Glacier (InvalidObjectState); call restore first".into(),
-        )
-    } else {
-        ApiError(not_found_status, msg)
+        ),
+        StorageError::Other(e) => ApiError(fallback_status, format!("{e:#}")),
     }
 }
 
@@ -414,8 +414,7 @@ async fn get_object(
             Ok((obj.status, resp_headers, obj.body).into_response())
         }
         Err(e) => {
-            let msg = format!("{e:#}");
-            if msg.contains("InvalidObjectState") && state.storage.auto_restore_on_read() {
+            if matches!(e, StorageError::Archived(_)) && state.storage.auto_restore_on_read() {
                 let restore = state
                     .storage
                     .restore_object(&ticket.physical_path, None, None)
@@ -644,19 +643,32 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use std::fs;
-    use std::sync::Arc;
 
     fn test_state(vault_root: PathBuf) -> (AppState, SigningKey) {
         let ctrl_sk = SigningKey::from_bytes(&[11u8; 32]);
         let mover_sk = SigningKey::from_bytes(&[22u8; 32]);
         let state = AppState {
-            storage: StorageBackend::Posix {
-                vault_root: Arc::new(vault_root),
-            },
+            storage: Arc::new(storage::PosixBackend::new(vault_root)),
             ctrl_vk: ctrl_sk.verifying_key(),
             mover_sk,
         };
         (state, ctrl_sk)
+    }
+
+    #[test]
+    fn storage_errors_map_to_statuses() {
+        let fallback = StatusCode::NOT_FOUND;
+        let cases = [
+            (StorageError::InvalidPath("empty object key".into()), StatusCode::BAD_REQUEST),
+            (StorageError::RangeNotSatisfiable("range out of bounds".into()), StatusCode::RANGE_NOT_SATISFIABLE),
+            (StorageError::Archived(anyhow::anyhow!("InvalidObjectState")), StatusCode::CONFLICT),
+            (StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")), fallback),
+        ];
+        for (err, status) in cases {
+            assert_eq!(map_storage_err(err, fallback).0, status);
+        }
+        let ApiError(_, msg) = map_storage_err(StorageError::Other(anyhow::anyhow!("gone").context("stat 'k'")), fallback);
+        assert_eq!(msg, "stat 'k': gone");
     }
 
     #[tokio::test]

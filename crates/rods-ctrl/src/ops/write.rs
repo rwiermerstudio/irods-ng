@@ -381,7 +381,7 @@ pub(crate) async fn commit(
     if ctx.profile.fanout {
         // Synchronous replication when the replica's leaf sits under a `replication` resource.
         for leaf in crate::resc::find_replication_targets(ctx.state, h.resource_id).await? {
-            crate::repl::replicate_object_to_leaf(ctx.state, h.object_id, &leaf, &ctx.claims.username, false).await?;
+            super::replica::replicate_to_leaf(ctx.state, h.object_id, &leaf, &ctx.claims.username, false).await?;
         }
     }
 

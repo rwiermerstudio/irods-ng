@@ -11,11 +11,13 @@ pub(crate) mod collection;
 pub(crate) mod copy;
 pub(crate) mod metadata;
 pub(crate) mod read;
+pub(crate) mod replica;
 pub(crate) mod resource;
 pub(crate) mod rename;
 pub(crate) mod stat;
 pub(crate) mod truncate;
 pub(crate) mod unlink;
+pub(crate) mod user;
 pub(crate) mod write;
 
 use rods_core::{PermissionLevel, TargetKind};

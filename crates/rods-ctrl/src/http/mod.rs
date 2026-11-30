@@ -34,7 +34,7 @@ use serde::Deserialize;
 use tower_http::trace::TraceLayer;
 use uuid::Uuid;
 
-use crate::{acl, audit, delay, internal_api, query, quota, repl, tickets};
+use crate::{acl, audit, delay, internal_api, query, quota, tickets};
 
 use crate::{authenticate, ApiError, AppState};
 
@@ -267,8 +267,8 @@ pub(crate) fn router(state: AppState) -> Router {
             "/v1/objects/sysmeta",
             get(get_sysmeta).patch(modify_sysmeta),
         )
-        .route("/v1/objects/replicate", post(repl::replicate_object))
-        .route("/v1/objects/trim", post(repl::trim_object))
+        .route("/v1/objects/replicate", post(objects::replicate_object))
+        .route("/v1/objects/trim", post(objects::trim_object))
         .route(
             "/v1/objects/restore",
             post(restore_object_endpoint).get(restore_status_endpoint),

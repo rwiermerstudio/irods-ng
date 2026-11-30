@@ -1,13 +1,14 @@
 //! `DATA_OBJ_REPL_AN` (`irepl`), `DATA_OBJ_TRIM_AN` (`itrim`) and `DATA_OBJ_PHYMV_AN`
 //! (`iphymv`), on top of the HTTP API's replicate and trim.
 use anyhow::Result;
-use axum::http::StatusCode;
 use rods_core::{ReplicateRequest, TrimRequest};
 use sqlx::Row;
 
+use crate::ctx::OpCtx;
+use crate::error::OpError;
 use crate::irods_native::NativeBuf;
 use crate::irods_wire::{write_msg, write_msg_bytes, IrodsStream};
-use crate::{ApiError, AppState};
+use crate::{ops, AppState};
 
 use super::transfer::parse_inp;
 use super::*;
@@ -19,20 +20,18 @@ const REPL_NUM_KW: &str = "replNum";
 const COPIES_KW: &str = "copies";
 const DEF_RESC_NAME_KW: &str = "defRescName";
 
-/// An HTTP-layer error as the wire reply it becomes.
-fn wire_err(e: ApiError) -> anyhow::Error {
-    IrodsError::new(api_error_code(&e), e.1).into()
-}
-
-fn api_error_code(e: &ApiError) -> i32 {
-    tracing::warn!(status = %e.0, error = %e.1, "replica operation failed");
-    match e.0 {
-        StatusCode::NOT_FOUND if e.1.starts_with("resource") => SYS_RESC_DOES_NOT_EXIST,
-        StatusCode::NOT_FOUND => USER_FILE_DOES_NOT_EXIST,
-        StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => CAT_NO_ACCESS_PERMISSION,
-        StatusCode::BAD_REQUEST => CAT_INVALID_ARGUMENT,
+/// A failed replicate or trim as the wire reply it becomes. A missing resource is
+/// `SYS_RESC_DOES_NOT_EXIST`, a missing object `USER_FILE_DOES_NOT_EXIST`.
+fn wire_err(e: OpError) -> anyhow::Error {
+    tracing::warn!(error = %e, "replica operation failed");
+    let code = match &e {
+        OpError::NotFound(m) if m.starts_with("resource") => SYS_RESC_DOES_NOT_EXIST,
+        OpError::NotFound(_) => USER_FILE_DOES_NOT_EXIST,
+        OpError::Denied(_) | OpError::Unauthenticated => CAT_NO_ACCESS_PERMISSION,
+        OpError::Invalid(_) => CAT_INVALID_ARGUMENT,
         _ => SYS_INTERNAL_ERR,
-    }
+    };
+    IrodsError::new(code, e.public_message()).into()
 }
 
 /// `TransferStat_PI`: `int numThreads; double bytesWritten; int flags;` ("double" is a
@@ -58,19 +57,14 @@ fn kw<'a>(kvp: &'a std::collections::HashMap<String, String>, k: &str) -> Option
 
 /// Replicate to `dest` (or any other leaf). A good replica already on the target is a
 /// no-op, as in iRODS. Returns the bytes copied.
-async fn replicate(
-    state: &AppState,
-    claims: &rods_core::SessionClaims,
-    path: &str,
-    dest: Option<&str>,
-) -> Result<i64, ApiError> {
+async fn replicate(ctx: &OpCtx<'_>, path: &str, dest: Option<&str>) -> Result<i64, OpError> {
     let req = ReplicateRequest {
         logical_path: path.to_string(),
         target_resource: dest.map(str::to_string),
     };
-    match crate::repl::replicate_inner(state, claims, &req).await {
+    match ops::replica::replicate(ctx, &req).await {
         Ok(r) => Ok(r.size_bytes),
-        Err(e) if e.0 == StatusCode::CONFLICT => Ok(0),
+        Err(OpError::Conflict(_)) => Ok(0),
         Err(e) => Err(e),
     }
 }
@@ -82,10 +76,10 @@ pub(super) async fn handle_data_obj_repl(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?.clone();
+    require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw)?;
     let dest = kw(&inp.kvp, DEST_RESC_NAME_KW).or_else(|| kw(&inp.kvp, DEF_RESC_NAME_KW));
-    match replicate(state, &claims, &inp.path, dest).await {
+    match replicate(&conn.op_ctx(state)?, &inp.path, dest).await {
         Ok(bytes) => write_transfer_stat(stream, conn, bytes).await,
         Err(e) => Err(wire_err(e)),
     }
@@ -99,7 +93,7 @@ pub(super) async fn handle_data_obj_trim(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?.clone();
+    require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw)?;
     let replica_num = kw(&inp.kvp, REPL_NUM_KW).and_then(|v| v.parse().ok());
     let req = TrimRequest {
@@ -107,7 +101,7 @@ pub(super) async fn handle_data_obj_trim(
         resource_name: kw(&inp.kvp, RESC_NAME_KW).map(str::to_string),
         min_copies: kw(&inp.kvp, COPIES_KW).and_then(|v| v.parse().ok()),
     };
-    match crate::repl::trim_inner(state, &claims, &req, replica_num).await {
+    match ops::replica::trim(&conn.op_ctx(state)?, &req, replica_num).await {
         Ok(r) => {
             let n = r.trimmed_replicas.len() as i32;
             if conn.native_prot {
@@ -128,7 +122,7 @@ pub(super) async fn handle_data_obj_phymv(
     xml: &str,
     raw: &[u8],
 ) -> Result<()> {
-    let claims = require_auth(conn)?.clone();
+    require_auth(conn)?;
     let inp = parse_inp(conn, xml, raw)?;
     let Some(dest) = kw(&inp.kvp, DEST_RESC_NAME_KW).map(str::to_string) else {
         return Err(IrodsError::new(CAT_INVALID_ARGUMENT, "iphymv needs a destination resource").into());
@@ -155,7 +149,7 @@ pub(super) async fn handle_data_obj_phymv(
     if src_resc == dest {
         return write_transfer_stat(stream, conn, 0).await;
     }
-    let bytes = match replicate(state, &claims, &inp.path, Some(&dest)).await {
+    let bytes = match replicate(&conn.op_ctx(state)?, &inp.path, Some(&dest)).await {
         Ok(b) => b,
         Err(e) => return Err(wire_err(e)),
     };
@@ -164,7 +158,7 @@ pub(super) async fn handle_data_obj_phymv(
         resource_name: None,
         min_copies: Some(1),
     };
-    match crate::repl::trim_inner(state, &claims, &req, Some(src_num)).await {
+    match ops::replica::trim(&conn.op_ctx(state)?, &req, Some(src_num)).await {
         Ok(_) => write_transfer_stat(stream, conn, bytes).await,
         Err(e) => Err(wire_err(e)),
     }

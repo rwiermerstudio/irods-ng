@@ -394,3 +394,23 @@ pub(crate) fn mover_passthrough(reply: mover::MoverReply, fallback: serde_json::
     let status = StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY);
     (status, Json(reply.body.unwrap_or(fallback)))
 }
+
+/// `POST /v1/objects/replicate` (`irepl`): replicate a data object to another storage leaf.
+pub(crate) async fn replicate_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<rods_core::ReplicateRequest>,
+) -> Result<Json<rods_core::ReplicateResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    Ok(Json(ops::replica::replicate(&ctx::OpCtx::from_http(&state, &claims), &req).await?))
+}
+
+/// `POST /v1/objects/trim` (`itrim`): trim redundant replicas while keeping `min_copies`.
+pub(crate) async fn trim_object(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<rods_core::TrimRequest>,
+) -> Result<Json<rods_core::TrimResponse>, ApiError> {
+    let claims = authenticate(&headers, &state)?;
+    Ok(Json(ops::replica::trim(&ctx::OpCtx::from_http(&state, &claims), &req, None).await?))
+}

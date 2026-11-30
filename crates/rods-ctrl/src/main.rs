@@ -23,7 +23,6 @@ mod path;
 mod pep;
 mod query;
 mod quota;
-mod repl;
 mod resc;
 mod state;
 mod tickets;

@@ -9,7 +9,7 @@ use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::{
-    authenticate, hash_password, normalize_path, split_logical_path, ApiError, AppState, PathQuery,
+    authenticate, normalize_path, split_logical_path, ApiError, AppState, PathQuery,
 };
 
 /// Compute the caller's effective 10-level permission on a collection or data object
@@ -462,84 +462,6 @@ pub(crate) async fn list_users(
     Ok(Json(users))
 }
 
-/// Shared user modification logic (`iadmin moduser` / `PATCH /v1/users/{name}`).
-pub(crate) async fn modify_user_inner(
-    state: &AppState,
-    username: &str,
-    field: &str,
-    value: &str,
-) -> Result<UserInfo, ApiError> {
-    let uname = username.split('#').next().unwrap_or(username).trim();
-    let row = sqlx::query(
-        "SELECT p.principal_id, p.name, p.kind, z.name AS zone \
-         FROM principals p \
-         JOIN zones z ON z.zone_id = p.zone_id \
-         WHERE p.name = $1 AND p.kind <> 'group' \
-         LIMIT 1",
-    )
-    .bind(uname)
-    .fetch_optional(&state.pool)
-    .await?
-    .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("user not found: {uname}")))?;
-
-    let principal_id: Uuid = row.get("principal_id");
-    let name: String = row.get("name");
-    let mut kind: String = row.get("kind");
-    let zone: String = row.get("zone");
-
-    match field.trim().to_ascii_lowercase().as_str() {
-        "password" => {
-            if value.is_empty() {
-                return Err(ApiError(
-                    StatusCode::BAD_REQUEST,
-                    "password must not be empty".into(),
-                ));
-            }
-            let pw_hash = hash_password(value)
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            sqlx::query("UPDATE principals SET password_hash = $1 WHERE principal_id = $2")
-                .bind(pw_hash)
-                .bind(principal_id)
-                .execute(&state.pool)
-                .await?;
-            crate::native_pw::store(&state.pool, state.native_pw_key.as_deref().map(|k| &**k), principal_id, value)
-                .await?;
-        }
-        "type" | "kind" => {
-            let normalized = match value.trim().to_ascii_lowercase().as_str() {
-                "admin" | "rodsadmin" => "admin",
-                "user" | "rodsuser" => "user",
-                "groupadmin" => "groupadmin",
-                other => {
-                    return Err(ApiError(
-                        StatusCode::BAD_REQUEST,
-                        format!("unsupported user type '{other}' (expected rodsuser|rodsadmin|groupadmin|user|admin)"),
-                    ));
-                }
-            };
-            sqlx::query("UPDATE principals SET kind = $1 WHERE principal_id = $2")
-                .bind(normalized)
-                .bind(principal_id)
-                .execute(&state.pool)
-                .await?;
-            kind = normalized.to_string();
-        }
-        other => {
-            return Err(ApiError(
-                StatusCode::BAD_REQUEST,
-                format!("unsupported user field '{other}' (expected password|type)"),
-            ));
-        }
-    }
-
-    Ok(UserInfo {
-        principal_id,
-        name,
-        kind,
-        zone,
-    })
-}
-
 /// `PATCH /v1/users/{name}` — modify a user's password or type.
 /// Admins may modify any user; non-admins may only change their own password (`ipasswd`).
 pub(crate) async fn modify_user(
@@ -554,7 +476,7 @@ pub(crate) async fn modify_user(
     if !claims.is_admin && !is_self_password {
         return Err(ApiError(StatusCode::FORBIDDEN, "admin required".into()));
     }
-    let updated = modify_user_inner(&state, &name, &req.field, &req.value).await?;
+    let updated = crate::ops::user::modify(&crate::ctx::OpCtx::from_http(&state, &claims), &name, &req.field, &req.value).await?;
     Ok(Json(updated))
 }
 

@@ -173,8 +173,8 @@ impl Profile {
         acl: true,
         quota: true,
         locks: true,
-        pre_peps: false,
-        post_peps: false,
+        pre_peps: true,
+        post_peps: true,
         fanout: true,
         outbox: true,
         overwrite: Overwrite::NewReplica,
@@ -424,8 +424,8 @@ mod tests {
         assert!(h.acl && w.acl && i.acl);
         assert!(h.quota && w.quota && i.quota);
         assert!(h.locks && w.locks && i.locks);
-        assert!(!h.pre_peps && w.pre_peps && !i.pre_peps);
-        assert!(!h.post_peps && w.post_peps && i.post_peps);
+        assert!(h.pre_peps && w.pre_peps && !i.pre_peps);
+        assert!(h.post_peps && w.post_peps && i.post_peps);
         assert!(h.fanout && w.fanout && i.fanout);
         assert!(h.outbox && w.outbox && i.outbox);
         assert_eq!((h.overwrite, w.overwrite, i.overwrite), (Overwrite::NewReplica, Overwrite::InPlace, Overwrite::InPlace));

@@ -13,6 +13,7 @@
 pub(crate) mod acls;
 pub(crate) mod collections;
 pub(crate) mod objects;
+pub(crate) mod principals;
 pub(crate) mod replicas;
 pub(crate) mod resources;
 pub(crate) mod resolve;

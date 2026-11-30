@@ -217,24 +217,6 @@ pub async fn internal_msi(
     }
 }
 
-/// Require `need` on the data object or collection at `path` if it exists. Returns its
-/// kind and id, or `None` if there is nothing at `path`.
-async fn require_on_path(
-    state: &AppState,
-    claims: &SessionClaims,
-    kind_flag: &str,
-    path: &str,
-    need: PermissionLevel,
-) -> Result<Option<(&'static str, Uuid)>, ApiError> {
-    let found = resolve_target_id(state, kind_flag, path).await?;
-    if let Some((kind, id)) = found {
-        if let Ok(kind) = kind.parse::<TargetKind>() {
-            acl::require_permission(&state.pool, claims, kind, id, need).await?;
-        }
-    }
-    Ok(found)
-}
-
 /// AVU changes: the level on a data object or collection; users and resources are admin-only.
 async fn require_avu_permission(
     state: &AppState,
@@ -327,101 +309,35 @@ async fn msi_op(
             }))
         }
         "set_acl" => {
-            let path = s("path");
-            let principal = s("principal");
+            use crate::ops::acl::{AclChange, SetAclReq};
             let perm_str = s("permission");
             let recursive = p.get("recursive").and_then(|v| v.as_bool()).unwrap_or(false);
-            // inherit/noinherit name no principal (msiSudoObjAclSet passes "").
-            if perm_str == "inherit" || perm_str == "noinherit" {
-                let inh = if perm_str == "inherit" { "1" } else { "" };
-                let base = path.trim_end_matches('/').to_string();
-                let below = format!("{}/%", crate::like_escape(&base));
-                // Changing inheritance needs `own` on every collection it touches.
-                if !claims.is_admin {
-                    let cids: Vec<Uuid> = sqlx::query_scalar(
-                        "SELECT collection_id FROM collections WHERE path = $1 OR ($2 AND path LIKE $3)",
-                    )
-                    .bind(&base)
-                    .bind(recursive)
-                    .bind(&below)
-                    .fetch_all(&state.pool)
-                    .await?;
-                    for cid in cids {
-                        acl::require_permission(&state.pool, &claims, TargetKind::Collection, cid, PermissionLevel::Own).await?;
-                    }
-                }
-                let res = sqlx::query(
-                    "UPDATE collections SET coll_inheritance = $1 WHERE path = $2 OR ($3 AND path LIKE $4)",
-                )
-                .bind(inh)
-                .bind(&base)
-                .bind(recursive)
-                .bind(&below)
-                .execute(&state.pool)
-                .await
-                .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-                let status = if res.rows_affected() == 0 { err::USER_FILE_DOES_NOT_EXIST } else { 0 };
-                return Ok(Json(InternalMsiResp {
-                    status,
-                    data: serde_json::json!({}),
-                }));
-            }
-            let perm = perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null);
-            let uname = principal.split('#').next().unwrap_or(&principal);
-            let pid: Option<Uuid> =
-                sqlx::query_scalar("SELECT principal_id FROM principals WHERE name = $1 LIMIT 1")
-                    .bind(uname)
-                    .fetch_optional(&state.pool)
-                    .await
-                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            let Some(pid) = pid else {
-                return Ok(Json(InternalMsiResp {
+            let not_found = |what: &str| {
+                Ok(Json(InternalMsiResp { status: err::USER_FILE_DOES_NOT_EXIST, data: serde_json::json!({ "error": what }) }))
+            };
+            let Ok(path) = crate::path::LogicalPath::parse(&s("path")) else {
+                return not_found("path not found");
+            };
+            // inherit/noinherit name no principal (msiSudoObjAclSet passes ""). An unknown
+            // level revokes, as it always has here.
+            let change = match perm_str.as_str() {
+                "inherit" => AclChange::Inherit(true),
+                "noinherit" => AclChange::Inherit(false),
+                _ => AclChange::Level {
+                    principal: s("principal"),
+                    level: perm_str.parse::<PermissionLevel>().unwrap_or(PermissionLevel::Null),
+                },
+            };
+            let ctx = crate::ctx::OpCtx::from_internal(&state, &claims, claims.is_admin);
+            match ops::acl::set(&ctx, SetAclReq { path, change, recursive, access_level: perm_str }).await {
+                Ok(()) => Ok(Json(InternalMsiResp { status: 0, data: serde_json::json!({}) })),
+                Err(OpError::NotFound(_) | OpError::Invalid(_)) => not_found("path not found"),
+                Err(e) if e.irods_code() == err::CAT_INVALID_USER => Ok(Json(InternalMsiResp {
                     status: err::CAT_INVALID_USER,
                     data: serde_json::json!({ "error": "principal not found" }),
-                }));
-            };
-            if let Some((tkind, tid)) = require_on_path(&state, &claims, "", &path, PermissionLevel::Own).await? {
-                // Collect the whole subtree and check `own` on all of it before changing anything.
-                let (mut cids, mut oids) = (Vec::new(), Vec::new());
-                if recursive && tkind == "collection" {
-                    let prefix = format!("{}/%", crate::like_escape(path.trim_end_matches('/')));
-                    cids = sqlx::query_scalar("SELECT collection_id FROM collections WHERE path LIKE $1")
-                        .bind(&prefix)
-                        .fetch_all(&state.pool)
-                        .await?;
-                    oids = sqlx::query_scalar(
-                        "SELECT d.object_id FROM data_objects d JOIN collections c ON c.collection_id = d.collection_id \
-                         WHERE c.path = $1 OR c.path LIKE $2",
-                    )
-                    .bind(path.trim_end_matches('/'))
-                    .bind(&prefix)
-                    .fetch_all(&state.pool)
-                    .await?;
-                    if !claims.is_admin {
-                        for cid in &cids {
-                            acl::require_permission(&state.pool, &claims, TargetKind::Collection, *cid, PermissionLevel::Own).await?;
-                        }
-                        for oid in &oids {
-                            acl::require_permission(&state.pool, &claims, TargetKind::Object, *oid, PermissionLevel::Own).await?;
-                        }
-                    }
-                }
-                apply_acl_single(&state, tkind, tid, pid, perm).await?;
-                for cid in cids {
-                    apply_acl_single(&state, "collection", cid, pid, perm).await?;
-                }
-                for oid in oids {
-                    apply_acl_single(&state, "object", oid, pid, perm).await?;
-                }
-                return Ok(Json(InternalMsiResp {
-                    status: 0,
-                    data: serde_json::json!({}),
-                }));
+                })),
+                Err(e) => Err(e.into()),
             }
-            Ok(Json(InternalMsiResp {
-                status: err::USER_FILE_DOES_NOT_EXIST,
-                data: serde_json::json!({ "error": "path not found" }),
-            }))
         }
         "mod_avu" => {
             let action = s("action");
@@ -941,37 +857,6 @@ async fn begin_rule_write(ctx: &crate::ctx::OpCtx<'_>, path: &str) -> Result<Opt
     };
     let req = ops::write::WriteReq { path, purpose: ops::write::Purpose::Write, resource: None, create: true, truncate: false, parents: true, open_flags: 0, force: true, size_hint: 0 };
     Ok(Some(ops::write::begin(ctx, req).await?))
-}
-
-async fn apply_acl_single(
-    state: &AppState,
-    tkind: &str,
-    tid: Uuid,
-    pid: Uuid,
-    perm: PermissionLevel,
-) -> Result<(), ApiError> {
-    if perm == PermissionLevel::Null {
-        sqlx::query("DELETE FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3")
-            .bind(tkind)
-            .bind(tid)
-            .bind(pid)
-            .execute(&state.pool)
-            .await
-            .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    } else {
-        sqlx::query(
-            "INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (target_kind, target_id, principal_id) DO UPDATE SET permission_level = EXCLUDED.permission_level",
-        )
-        .bind(tkind)
-        .bind(tid)
-        .bind(pid)
-        .bind(perm.as_i16())
-        .execute(&state.pool)
-        .await
-        .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    }
-    Ok(())
 }
 
 async fn create_coll_internal(

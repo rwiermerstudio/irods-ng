@@ -2,8 +2,8 @@
 //!
 //! Each op takes an `OpCtx` and a typed request and returns `Result<_, OpError>`. The
 //! front ends (HTTP, iRODS wire, internal RPC) only decode, call the op and encode. Ops
-//! never see transport types; front-end differences that still exist are switches in
-//! `ctx::Profile`.
+//! never see transport types, and behave the same whichever front end calls them, as the
+//! same operation does in iRODS.
 
 pub(crate) mod acl;
 pub(crate) mod checksum;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::ctx::OpCtx;
 use crate::error::OpError;
 
-/// Require `need` on a collection or data object, unless the profile skips ACL checks.
+/// Require `need` on a collection or data object.
 /// Admins hold `own` on everything.
 pub(crate) async fn require_permission(
     ctx: &OpCtx<'_>,
@@ -36,9 +36,6 @@ pub(crate) async fn require_permission(
     id: Uuid,
     need: PermissionLevel,
 ) -> Result<(), OpError> {
-    if !ctx.profile.acl {
-        return Ok(());
-    }
     let have = crate::acl::effective_permission_conn(c, ctx.claims, kind, id).await?;
     if have < need {
         return Err(OpError::Denied(format!(

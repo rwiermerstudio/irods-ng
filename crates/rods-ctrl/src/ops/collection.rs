@@ -61,7 +61,7 @@ pub(crate) async fn create(ctx: &OpCtx<'_>, req: CreateReq) -> Result<uuid::Uuid
     }
     match parent {
         Some(pid) => require_permission(ctx, &mut tx, TargetKind::Collection, pid, PermissionLevel::CreateObject).await?,
-        None if ctx.profile.acl && !ctx.claims.is_admin => {
+        None if !ctx.claims.is_admin => {
             return Err(OpError::Denied(format!("only an admin can create {}", chain[0])));
         }
         None => {}

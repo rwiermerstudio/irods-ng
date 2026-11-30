@@ -23,9 +23,6 @@ const RENAME_COLL: i32 = 12;
 /// collection cannot move into itself.
 pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpError> {
     let RenameReq { src, dst } = req;
-    if src == dst && !ctx.profile.rename_checks_dst {
-        return Ok(());
-    }
     let mut c = ctx.state.pool.acquire().await?;
     let src_coll = collections::find_id(&mut c, &src).await?;
     ctx.pre(PepId::AcPreProcForObjRename, |p| {
@@ -42,7 +39,7 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
     let dst_parent = collections::find(&mut c, &dst_parent)
         .await?
         .ok_or_else(|| OpError::NotFound(format!("destination collection {dst_parent}")))?;
-    if ctx.profile.rename_checks_dst && collections::name_taken(&mut c, &dst_parent, dst_name).await? {
+    if collections::name_taken(&mut c, &dst_parent, dst_name).await? {
         return Err(OpError::AlreadyExists(dst.to_string()));
     }
     if matches!(target, Target::Collection(_)) && dst.is_under(&src) {
@@ -55,7 +52,7 @@ pub(crate) async fn rename(ctx: &OpCtx<'_>, req: RenameReq) -> Result<(), OpErro
     };
     require_permission(ctx, &mut c, kind, id, PermissionLevel::ModifyObject).await?;
     require_permission(ctx, &mut c, TargetKind::Collection, dst_parent.id, PermissionLevel::CreateObject).await?;
-    if kind == TargetKind::Object && ctx.profile.locks && replicas::is_locked(&mut c, id).await? {
+    if kind == TargetKind::Object && replicas::is_locked(&mut c, id).await? {
         return Err(OpError::Locked);
     }
     drop(c);

@@ -1,6 +1,6 @@
-//! The ops under each front end's `Profile` (`--features db-tests`, `DATABASE_URL`). No
-//! rule engine: PEPs are not registered, so `ctx.pre` allows. Replica files live in the
-//! `FakeMover` of the test `AppState`.
+//! The ops as each front end calls them (`--features db-tests`, `DATABASE_URL`). No rule
+//! engine unless a test installs one: PEPs are not registered, so `ctx.pre` allows.
+//! Replica files live in the `FakeMover` of the test `AppState`.
 
 use rods_core::{SessionClaims, TargetKind};
 use sqlx::PgPool;
@@ -8,12 +8,23 @@ use uuid::Uuid;
 
 use super::collection::{create, remove, CreateReq, RemoveMode, RemoveReq};
 use crate::catalog::collections;
-use crate::ctx::{Frontend, OpCtx, PepScope, Profile};
+use crate::ctx::{Frontend, OpCtx, PepScope};
 use crate::db_tests::{env, Env, ADMIN, ALICE, ZONE};
 use crate::error::OpError;
 use crate::path::LogicalPath;
 
-const PROFILES: [&Profile; 3] = [&Profile::HTTP, &Profile::IRODS_WIRE, &Profile::INTERNAL];
+/// A front end the ops are called from. They behave the same for all three, as in iRODS;
+/// the tests that run an op under each keep it that way.
+#[derive(PartialEq)]
+struct Fe {
+    name: &'static str,
+    frontend: Frontend,
+}
+
+const HTTP: Fe = Fe { name: "http", frontend: Frontend::Http };
+const IRODS_WIRE: Fe = Fe { name: "irods_wire", frontend: Frontend::IrodsWire { native: false } };
+const INTERNAL: Fe = Fe { name: "internal", frontend: Frontend::Internal { privileged: false } };
+const FRONTENDS: [&Fe; 3] = [&HTTP, &IRODS_WIRE, &INTERNAL];
 
 fn p(s: &str) -> LogicalPath {
     LogicalPath::parse(s).unwrap()
@@ -34,8 +45,9 @@ async fn claims(e: &Env, user: &str) -> SessionClaims {
     }
 }
 
-fn ctx<'a>(e: &'a Env, c: &'a SessionClaims, profile: &'static Profile) -> OpCtx<'a> {
-    OpCtx::new(&e.state, c, Frontend::Http, profile, PepScope::for_claims(c, 0), None)
+fn ctx<'a>(e: &'a Env, c: &'a SessionClaims, fe: &'static Fe) -> OpCtx<'a> {
+    let depth = if matches!(fe.frontend, Frontend::Internal { .. }) { 1 } else { 0 };
+    OpCtx::new(&e.state, c, fe.frontend, PepScope::for_claims(c, depth), None)
 }
 
 async fn exists(e: &Env, path: &str) -> bool {
@@ -43,18 +55,18 @@ async fn exists(e: &Env, path: &str) -> bool {
 }
 
 async fn mkdir(e: &Env, c: &SessionClaims, path: &str, parents: bool) -> Result<Uuid, OpError> {
-    create(&ctx(e, c, &Profile::IRODS_WIRE), CreateReq { path: p(path), parents }).await
+    create(&ctx(e, c, &IRODS_WIRE), CreateReq { path: p(path), parents }).await
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn create_under_every_profile(pool: PgPool) {
+async fn create_under_every_front_end(pool: PgPool) {
     let e = env(pool).await;
     let alice = claims(&e, ALICE).await;
-    for (i, prof) in PROFILES.iter().enumerate() {
+    for (i, fe) in FRONTENDS.iter().enumerate() {
         let base = format!("/{ZONE}/home/{ALICE}/p{i}");
         // Names with LIKE metacharacters and non-ASCII characters.
         let leaf = format!("{base}/run_1/50%/ü");
-        let ctx = ctx(&e, &alice, prof);
+        let ctx = ctx(&e, &alice, fe);
         assert!(matches!(
             create(&ctx, CreateReq { path: p(&leaf), parents: false }).await,
             Err(OpError::NotFound(_))
@@ -69,7 +81,7 @@ async fn create_under_every_profile(pool: PgPool) {
         assert_eq!(create(&ctx, CreateReq { path: p(&leaf), parents: true }).await.unwrap(), id);
         // Again without: CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME, as in iRODS.
         let again = create(&ctx, CreateReq { path: p(&leaf), parents: false }).await.unwrap_err();
-        assert!(matches!(again, OpError::AlreadyExists(_)), "{}", prof.name);
+        assert!(matches!(again, OpError::AlreadyExists(_)), "{}", fe.name);
         assert_eq!(again.irods_code(), crate::error::code::CATALOG_ALREADY_HAS_ITEM_BY_THAT_NAME);
     }
 }
@@ -79,15 +91,15 @@ async fn create_needs_create_object_on_the_deepest_existing_ancestor(pool: PgPoo
     let e = env(pool).await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
         let r = create(&ctx, CreateReq { path: p(&format!("/{ZONE}/home/{ADMIN}/x/y")), parents: true }).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", fe.name);
         let r = create(&ctx, CreateReq { path: p("/otherZone"), parents: false }).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{}: top level needs admin, got {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: top level needs admin, got {r:?}", fe.name);
     }
     assert!(!exists(&e, "/otherZone").await);
-    let ctx = ctx(&e, &admin, &Profile::IRODS_WIRE);
+    let ctx = ctx(&e, &admin, &IRODS_WIRE);
     create(&ctx, CreateReq { path: p("/otherZone"), parents: false }).await.unwrap();
     assert!(exists(&e, "/otherZone").await);
 }
@@ -109,12 +121,12 @@ async fn create_inherits_acls_by_flag(pool: PgPool) {
         .execute(&e.state.pool)
         .await
         .unwrap();
-    for prof in PROFILES {
-        let leaf = format!("/{ZONE}/home/{ALICE}/shared/{}/deep", prof.name);
-        let ctx = ctx(&e, &alice, prof);
+    for fe in FRONTENDS {
+        let leaf = format!("/{ZONE}/home/{ALICE}/shared/{}/deep", fe.name);
+        let ctx = ctx(&e, &alice, fe);
         let id = create(&ctx, CreateReq { path: p(&leaf), parents: true }).await.unwrap();
         let row = collections::by_id(&mut e.state.pool.acquire().await.unwrap(), id).await.unwrap().unwrap();
-        assert!(row.inherit, "{}: flag propagates down the new chain", prof.name);
+        assert!(row.inherit, "{}: flag propagates down the new chain", fe.name);
         let level: i16 = sqlx::query_scalar(
             "SELECT permission_level FROM acls WHERE target_kind = $1 AND target_id = $2 AND principal_id = $3",
         )
@@ -124,7 +136,7 @@ async fn create_inherits_acls_by_flag(pool: PgPool) {
         .fetch_one(&e.state.pool)
         .await
         .unwrap();
-        assert_eq!(level, 1050, "{}", prof.name);
+        assert_eq!(level, 1050, "{}", fe.name);
     }
 }
 
@@ -135,7 +147,7 @@ async fn remove_trashes_purges_and_protects(pool: PgPool) {
     let home = format!("/{ZONE}/home/{ALICE}");
     let trash_home = format!("/{ZONE}/trash/home/{ALICE}");
     mkdir(&e, &alice, &format!("{home}/a_1/b"), true).await.unwrap();
-    let wctx = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let wctx = ctx(&e, &alice, &IRODS_WIRE);
     let rm = |path: &str, recursive, mode| RemoveReq { path: p(path), recursive, mode };
 
     assert!(matches!(remove(&wctx, rm(&format!("{home}/a_1"), false, RemoveMode::Trash)).await, Err(OpError::NotEmpty)));
@@ -176,7 +188,7 @@ async fn remove_trashes_purges_and_protects(pool: PgPool) {
 
     // Zone collections stay, even for an admin.
     let admin = claims(&e, ADMIN).await;
-    let actx = ctx(&e, &admin, &Profile::IRODS_WIRE);
+    let actx = ctx(&e, &admin, &IRODS_WIRE);
     for prot in [format!("/{ZONE}"), format!("/{ZONE}/home"), format!("/{ZONE}/trash"), format!("/{ZONE}/trash/home")] {
         let r = remove(&actx, rm(&prot, true, RemoveMode::Purge)).await;
         assert!(matches!(r, Err(OpError::Denied(_))), "{prot}: {r:?}");
@@ -224,22 +236,22 @@ async fn trash_object_layouts(pool: PgPool) {
     };
     let trash_home = format!("/{ZONE}/trash/home/{ALICE}");
 
-    // The path below the home is kept, as in iRODS, under every profile.
-    for (i, prof) in PROFILES.into_iter().enumerate() {
+    // The path below the home is kept, as in iRODS, under every front end.
+    for (i, fe) in FRONTENDS.into_iter().enumerate() {
         let name = format!("{i}.txt");
         let id = new_obj(&e, &alice, &format!("{home}/d"), &name).await;
-        super::unlink::trash_object(&ctx(&e, &alice, prof), id, &p(&format!("{home}/d/{name}"))).await.unwrap();
-        assert_eq!(where_is(id).await, format!("{trash_home}/d/{name}"), "{}", prof.name);
+        super::unlink::trash_object(&ctx(&e, &alice, fe), id, &p(&format!("{home}/d/{name}"))).await.unwrap();
+        assert_eq!(where_is(id).await, format!("{trash_home}/d/{name}"), "{}", fe.name);
     }
     let a = obj("a.txt").await;
-    super::unlink::trash_object(&ctx(&e, &alice, &Profile::HTTP), a, &p(&format!("{home}/d/a.txt"))).await.unwrap();
+    super::unlink::trash_object(&ctx(&e, &alice, &HTTP), a, &p(&format!("{home}/d/a.txt"))).await.unwrap();
     // A taken name gets a suffix.
     let a2 = obj("a.txt").await;
-    super::unlink::trash_object(&ctx(&e, &alice, &Profile::HTTP), a2, &p(&format!("{home}/d/a.txt"))).await.unwrap();
+    super::unlink::trash_object(&ctx(&e, &alice, &HTTP), a2, &p(&format!("{home}/d/a.txt"))).await.unwrap();
     let moved = where_is(a2).await;
     assert!(moved.starts_with(&format!("{trash_home}/d/a.txt.")), "{moved}");
 
-    super::unlink::purge_object(&ctx(&e, &alice, &Profile::IRODS_WIRE), a).await.unwrap();
+    super::unlink::purge_object(&ctx(&e, &alice, &IRODS_WIRE), a).await.unwrap();
     let left: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM data_objects WHERE object_id = $1)")
         .bind(a)
         .fetch_one(&e.state.pool)
@@ -275,18 +287,18 @@ async fn rename_objects_and_collections(pool: PgPool) {
     let e = env(pool).await;
     let alice = claims(&e, ALICE).await;
     let home = format!("/{ZONE}/home/{ALICE}");
-    for prof in PROFILES {
-        let base = format!("{home}/{}", prof.name);
+    for fe in FRONTENDS {
+        let base = format!("{home}/{}", fe.name);
         mkdir(&e, &alice, &format!("{base}/src_1/sub"), true).await.unwrap();
         mkdir(&e, &alice, &format!("{base}/srcX1/sub"), true).await.unwrap();
         mkdir(&e, &alice, &format!("{base}/dst"), true).await.unwrap();
         let o = new_obj(&e, &alice, &format!("{base}/src_1/sub"), "ü.txt").await;
-        let ctx = ctx(&e, &alice, prof);
+        let ctx = ctx(&e, &alice, fe);
         let mv = |s: &str, d: &str| RenameReq { src: p(s), dst: p(d) };
 
         // A collection moves with its subtree; the LIKE twin `srcX1` stays.
         rename(&ctx, mv(&format!("{base}/src_1"), &format!("{base}/dst/moved_1"))).await.unwrap();
-        assert_eq!(obj_at(&e, &format!("{base}/dst/moved_1/sub/ü.txt")).await, Some(o), "{}", prof.name);
+        assert_eq!(obj_at(&e, &format!("{base}/dst/moved_1/sub/ü.txt")).await, Some(o), "{}", fe.name);
         assert!(exists(&e, &format!("{base}/srcX1/sub")).await);
         assert!(!exists(&e, &format!("{base}/src_1")).await);
 
@@ -297,19 +309,19 @@ async fn rename_objects_and_collections(pool: PgPool) {
         // An object onto an existing collection: the name is taken, as in iRODS (`imv` moves
         // it into the collection on the client side).
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/srcX1"))).await;
-        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: {r:?}", fe.name);
 
         // Errors.
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/dst/b.txt"))).await;
-        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: onto itself: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::AlreadyExists(_))), "{}: onto itself: {r:?}", fe.name);
         let r = rename(&ctx, mv(&format!("{base}/dst"), &format!("{base}/dst/inner"))).await;
-        assert!(matches!(r, Err(OpError::Invalid(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Invalid(_))), "{}: {r:?}", fe.name);
         let r = rename(&ctx, mv(&format!("{base}/nope"), &format!("{base}/x"))).await;
-        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", fe.name);
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("{base}/no/where"))).await;
-        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::NotFound(_))), "{}: {r:?}", fe.name);
         let r = rename(&ctx, mv(&format!("{base}/dst/b.txt"), &format!("/{ZONE}/home/{ADMIN}/b.txt"))).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", fe.name);
     }
 }
 
@@ -323,9 +335,9 @@ async fn unlink_modes(pool: PgPool) {
     mkdir(&e, &alice, &format!("{home}/u"), false).await.unwrap();
     let rm = |path: &str, mode| UnlinkReq { path: p(path), mode };
 
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
-        let name = format!("{}.dat", prof.name);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
+        let name = format!("{}.dat", fe.name);
         let o = new_obj(&e, &alice, &format!("{home}/u"), &name).await;
         sqlx::query("INSERT INTO avus (avu_id, target_kind, target_id, attribute, value) VALUES ($1, 'object', $2, 'k', 'v')")
             .bind(Uuid::new_v4())
@@ -336,12 +348,12 @@ async fn unlink_modes(pool: PgPool) {
 
         // Missing: CAT_NO_ROWS_FOUND everywhere.
         let r = unlink(&ctx, rm(&format!("{home}/u/missing"), UnlinkMode::Trash)).await;
-        assert!(matches!(r, Err(OpError::Irods { code: -808_000, .. })), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Irods { code: -808_000, .. })), "{}: {r:?}", fe.name);
 
         // Trash, then the trashed copy is purged.
         unlink(&ctx, rm(&format!("{home}/u/{name}"), UnlinkMode::Trash)).await.unwrap();
         let trashed = format!("{trash_home}/u/{name}");
-        assert_eq!(obj_at(&e, &trashed).await, Some(o), "{}", prof.name);
+        assert_eq!(obj_at(&e, &trashed).await, Some(o), "{}", fe.name);
         unlink(&ctx, rm(&trashed, UnlinkMode::Trash)).await.unwrap();
         assert_eq!(obj_at(&e, &trashed).await, None);
         let avus: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avus WHERE target_id = $1")
@@ -349,7 +361,7 @@ async fn unlink_modes(pool: PgPool) {
             .fetch_one(&e.state.pool)
             .await
             .unwrap();
-        assert_eq!(avus, 0, "{}: AVUs go with the object", prof.name);
+        assert_eq!(avus, 0, "{}: AVUs go with the object", fe.name);
 
         // Unregister and purge delete outright.
         for mode in [UnlinkMode::Unregister, UnlinkMode::Purge] {
@@ -362,7 +374,7 @@ async fn unlink_modes(pool: PgPool) {
     // Someone else's object needs DeleteObject; a locked one is refused where locks apply.
     let admin = claims(&e, ADMIN).await;
     new_obj(&e, &admin, &format!("/{ZONE}/home/{ADMIN}"), "theirs").await;
-    let r = unlink(&ctx(&e, &alice, &Profile::IRODS_WIRE), rm(&format!("/{ZONE}/home/{ADMIN}/theirs"), UnlinkMode::Purge)).await;
+    let r = unlink(&ctx(&e, &alice, &IRODS_WIRE), rm(&format!("/{ZONE}/home/{ADMIN}/theirs"), UnlinkMode::Purge)).await;
     assert!(matches!(r, Err(OpError::Denied(_))), "{r:?}");
 }
 
@@ -382,7 +394,7 @@ async fn purging_a_collection_drops_its_avus(pool: PgPool) {
             .await
             .unwrap();
     }
-    let ctx = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let ctx = ctx(&e, &alice, &IRODS_WIRE);
     remove(&ctx, RemoveReq { path: p(&format!("{home}/m")), recursive: true, mode: RemoveMode::Purge }).await.unwrap();
     let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM avus WHERE target_id = ANY($1)")
         .bind(vec![cid, o])
@@ -429,8 +441,8 @@ async fn write_lifecycle_under_wire_and_internal(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
-    for (i, prof) in [&Profile::IRODS_WIRE, &Profile::INTERNAL].into_iter().enumerate() {
-        let ctx = ctx(&e, &alice, prof);
+    for (i, fe) in [&IRODS_WIRE, &INTERNAL].into_iter().enumerate() {
+        let ctx = ctx(&e, &alice, fe);
         let coll = format!("/{ZONE}/home/{ALICE}/w{i}");
         let path = format!("{coll}/f.txt");
         // Only the internal RPC creates missing collections.
@@ -441,7 +453,7 @@ async fn write_lifecycle_under_wire_and_internal(pool: PgPool) {
         assert_eq!(h.replica.mover_url, "http://aResc.invalid");
         assert_eq!(e.mover.get(&h.replica).unwrap(), b"", "the empty file exists before any data");
         let (status, _, _, ppath) = replica_row(&e, h.replica.replica_id).await;
-        assert_eq!(status, prof.new_replica);
+        assert_eq!(status, ReplicaStatus::Intermediate);
         assert_eq!(ppath, format!("home/{ALICE}/w{i}/f.txt"));
         assert_eq!(h.pep_resc_name, "aResc");
 
@@ -485,13 +497,13 @@ async fn write_permissions_inheritance_and_failed_create(pool: PgPool) {
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
-    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
+    let internal = ctx(&e, &alice, &INTERNAL);
 
     // No CreateObject on someone else's home, no ModifyObject on someone else's object.
     let admin_home = format!("/{ZONE}/home/{ADMIN}");
     assert!(matches!(begin(&wire, wreq(&format!("{admin_home}/x"), true, false)).await, Err(OpError::Denied(_))));
-    let theirs = begin(&ctx(&e, &admin, &Profile::IRODS_WIRE), wreq(&format!("{admin_home}/y"), true, false)).await.unwrap();
+    let theirs = begin(&ctx(&e, &admin, &IRODS_WIRE), wreq(&format!("{admin_home}/y"), true, false)).await.unwrap();
     assert!(matches!(begin(&wire, wreq(theirs.path.as_str(), false, false)).await, Err(OpError::Denied(_))));
 
     // A new object takes the collection's ACLs only when its inheritance flag is set, as in
@@ -555,12 +567,12 @@ fn creq(src: &str, dst: &str) -> CopyReq {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_reads_a_good_replica_on_an_up_resource(pool: PgPool) {
+async fn every_front_end_reads_a_good_replica_on_an_up_resource(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
-    let http = ctx(&e, &alice, &Profile::HTTP);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
+    let http = ctx(&e, &alice, &HTTP);
     let path = format!("/{ZONE}/home/{ALICE}/r.txt");
     let first = write_file(&e, &wire, &path, b"one").await;
 
@@ -585,34 +597,34 @@ async fn every_profile_reads_a_good_replica_on_an_up_resource(pool: PgPool) {
     };
 
     // Both good and up: the lowest replica number.
-    for prof in PROFILES {
-        assert_eq!(pick(&ctx(&e, &alice, prof), &path).await.unwrap(), first.replica.replica_id, "{}", prof.name);
+    for fe in FRONTENDS {
+        assert_eq!(pick(&ctx(&e, &alice, fe), &path).await.unwrap(), first.replica.replica_id, "{}", fe.name);
     }
     let h = open(&http, ReadReq { path: p(&path), resource: None }).await.unwrap();
     assert_eq!((h.size, h.irods_checksum.is_some()), (3, true));
 
     // The first resource down: it is skipped. A reader can be pointed at a resource.
     set("UPDATE resources SET status = 'down' WHERE name = 'aResc'").await;
-    for prof in PROFILES {
-        assert_eq!(pick(&ctx(&e, &alice, prof), &path).await.unwrap(), second, "{}", prof.name);
+    for fe in FRONTENDS {
+        assert_eq!(pick(&ctx(&e, &alice, fe), &path).await.unwrap(), second, "{}", fe.name);
     }
     set("UPDATE resources SET status = 'up' WHERE name = 'aResc'").await;
-    for prof in PROFILES {
-        let on_b = open(&ctx(&e, &alice, prof), ReadReq { path: p(&path), resource: Some("bResc".into()) }).await.unwrap();
-        assert_eq!(on_b.replica.replica_id, second, "{}", prof.name);
+    for fe in FRONTENDS {
+        let on_b = open(&ctx(&e, &alice, fe), ReadReq { path: p(&path), resource: Some("bResc".into()) }).await.unwrap();
+        assert_eq!(on_b.replica.replica_id, second, "{}", fe.name);
     }
 
     // No good replica: nothing to read, as in iRODS.
     set("UPDATE replicas SET status = 'stale'").await;
-    for prof in PROFILES {
-        assert!(matches!(pick(&ctx(&e, &alice, prof), &path).await, Err(OpError::NotFound(_))), "{}", prof.name);
+    for fe in FRONTENDS {
+        assert!(matches!(pick(&ctx(&e, &alice, fe), &path).await, Err(OpError::NotFound(_))), "{}", fe.name);
     }
 
     // A missing object, and no ReadObject on someone else's object.
     assert!(matches!(open(&wire, ReadReq { path: p(&format!("{path}.no")), resource: None }).await, Err(OpError::NotFound(_))));
     let admin = claims(&e, ADMIN).await;
     let theirs = format!("/{ZONE}/home/{ADMIN}/r.txt");
-    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
+    write_file(&e, &ctx(&e, &admin, &IRODS_WIRE), &theirs, b"x").await;
     assert!(matches!(pick(&http, &theirs).await, Err(OpError::Denied(_))));
 }
 
@@ -623,17 +635,17 @@ async fn copy_under_wire_and_internal(pool: PgPool) {
     let alice = claims(&e, ALICE).await;
     let home = format!("/{ZONE}/home/{ALICE}");
     let src = format!("{home}/src.txt");
-    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &src, b"payload").await;
+    write_file(&e, &ctx(&e, &alice, &IRODS_WIRE), &src, b"payload").await;
 
-    for (i, prof) in [&Profile::IRODS_WIRE, &Profile::INTERNAL].into_iter().enumerate() {
-        let ctx = ctx(&e, &alice, prof);
+    for (i, fe) in [&IRODS_WIRE, &INTERNAL].into_iter().enumerate() {
+        let ctx = ctx(&e, &alice, fe);
         // Onto itself: refused before anything is touched.
         assert!(matches!(copy(&ctx, creq(&src, &src)).await, Err(OpError::Invalid(_))));
 
         let dst = format!("{home}/c{i}/dst.txt");
         // A missing collection is an error; the internal RPC asks for it to be created.
         assert!(matches!(copy(&ctx, creq(&src, &dst)).await, Err(OpError::NotFound(_))));
-        let parents = *prof == Profile::INTERNAL;
+        let parents = *fe == INTERNAL;
         if !parents {
             mkdir(&e, &alice, &format!("{home}/c{i}"), false).await.unwrap();
         }
@@ -660,11 +672,11 @@ async fn copy_under_wire_and_internal(pool: PgPool) {
     }
 
     // A new destination needs CreateObject on its collection, an existing one only
-    // ModifyObject on the object itself (as in iRODS), under every profile.
+    // ModifyObject on the object itself (as in iRODS), under every front end.
     let admin = claims(&e, ADMIN).await;
     let admin_home = format!("/{ZONE}/home/{ADMIN}");
     let theirs = format!("{admin_home}/shared.txt");
-    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"old").await;
+    write_file(&e, &ctx(&e, &admin, &IRODS_WIRE), &theirs, b"old").await;
     sqlx::query("INSERT INTO acls (target_kind, target_id, principal_id, permission_level) VALUES ('object', $1, $2, $3)")
         .bind(obj_at(&e, &theirs).await.unwrap())
         .bind(alice.principal_id)
@@ -672,12 +684,12 @@ async fn copy_under_wire_and_internal(pool: PgPool) {
         .execute(&e.state.pool)
         .await
         .unwrap();
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
         let r = copy(&ctx, creq(&src, &format!("{admin_home}/x.txt"))).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", fe.name);
         let out = copy(&ctx, CopyReq { force: true, ..creq(&src, &theirs) }).await.unwrap();
-        assert_eq!(out.bytes, 7, "{}", prof.name);
+        assert_eq!(out.bytes, 7, "{}", fe.name);
     }
 }
 
@@ -693,9 +705,9 @@ async fn stat_collections_and_objects(pool: PgPool) {
     let admin = claims(&e, ADMIN).await;
     let home = format!("/{ZONE}/home/{ALICE}");
     let path = format!("{home}/s.txt");
-    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &path, b"12345").await;
+    write_file(&e, &ctx(&e, &alice, &IRODS_WIRE), &path, b"12345").await;
 
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
     let coll = super::stat::stat(&wire, &p(&home)).await.unwrap();
     assert_eq!((coll.kind, coll.row.size, coll.row.checksum.as_str()), (TargetKind::Collection, 0, ""));
     assert_eq!(coll.row.owner, ALICE);
@@ -710,16 +722,16 @@ async fn stat_collections_and_objects(pool: PgPool) {
     let stale = super::stat::stat(&wire, &p(&path)).await.unwrap();
     assert_eq!((stale.row.size, stale.row.checksum.as_str()), (0, ""));
 
-    // Someone else's object is Denied under every profile (msiObjStat too, as in iRODS);
+    // Someone else's object is Denied under every front end (msiObjStat too, as in iRODS);
     // lookup still finds it, and an admin sees it.
     let theirs = format!("/{ZONE}/home/{ADMIN}/t.txt");
-    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
-    for prof in PROFILES {
-        let r = super::stat::stat(&ctx(&e, &alice, prof), &p(&theirs)).await;
-        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", prof.name);
+    write_file(&e, &ctx(&e, &admin, &IRODS_WIRE), &theirs, b"x").await;
+    for fe in FRONTENDS {
+        let r = super::stat::stat(&ctx(&e, &alice, fe), &p(&theirs)).await;
+        assert!(matches!(r, Err(OpError::Denied(_))), "{}: {r:?}", fe.name);
     }
     assert!(super::stat::lookup(&wire, &p(&theirs)).await.unwrap().is_some());
-    let internal = ctx(&e, &admin, &Profile::INTERNAL);
+    let internal = ctx(&e, &admin, &INTERNAL);
     assert_eq!(super::stat::stat(&internal, &p(&theirs)).await.unwrap().row.size, 1);
 }
 
@@ -731,7 +743,7 @@ async fn truncate_and_checksum(pool: PgPool) {
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
     let home = format!("/{ZONE}/home/{ALICE}");
     let path = format!("{home}/t.txt");
     let h = write_file(&e, &wire, &path, b"hello world").await;
@@ -741,7 +753,7 @@ async fn truncate_and_checksum(pool: PgPool) {
     let missing = truncate(&wire, &p(&format!("{home}/none")), 1).await.unwrap_err();
     assert_eq!(missing.irods_code(), crate::error::code::CAT_NO_ROWS_FOUND);
     let theirs = format!("/{ZONE}/home/{ADMIN}/x.txt");
-    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"x").await;
+    write_file(&e, &ctx(&e, &admin, &IRODS_WIRE), &theirs, b"x").await;
     assert!(matches!(truncate(&wire, &p(&theirs), 0).await, Err(OpError::Denied(_))));
 
     truncate(&wire, &p(&path), 5).await.unwrap();
@@ -763,7 +775,7 @@ async fn truncate_and_checksum(pool: PgPool) {
 
     // Without a stored checksum one is computed and recorded.
     sqlx::query("UPDATE replicas SET checksum = NULL WHERE replica_id = $1").bind(rid).execute(&e.state.pool).await.unwrap();
-    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    let internal = ctx(&e, &alice, &INTERNAL);
     assert_eq!(checksum(&internal, req(false, false)).await.unwrap(), fresh);
     assert_eq!(replica_row(&e, rid).await.2.as_deref(), Some(fresh.as_str()));
     e.mover.fail_next("checksum");
@@ -783,8 +795,8 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
-    let internal = ctx(&e, &alice, &Profile::INTERNAL);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
+    let internal = ctx(&e, &alice, &INTERNAL);
     let home = format!("/{ZONE}/home/{ALICE}/acl");
     mkdir(&e, &alice, &format!("{home}/sub"), true).await.unwrap();
     write_file(&e, &wire, &format!("{home}/f"), b"f").await;
@@ -824,11 +836,11 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
     set(&wire, grant(&format!("{home}/f"), ADMIN, ReadObject, true)).await.unwrap();
     assert_eq!(rows(ReadObject).await, 1);
 
-    // Principals: `name#zone`, or `name` in the caller's zone, under every profile.
+    // Principals: `name#zone`, or `name` in the caller's zone, under every front end.
     let other_zone = format!("{ADMIN}#elsewhere");
-    for prof in PROFILES {
-        let r = set(&ctx(&e, &alice, prof), grant(&home, &other_zone, ReadObject, false)).await.unwrap_err();
-        assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER, "{}", prof.name);
+    for fe in FRONTENDS {
+        let r = set(&ctx(&e, &alice, fe), grant(&home, &other_zone, ReadObject, false)).await.unwrap_err();
+        assert_eq!(r.irods_code(), crate::error::code::CAT_INVALID_USER, "{}", fe.name);
     }
     set(&internal, grant(&home, &format!("{ADMIN}#{ZONE}"), ReadObject, false)).await.unwrap();
     assert_eq!(rows(ReadObject).await, 2);
@@ -843,13 +855,13 @@ async fn acl_set_single_recursive_and_inherit(pool: PgPool) {
 
     // Something below that alice does not own: a recursive grant changes nothing, while a
     // recursive inheritance change needs `own` on the top collection only (as in iRODS).
-    let admin_ctx = ctx(&e, &admin, &Profile::IRODS_WIRE);
+    let admin_ctx = ctx(&e, &admin, &IRODS_WIRE);
     mkdir(&e, &admin, &format!("{home}/sub/theirs"), false).await.unwrap();
     write_file(&e, &admin_ctx, &format!("{home}/sub/h"), b"h").await;
     assert!(matches!(set(&wire, grant(&home, ADMIN, CreateObject, true)).await, Err(OpError::Denied(_))));
     assert_eq!(rows(CreateObject).await, 0);
-    for prof in PROFILES {
-        set(&ctx(&e, &alice, prof), inherit(&home, true, true)).await.unwrap();
+    for fe in FRONTENDS {
+        set(&ctx(&e, &alice, fe), inherit(&home, true, true)).await.unwrap();
     }
     let flags: Vec<String> = sqlx::query_scalar("SELECT coll_inheritance FROM collections WHERE path LIKE $1 || '%' ORDER BY path")
         .bind(&home)
@@ -889,7 +901,7 @@ async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let admin = claims(&e, ADMIN).await;
-    let wire = ctx(&e, &alice, &Profile::IRODS_WIRE);
+    let wire = ctx(&e, &alice, &IRODS_WIRE);
     let home = format!("/{ZONE}/home/{ALICE}");
     let obj = format!("{home}/m.txt");
     write_file(&e, &wire, &obj, b"m").await;
@@ -937,22 +949,22 @@ async fn metadata_apply_ops_permissions_and_atomicity(pool: PgPool) {
     assert!(matches!(apply(&wire, req(AvuTarget::Object(p(&format!("{home}/none"))), vec![add("k", "v", "")])).await, Err(OpError::NotFound(_))));
     let user = || AvuTarget::Principal { name: s(ALICE), zone: Some(s(ZONE)) };
     assert!(matches!(apply(&wire, req(user(), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
-    apply(&ctx(&e, &admin, &Profile::HTTP), req(user(), vec![add("k", "v", "")])).await.unwrap();
+    apply(&ctx(&e, &admin, &HTTP), req(user(), vec![add("k", "v", "")])).await.unwrap();
     let other_zone = AvuTarget::Principal { name: s(ALICE), zone: Some(s("elsewhere")) };
-    assert!(matches!(apply(&ctx(&e, &admin, &Profile::HTTP), req(other_zone, vec![add("k", "v", "")])).await, Err(OpError::NotFound(_))));
+    assert!(matches!(apply(&ctx(&e, &admin, &HTTP), req(other_zone, vec![add("k", "v", "")])).await, Err(OpError::NotFound(_))));
     assert!(matches!(apply(&wire, req(AvuTarget::Resource(s("aResc")), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
 
     // Someone else's object: no metadata permission.
     let theirs = format!("/{ZONE}/home/{ADMIN}/m.txt");
-    write_file(&e, &ctx(&e, &admin, &Profile::IRODS_WIRE), &theirs, b"m").await;
+    write_file(&e, &ctx(&e, &admin, &IRODS_WIRE), &theirs, b"m").await;
     assert!(matches!(apply(&wire, req(AvuTarget::Object(p(&theirs)), vec![add("k", "v", "")])).await, Err(OpError::Denied(_))));
 
     // Every front end tells the AVU observers which attributes changed, after the commit.
     let locked = format!("{home}/locked");
     mkdir(&e, &alice, &locked, false).await.unwrap();
     let lock = |ops| req(AvuTarget::Collection(p(&locked)), ops);
-    apply(&ctx(&e, &alice, &Profile::HTTP), lock(vec![add("org_lock", &locked, "")])).await.unwrap();
-    apply(&ctx(&e, &alice, &Profile::INTERNAL), lock(vec![rm("org_lock", None, false)])).await.unwrap();
+    apply(&ctx(&e, &alice, &HTTP), lock(vec![add("org_lock", &locked, "")])).await.unwrap();
+    apply(&ctx(&e, &alice, &INTERNAL), lock(vec![rm("org_lock", None, false)])).await.unwrap();
     let seen = observed.0.lock().unwrap().clone();
     assert!(seen.ends_with(&[s("org_lock"), s("org_lock")]), "{seen:?}");
 }
@@ -963,10 +975,10 @@ async fn resource_admin(pool: PgPool) {
     let e = env(pool).await;
     let admin = claims(&e, ADMIN).await;
     let alice = claims(&e, ALICE).await;
-    let ctx = ctx(&e, &admin, &Profile::HTTP);
+    let ctx = ctx(&e, &admin, &HTTP);
     let mk = |name: &'static str, kind: &'static str| CreateReq { name, kind, mover_url: "mover:8443", vault_path: " /v " };
 
-    let denied = create(&super::tests::ctx(&e, &alice, &Profile::HTTP), mk("x", "posix")).await;
+    let denied = create(&super::tests::ctx(&e, &alice, &HTTP), mk("x", "posix")).await;
     assert!(matches!(denied, Err(OpError::Denied(_))));
 
     let leaf = create(&ctx, mk(" leafA ", "POSIX")).await.unwrap();
@@ -1020,8 +1032,8 @@ async fn user_modify_rules(pool: PgPool) {
     let e = env(pool).await;
     let admin = claims(&e, ADMIN).await;
     let alice = claims(&e, ALICE).await;
-    let as_admin = ctx(&e, &admin, &Profile::HTTP);
-    let as_alice = ctx(&e, &alice, &Profile::HTTP);
+    let as_admin = ctx(&e, &admin, &HTTP);
+    let as_alice = ctx(&e, &alice, &HTTP);
     let hash = || async {
         sqlx::query_scalar::<_, Option<String>>("SELECT password_hash FROM principals WHERE name = $1")
             .bind(ALICE)
@@ -1047,7 +1059,7 @@ async fn user_modify_rules(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn quota_counts_and_limits_under_every_profile(pool: PgPool) {
+async fn quota_counts_and_limits_under_every_front_end(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "qResc").await;
     let alice = claims(&e, ALICE).await;
@@ -1070,36 +1082,36 @@ async fn quota_counts_and_limits_under_every_profile(pool: PgPool) {
         .await
         .unwrap();
 
-    for (i, prof) in PROFILES.iter().enumerate() {
+    for (i, fe) in FRONTENDS.iter().enumerate() {
         sqlx::query("UPDATE logical_quotas SET current_objects = 0, current_bytes = 0").execute(&e.state.pool).await.unwrap();
-        let ctx = ctx(&e, &alice, prof);
+        let ctx = ctx(&e, &alice, fe);
         let base = format!("/{ZONE}/home/{ALICE}/q{i}");
         write_file(&e, &ctx, &format!("{base}/a"), b"12345").await;
-        assert_eq!(counters().await, (1, 5), "{}", prof.name);
+        assert_eq!(counters().await, (1, 5), "{}", fe.name);
         // An overwrite changes the byte count, not the object count.
         write_file(&e, &ctx, &format!("{base}/a"), b"12").await;
-        assert_eq!(counters().await, (1, 2), "{}", prof.name);
+        assert_eq!(counters().await, (1, 2), "{}", fe.name);
         write_file(&e, &ctx, &format!("{base}/b"), b"x").await;
         write_file(&e, &ctx, &format!("{base}/c"), b"y").await;
-        assert_eq!(counters().await, (3, 4), "{}", prof.name);
+        assert_eq!(counters().await, (3, 4), "{}", fe.name);
         let over = begin(&ctx, wreq(&format!("{base}/d"), true, true)).await;
-        assert!(matches!(over, Err(OpError::Quota(_))), "{}: {over:?}", prof.name);
+        assert!(matches!(over, Err(OpError::Quota(_))), "{}: {over:?}", fe.name);
         // Overwriting an existing object is still allowed at the limit.
         write_file(&e, &ctx, &format!("{base}/c"), b"yy").await;
-        assert_eq!(counters().await, (3, 5), "{}", prof.name);
+        assert_eq!(counters().await, (3, 5), "{}", fe.name);
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn locked_objects_refuse_writes_renames_and_unlinks_under_every_profile(pool: PgPool) {
+async fn locked_objects_refuse_writes_renames_and_unlinks_under_every_front_end(pool: PgPool) {
     use super::rename::{rename, RenameReq};
     use super::unlink::{unlink, UnlinkMode, UnlinkReq};
     let e = env(pool).await;
     add_resource(&e, "lResc").await;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
-        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", fe.name);
         let h = write_file(&e, &ctx, &path, b"data").await;
         for status in [ReplicaStatus::Intermediate, ReplicaStatus::WriteLocked] {
             sqlx::query("UPDATE replicas SET status = $1 WHERE replica_id = $2")
@@ -1109,24 +1121,24 @@ async fn locked_objects_refuse_writes_renames_and_unlinks_under_every_profile(po
                 .await
                 .unwrap();
             let r = begin(&ctx, wreq(&path, true, false)).await;
-            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", fe.name);
             let r = rename(&ctx, RenameReq { src: p(&path), dst: p(&format!("{path}2")) }).await;
-            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", fe.name);
             let r = unlink(&ctx, UnlinkReq { path: p(&path), mode: UnlinkMode::Purge }).await;
-            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", prof.name);
+            assert!(matches!(r, Err(OpError::Locked)), "{} {status:?}: {r:?}", fe.name);
         }
         assert_eq!(obj_at(&e, &path).await, Some(h.object_id));
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_records_a_put_in_the_outbox(pool: PgPool) {
+async fn every_front_end_records_a_put_in_the_outbox(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "oResc").await;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
-        let h = write_file(&e, &ctx, &format!("/{ZONE}/home/{ALICE}/{}/f", prof.name), b"abc").await;
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
+        let h = write_file(&e, &ctx, &format!("/{ZONE}/home/{ALICE}/{}/f", fe.name), b"abc").await;
         let (n, bytes): (i64, Option<i64>) = sqlx::query_as(
             "SELECT COUNT(*), MAX((payload->>'bytes_written')::BIGINT) FROM outbox_events \
              WHERE topic = 'object.put' AND payload->>'replica_id' = $1",
@@ -1135,16 +1147,16 @@ async fn every_profile_records_a_put_in_the_outbox(pool: PgPool) {
         .fetch_one(&e.state.pool)
         .await
         .unwrap();
-        assert_eq!((n, bytes), (1, Some(3)), "{}", prof.name);
+        assert_eq!((n, bytes), (1, Some(3)), "{}", fe.name);
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool: PgPool) {
+async fn a_write_under_a_replication_resource_fans_out_under_every_front_end(pool: PgPool) {
     use super::resource::{add_child, create as mkresc, CreateReq as RescReq};
     let e = env(pool).await;
     let admin = claims(&e, ADMIN).await;
-    let actx = ctx(&e, &admin, &Profile::HTTP);
+    let actx = ctx(&e, &admin, &HTTP);
     mkresc(&actx, RescReq { name: "fanRepl", kind: "replication", mover_url: "", vault_path: "" }).await.unwrap();
     for leaf in ["fanA", "fanB"] {
         let url = format!("http://{leaf}.invalid");
@@ -1152,9 +1164,9 @@ async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool:
         add_child(&actx, "fanRepl", leaf).await.unwrap();
     }
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
-        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", fe.name);
         // A new object, then an overwrite: both end with a good, current replica on each leaf.
         for data in [&b"fan"[..], &b"fanned"[..]] {
             let mut req = wreq(&path, true, true);
@@ -1173,7 +1185,7 @@ async fn a_write_under_a_replication_resource_fans_out_under_every_profile(pool:
             .unwrap();
             on.sort();
             let n = data.len() as i64;
-            assert_eq!(on, [("fanA".into(), "good".into(), n), ("fanB".into(), "good".into(), n)], "{}", prof.name);
+            assert_eq!(on, [("fanA".into(), "good".into(), n), ("fanB".into(), "good".into(), n)], "{}", fe.name);
         }
     }
 }
@@ -1184,9 +1196,9 @@ async fn an_in_place_overwrite_marks_the_other_replicas_stale(pool: PgPool) {
     add_resource(&e, "sResc").await;
     add_resource(&e, "tResc").await;
     let alice = claims(&e, ALICE).await;
-    for prof in [&Profile::IRODS_WIRE, &Profile::INTERNAL] {
-        let ctx = ctx(&e, &alice, prof);
-        let path = format!("/{ZONE}/home/{ALICE}/{}/f", prof.name);
+    for fe in [&IRODS_WIRE, &INTERNAL] {
+        let ctx = ctx(&e, &alice, fe);
+        let path = format!("/{ZONE}/home/{ALICE}/{}/f", fe.name);
         let h = write_file(&e, &ctx, &path, b"old").await;
         let other = Uuid::new_v4();
         sqlx::query(
@@ -1199,9 +1211,9 @@ async fn an_in_place_overwrite_marks_the_other_replicas_stale(pool: PgPool) {
         .await
         .unwrap();
         let again = write_file(&e, &ctx, &path, b"newer").await;
-        assert_eq!(again.replica.replica_id, h.replica.replica_id, "{}", prof.name);
+        assert_eq!(again.replica.replica_id, h.replica.replica_id, "{}", fe.name);
         assert_eq!(replica_row(&e, h.replica.replica_id).await.0, ReplicaStatus::Good);
-        assert_eq!(replica_row(&e, other).await.0, ReplicaStatus::Stale, "{}", prof.name);
+        assert_eq!(replica_row(&e, other).await.0, ReplicaStatus::Stale, "{}", fe.name);
     }
 }
 
@@ -1223,7 +1235,7 @@ impl crate::pep::PepHandler for DenyAndRecord {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPool) {
+async fn a_pre_pep_policy_applies_under_every_front_end(pool: PgPool) {
     use crate::pep::{PepDispatcher, PepExtensions, PepId};
     let mut e = env(pool).await;
     let policy = std::sync::Arc::new(DenyAndRecord(Default::default()));
@@ -1239,16 +1251,11 @@ async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPo
     pep.load_manifest(&["py_acPreprocForCollCreate".into()], "test");
     e.state.pep = pep;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
+    for fe in FRONTENDS {
         policy.0.lock().unwrap().clear();
-        let r = create(&ctx(&e, &alice, prof), CreateReq { path: p(&format!("/{ZONE}/home/{ALICE}/{}", prof.name)), parents: false }).await;
-        if prof.pre_peps {
-            assert!(matches!(r, Err(OpError::Policy { code: -818_000, .. })), "{}: {r:?}", prof.name);
-            assert_eq!(*policy.0.lock().unwrap(), [PepId::AcPreprocForCollCreate], "{}", prof.name);
-        } else {
-            r.unwrap();
-            assert!(policy.0.lock().unwrap().is_empty(), "{}", prof.name);
-        }
+        let r = create(&ctx(&e, &alice, fe), CreateReq { path: p(&format!("/{ZONE}/home/{ALICE}/{}", fe.name)), parents: false }).await;
+        assert!(matches!(r, Err(OpError::Policy { code: -818_000, .. })), "{}: {r:?}", fe.name);
+        assert_eq!(*policy.0.lock().unwrap(), [PepId::AcPreprocForCollCreate], "{}", fe.name);
     }
 
     // A rule that calls back from deep inside nested PEPs is past the re-entrancy guard.
@@ -1261,13 +1268,13 @@ async fn a_pre_pep_policy_applies_wherever_the_profile_fires_pre_peps(pool: PgPo
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn physical_paths_leave_out_the_zone_under_every_profile(pool: PgPool) {
+async fn physical_paths_leave_out_the_zone_under_every_front_end(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "pResc").await;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let h = write_file(&e, &ctx(&e, &alice, prof), &format!("/{ZONE}/home/{ALICE}/{}/f", prof.name), b"p").await;
-        assert_eq!(h.replica.physical_path, format!("home/{ALICE}/{}/f", prof.name));
+    for fe in FRONTENDS {
+        let h = write_file(&e, &ctx(&e, &alice, fe), &format!("/{ZONE}/home/{ALICE}/{}/f", fe.name), b"p").await;
+        assert_eq!(h.replica.physical_path, format!("home/{ALICE}/{}/f", fe.name));
         assert_eq!(replica_row(&e, h.replica.replica_id).await.3, h.replica.physical_path);
     }
 }
@@ -1278,7 +1285,7 @@ async fn an_http_upload_resumes_in_place_and_knows_whether_it_created_the_object
     let e = env(pool).await;
     add_resource(&e, "hResc").await;
     let alice = claims(&e, ALICE).await;
-    let http = ctx(&e, &alice, &Profile::HTTP);
+    let http = ctx(&e, &alice, &HTTP);
     let path = format!("/{ZONE}/home/{ALICE}/up");
     let put = |data: &'static [u8], force: bool| {
         let http = &http;
@@ -1347,36 +1354,36 @@ impl RecordingEngine {
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_fires_the_avu_post_pep_with_imeta_names(pool: PgPool) {
+async fn every_front_end_fires_the_avu_post_pep_with_imeta_names(pool: PgPool) {
     use super::metadata::{apply, ApplyReq, AvuOp, AvuTarget};
     use crate::pep::PepId;
     let mut e = env(pool).await;
     let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForModifyAVUMetadata]).await;
     let alice = claims(&e, ALICE).await;
     let home = format!("/{ZONE}/home/{ALICE}");
-    for prof in PROFILES {
+    for fe in FRONTENDS {
         let op = AvuOp::Add { attr: "a".into(), value: "v".into(), unit: String::new() };
-        apply(&ctx(&e, &alice, prof), ApplyReq { target: AvuTarget::Path(p(&home)), ops: vec![op], pep: Default::default() })
+        apply(&ctx(&e, &alice, fe), ApplyReq { target: AvuTarget::Path(p(&home)), ops: vec![op], pep: Default::default() })
             .await
             .unwrap();
         let seen = engine.take();
-        assert_eq!(seen.len(), 1, "{}", prof.name);
+        assert_eq!(seen.len(), 1, "{}", fe.name);
         let c = &seen[0];
-        assert_eq!(c["pep"], "acPostProcForModifyAVUMetadata", "{}", prof.name);
+        assert_eq!(c["pep"], "acPostProcForModifyAVUMetadata", "{}", fe.name);
         assert_eq!((c["option"].as_str(), c["target_type"].as_str(), c["obj_path"].as_str()), (Some("add"), Some("-C"), Some(home.as_str())));
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_fires_the_put_post_pep_before_resource_modified(pool: PgPool) {
+async fn every_front_end_fires_the_put_post_pep_before_resource_modified(pool: PgPool) {
     use crate::pep::PepId;
     let mut e = env(pool).await;
     add_resource(&e, "aResc").await;
     let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForPut, PepId::ResourceModifiedPost]).await;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let path = format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name);
-        write_file(&e, &ctx(&e, &alice, prof), &path, b"put").await;
+    for fe in FRONTENDS {
+        let path = format!("/{ZONE}/home/{ALICE}/{}.txt", fe.name);
+        write_file(&e, &ctx(&e, &alice, fe), &path, b"put").await;
         let seen: Vec<(String, String)> = engine
             .take()
             .iter()
@@ -1386,23 +1393,23 @@ async fn every_profile_fires_the_put_post_pep_before_resource_modified(pool: PgP
             seen,
             [("acPostProcForPut".to_string(), path.clone()), ("pep_resource_modified_post".to_string(), path.clone())],
             "{}",
-            prof.name
+            fe.name
         );
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_fires_the_copy_post_pep_before_resource_modified(pool: PgPool) {
+async fn every_front_end_fires_the_copy_post_pep_before_resource_modified(pool: PgPool) {
     use crate::pep::PepId;
     let mut e = env(pool).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
     let src = format!("/{ZONE}/home/{ALICE}/src.txt");
-    write_file(&e, &ctx(&e, &alice, &Profile::IRODS_WIRE), &src, b"copy").await;
+    write_file(&e, &ctx(&e, &alice, &IRODS_WIRE), &src, b"copy").await;
     let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForCopy, PepId::ResourceModifiedPost]).await;
-    for prof in PROFILES {
-        let dst = format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name);
-        copy(&ctx(&e, &alice, prof), creq(&src, &dst)).await.unwrap();
+    for fe in FRONTENDS {
+        let dst = format!("/{ZONE}/home/{ALICE}/{}.txt", fe.name);
+        copy(&ctx(&e, &alice, fe), creq(&src, &dst)).await.unwrap();
         let seen: Vec<(String, String, i64)> = engine
             .take()
             .iter()
@@ -1414,17 +1421,17 @@ async fn every_profile_fires_the_copy_post_pep_before_resource_modified(pool: Pg
             seen,
             [("acPostProcForCopy".to_string(), dst.clone(), 4), ("pep_resource_modified_post".to_string(), dst.clone(), 4)],
             "{}",
-            prof.name
+            fe.name
         );
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_resolves_a_new_replica_through_the_resource_hierarchy(pool: PgPool) {
+async fn every_front_end_resolves_a_new_replica_through_the_resource_hierarchy(pool: PgPool) {
     use super::resource::{add_child, create as mkresc, CreateReq as RescReq};
     let e = env(pool).await;
     let admin = claims(&e, ADMIN).await;
-    let actx = ctx(&e, &admin, &Profile::HTTP);
+    let actx = ctx(&e, &admin, &HTTP);
     mkresc(&actx, RescReq { name: "aPass", kind: "passthru", mover_url: "", vault_path: "" }).await.unwrap();
     mkresc(&actx, RescReq { name: "bLeaf", kind: "unixfilesystem", mover_url: "http://bLeaf.invalid", vault_path: "/v" })
         .await
@@ -1444,36 +1451,36 @@ async fn every_profile_resolves_a_new_replica_through_the_resource_hierarchy(poo
                 .unwrap()
         }
     };
-    for prof in PROFILES {
-        let ctx = ctx(&e, &alice, prof);
+    for fe in FRONTENDS {
+        let ctx = ctx(&e, &alice, fe);
         let home = format!("/{ZONE}/home/{ALICE}");
         // A coordinating resource by name, and without a name the first root that is up:
         // both resolve to the leaf below.
         for (name, hint) in [("named", Some("aPass")), ("default", None)] {
-            let mut req = wreq(&format!("{home}/{}-{name}", prof.name), true, false);
+            let mut req = wreq(&format!("{home}/{}-{name}", fe.name), true, false);
             req.resource = hint.map(Into::into);
             let h = begin(&ctx, req).await.unwrap();
-            assert_eq!(leaf_of(h.replica.replica_id).await, "bLeaf", "{} {name}", prof.name);
+            assert_eq!(leaf_of(h.replica.replica_id).await, "bLeaf", "{} {name}", fe.name);
             // The PEPs see the root of the hierarchy, as `$rescName` in iRODS.
-            assert_eq!(h.pep_resc_name, "aPass", "{} {name}", prof.name);
+            assert_eq!(h.pep_resc_name, "aPass", "{} {name}", fe.name);
             super::write::abandon(&ctx, &h).await;
         }
-        let mut req = wreq(&format!("{home}/{}-unknown", prof.name), true, false);
+        let mut req = wreq(&format!("{home}/{}-unknown", fe.name), true, false);
         req.resource = Some("noSuchResc".into());
         let r = begin(&ctx, req).await.unwrap_err();
-        assert_eq!(r.irods_code(), crate::error::code::SYS_RESC_DOES_NOT_EXIST, "{}", prof.name);
+        assert_eq!(r.irods_code(), crate::error::code::SYS_RESC_DOES_NOT_EXIST, "{}", fe.name);
     }
 }
 
 #[sqlx::test(migrations = "../../migrations")]
-async fn every_profile_stores_the_irods_checksum_form(pool: PgPool) {
+async fn every_front_end_stores_the_irods_checksum_form(pool: PgPool) {
     let e = env(pool).await;
     add_resource(&e, "aResc").await;
     let alice = claims(&e, ALICE).await;
-    for prof in PROFILES {
-        let h = write_file(&e, &ctx(&e, &alice, prof), &format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name), b"sum").await;
+    for fe in FRONTENDS {
+        let h = write_file(&e, &ctx(&e, &alice, fe), &format!("/{ZONE}/home/{ALICE}/{}.txt", fe.name), b"sum").await;
         let (_, _, sum, _) = replica_row(&e, h.replica.replica_id).await;
         let want = crate::mover::sha2_irods_from_hex(&hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"sum")));
-        assert_eq!(sum.as_deref(), Some(want.as_str()), "{}", prof.name);
+        assert_eq!(sum.as_deref(), Some(want.as_str()), "{}", fe.name);
     }
 }

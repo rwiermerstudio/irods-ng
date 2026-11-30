@@ -102,7 +102,7 @@ pub(crate) async fn apply(ctx: &OpCtx<'_>, req: ApplyReq) -> Result<(), OpError>
     let need = req.ops.iter().map(AvuOp::need).max().unwrap_or(PermissionLevel::CreateMetadata);
     match kind.parse::<TargetKind>() {
         Ok(k) => require_permission(ctx, &mut tx, k, id, need).await?,
-        Err(_) if ctx.claims.is_admin || !ctx.profile.acl => {}
+        Err(_) if ctx.claims.is_admin => {}
         Err(_) => return Err(OpError::Denied(format!("metadata on a {kind} requires rodsadmin"))),
     }
     for op in &req.ops {

@@ -470,7 +470,7 @@ async fn write_lifecycle_under_wire_and_internal(pool: PgPool) {
         let (status, _, _, ppath) = replica_row(&e, h.replica.replica_id).await;
         assert_eq!(status, prof.new_replica);
         assert_eq!(ppath, format!("home/{ALICE}/w{i}/f.txt"));
-        assert_eq!(h.pep_resc_name, if prof.pep_resc_name == crate::ctx::PepRescName::Requested { "irodsResc" } else { "aResc" });
+        assert_eq!(h.pep_resc_name, "aResc");
 
         e.state.mover.put_chunk(&h.replica, 0, bytes::Bytes::from_static(b"hello")).await.unwrap();
         let written = e.state.mover.finalize(&h.replica).await.unwrap();
@@ -1478,6 +1478,8 @@ async fn every_profile_resolves_a_new_replica_through_the_resource_hierarchy(poo
             req.resource = hint.map(Into::into);
             let h = begin(&ctx, req).await.unwrap();
             assert_eq!(leaf_of(h.replica.replica_id).await, "bLeaf", "{} {name}", prof.name);
+            // The PEPs see the root of the hierarchy, as `$rescName` in iRODS.
+            assert_eq!(h.pep_resc_name, "aPass", "{} {name}", prof.name);
             super::write::abandon(&ctx, &h).await;
         }
         let mut req = wreq(&format!("{home}/{}-unknown", prof.name), true, false);

@@ -416,6 +416,21 @@ pub(crate) async fn find_replication_targets(
     Ok(find_replication_siblings(&nodes, committed_resource_id))
 }
 
+/// The name of the root of the hierarchy `resource_id` sits in (itself if it has no
+/// parent): what iRODS reports as `$rescName` for a replica.
+pub(crate) async fn root_name(state: &AppState, resource_id: Uuid) -> Result<String, ApiError> {
+    let nodes = state.resc_cache.get_or_load(&state.pool).await?;
+    let mut id = resource_id;
+    let mut seen = HashSet::new();
+    while let Some(parent) = nodes.get(&id).and_then(|n| n.parent_id).filter(|p| seen.insert(*p)) {
+        id = parent;
+    }
+    nodes
+        .get(&id)
+        .map(|n| n.name.clone())
+        .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("resource not found: {resource_id}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

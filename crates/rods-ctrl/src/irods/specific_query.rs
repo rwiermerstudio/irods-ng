@@ -76,7 +76,7 @@ async fn run(state: &AppState, conn: &ConnState, alias: &str, args: &[String]) -
 
 async fn write_rows(stream: &mut IrodsStream, conn: &ConnState, rows: &[Vec<String>]) -> Result<()> {
     if rows.is_empty() {
-        return super::query::write_genquery_no_rows(stream, conn).await;
+        return super::genquery::write_genquery_no_rows(stream, conn).await;
     }
     let cols: Vec<i32> = (0..rows[0].len() as i32).collect();
     let out = GenQueryOut { cols: &cols, rows, continue_inx: 0, total_row_count: rows.len() as i32 };

@@ -1358,7 +1358,7 @@ impl RecordingEngine {
         let settings = PepSettings { post_mode: PepPostMode::Sync, ..Default::default() };
         let pep =
             PepDispatcher::new_with_audit(Some(url), true, crate::audit::AuditEmitter::noop(), Default::default(), settings);
-        let names: Vec<String> = peps.iter().map(|id| id.candidate_names()[1].to_string()).collect();
+        let names: Vec<String> = peps.iter().map(|id| id.candidate_names().last().unwrap().to_string()).collect();
         pep.load_manifest(&names, "test");
         e.state.pep = pep;
         RecordingEngine(seen)
@@ -1388,5 +1388,29 @@ async fn every_profile_fires_the_avu_post_pep_with_imeta_names(pool: PgPool) {
         let c = &seen[0];
         assert_eq!(c["pep"], "acPostProcForModifyAVUMetadata", "{}", prof.name);
         assert_eq!((c["option"].as_str(), c["target_type"].as_str(), c["obj_path"].as_str()), (Some("add"), Some("-C"), Some(home.as_str())));
+    }
+}
+
+#[sqlx::test(migrations = "../../migrations")]
+async fn every_profile_fires_the_put_post_pep_before_resource_modified(pool: PgPool) {
+    use crate::pep::PepId;
+    let mut e = env(pool).await;
+    add_resource(&e, "aResc").await;
+    let engine = RecordingEngine::install(&mut e, &[PepId::AcPostProcForPut, PepId::ResourceModifiedPost]).await;
+    let alice = claims(&e, ALICE).await;
+    for prof in PROFILES {
+        let path = format!("/{ZONE}/home/{ALICE}/{}.txt", prof.name);
+        write_file(&e, &ctx(&e, &alice, prof), &path, b"put").await;
+        let seen: Vec<(String, String)> = engine
+            .take()
+            .iter()
+            .map(|c| (c["pep"].as_str().unwrap().to_string(), c["obj_path"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            seen,
+            [("acPostProcForPut".to_string(), path.clone()), ("pep_resource_modified_post".to_string(), path.clone())],
+            "{}",
+            prof.name
+        );
     }
 }

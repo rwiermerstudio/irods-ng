@@ -161,10 +161,20 @@ listed there as issues. CI runs it as the `integration-yoda` job.
 ## Migration & Testing Scripts
 
 - `scripts/migrate_icat_to_rods_ng.py`: Migrates an existing iRODS ICAT PostgreSQL database to the `rods-ng` schema.
-- `scripts/e2e-pgbouncer.sh`: Runs `rods-ctrl` migrate, serve and a concurrent CLI/GenQuery2 workload through PgBouncer in transaction pooling mode.
-- `scripts/test_auth_native.py`: PAM and native wire-protocol authentication checks with python-irodsclient (run in CI).
+- `scripts/check-layering.sh`: Enforces the `rods-ctrl` module layering rules (SQL only in `catalog/`, tickets only in `mover/`, transport-free `ops/`, Yoda-free core).
+- `scripts/e2e-pgbouncer.sh`: Runs `rods-ctrl` migrate, serve and a concurrent CLI/GenQuery2 workload through PgBouncer in transaction pooling mode (CI).
+- `scripts/icommands/test_icommands.sh` & `scripts/icommands/test_native_password.sh`: Stock iCommands 5.1.0 compatibility and native-password tests (CI).
+- `scripts/test_auth_native.py`: PAM and native wire-protocol authentication checks with python-irodsclient (CI).
+- `scripts/test_large_transfers.py`: Multi-threaded transfers, server-side copies over 64 MiB, and long-running rules (CI).
+- `scripts/test_p0_regressions.py`: Regression suite for internal RPC access/ACLs, truncate, TLS preamble caps, HTTP move, and special-character renames (CI).
 - `scripts/e2e-m2.sh`: End-to-end suite for `rods-cli` / iCommands, GenQuery2, ACLs, AVUs, and resource trees.
 - `scripts/test_storage_backends.py`: Live multi-backend E2E suite verifying S3 (SigV4), POSIX, Memory, and cross-backend POSIX → S3 replication.
 - `scripts/test_yoda_portal.py`: Live verification against unmodified `yoda-portal` over strict TLS.
 - `scripts/test_davrods.py`: Live WebDAV E2E suite against unmodified official `ghcr.io/utrechtuniversity/davrods`.
 - `scripts/benchmark_yoda.py`: Head-to-head latency, throughput, and RSS benchmark vs stock iRODS.
+
+## Contributor Documentation
+
+- [PROJECT.md](PROJECT.md): Crate map, `rods-ctrl` layering rules, migrations, security model, and CI test matrix.
+- [docs/core-gaps.md](docs/core-gaps.md): Known core gaps outside what Yoda currently exercises.
+- [packaging/virtualbox/README.md](packaging/virtualbox/README.md): Building and running the Rocky Linux 9 VirtualBox appliance (Yoda + DavRODS + `irods-ng`).

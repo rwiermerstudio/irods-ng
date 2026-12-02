@@ -9,25 +9,40 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 | Component | Role |
 |---|---|
 | `crates/rods-ctrl` | Async control plane and catalog provider. HTTP/JSON API plus the iRODS wire protocol (port 1247, TLS, `XML_PROT` and `NATIVE_PROT`), GenQuery1/2, ACLs, AVUs, resource hierarchies, tickets, quotas, delay server, PEP dispatch, auditing. PostgreSQL 16 via `sqlx`; works through PgBouncer transaction pooling. |
-| `crates/rods-mover` | Stateless data mover. POSIX plus 14 OpenDAL backends (S3/Glacier, GCS, Azure, Swift, SFTP, WebDAV, ...). Every request carries an Ed25519 capability ticket signed by rods-ctrl. |
-| `crates/rods-rule-engine` | Python sidecar running the stock Yoda ruleset (Python rules and iRODS Rule Language). Talks to rods-ctrl over a Unix socket authenticated by `SO_PEERCRED`. Unit tests in `tests/` (`python -m unittest discover -s crates/rods-rule-engine/tests -t crates/rods-rule-engine`, needs `requests`); a broad `except` needs a `noqa: BLE001` reason (ruff in CI). |
+| `crates/rods-mover` | Stateless data mover built around the `StorageBackend` trait (`storage/posix.rs` for direct POSIX I/O, `storage/dal.rs` for 14 OpenDAL backends: S3/Glacier, GCS, Azure, Swift, SFTP, WebDAV, ...) with typed `StorageError` mapping. Every request carries an Ed25519 capability ticket signed by rods-ctrl. |
+| `crates/rods-rule-engine` | Python sidecar running the stock Yoda ruleset (Python rules and iRODS Rule Language). Talks to rods-ctrl over a Unix socket authenticated by `SO_PEERCRED`. Unit tests in `tests/` (`python -m unittest discover -s crates/rods-rule-engine/tests -t crates/rods-rule-engine`, 123 tests, needs `requests`); a broad `except` needs a `noqa: BLE001` reason (`ruff` in CI). |
 | `crates/rods-genquery2` | GenQuery2 lexer, parser, column catalog and SQL compiler with ACL guardrails. No DB dependency. |
 | `crates/rods-core` | Shared DTOs, 10-level permission model, Ed25519 tickets and session tokens, audit types, the file-only secret loader. |
-| `crates/rods-cli` | BusyBox-style `rods-cli` with iCommands-named symlinks (`ils`, `iput`, `iadmin`, ...) using the HTTP API. |
+| `crates/rods-cli` | BusyBox-style `rods-cli` with iCommands-named symlinks (`ils`, `iput`, `iadmin`, ...) over the HTTP API: one module per command under `src/commands/`, `clap` for flags, and a typed `ApiClient` (`src/api.rs`). |
 | `migrations/` | Embedded `sqlx` migrations, applied by `rods-ctrl migrate` (or `serve --auto-migrate`). |
 
-### rods-ctrl modules
+### rods-ctrl layering & modules
 
-- `main.rs`: CLI (`keygen`, `migrate`, `set-password`, `serve`), app state, HTTP routes.
-- `auth.rs`: `AuthProvider` trait; default provider checks Argon2id hashes only.
-- `pam_temp.rs`: PAM temporary passwords for the native auth step (see Security).
-- `irods/`: wire protocol. `mod.rs` connection loop and API dispatch, `fd_info.rs` + `replica_tokens.rs` GET_FILE_DESCRIPTOR_INFO / REPLICA_CLOSE for multi-threaded clients, `auth.rs` PAM/native/`AUTHENTICATION_APN`, `coll.rs`, `data_obj.rs`, `query.rs`, `transfer.rs` (`DATA_OBJ_PUT`/`GET`/`OPR_COMPLETE` for iput/iget), `trash.rs` (`irm` to `/<zone>/trash`, `irmtrash`). Every handler decodes both `XML_PROT` and `NATIVE_PROT` (the C iCommands always use the latter).
+`rods-ctrl` is organized into strict layers enforced in CI by [`scripts/check-layering.sh`](scripts/check-layering.sh):
+1. Only `catalog/` contains SQL.
+2. Only `mover/` builds capability tickets or sets `x-rods-ticket`.
+3. `ops/` is transport-free (no `axum`, wire streams, XML, or `NativeBuf`).
+4. `catalog/` functions take `&mut PgConnection`, never a `PgPool` (callers own transactions).
+5. `ops/` and `catalog/` know nothing of Yoda (policy lives behind `PepHandler` / `AvuObserver`).
+
+Module map:
+
+- `main.rs`, `config.rs`, `state.rs`, `ctx.rs`, `error.rs`, `path.rs`, `best_effort.rs`: CLI (`keygen`, `migrate`, `set-password`, `serve`), `AppState`, `OpCtx`, `OpError`, and shared helpers.
+- `catalog/`: the only SQL layer (`acls`, `avus`, `collections`, `dynamic`, `listing`, `objects`, `principals`, `quotas`, `replicas`, `resolve`, `resources`, `rules`, `stat`, `temp_passwords`, `tickets`, plus `outbox` / `prune_outbox` / `ping` in `mod.rs` and `tests.rs`).
+- `ops/`: transport-free service layer — one implementation per operation (`acl`, `checksum`, `collection`, `copy`, `metadata`, `read`, `rename`, `replica`, `resource`, `stat`, `truncate`, `unlink`, `user`, `write`, plus `tests.rs`). Every front end (HTTP, wire, internal RPC) decodes, calls `ops/`, and encodes, with identical semantics and PEP firing.
+- `http/`: Axum HTTP/JSON front end (`mod.rs`, `avus`, `collections`, `objects`, `resources`, `transfers`, `users`).
+- `irods/`: native iRODS wire protocol front end (`mod.rs`, `server.rs`, `conn.rs`, `packed.rs` single encoder/decoder per packed struct, `auth`, `access`, `admin`, `audit`, `avu`, `coll`, `data_obj`, `error`, `fd_info`, `fd_io`, `genquery`, `misc`, `obf`, `replica`, `replica_tokens`, `rule`, `specific_query`, `ticket`, `transfer`). Every handler decodes both `XML_PROT` and `NATIVE_PROT` (the C iCommands always use the latter).
 - `irods_wire.rs`, `irods_native.rs`: framing, TLS, `packStruct` binary codec.
+- `internal_api/`: internal RPC surface for the rule engine (`mod.rs`, `admin`, `data`, `genquery`, `meta`).
+- `mover/`: the mover client (`mod.rs`, `http.rs`, `fake.rs`). The `Mover` trait (`HttpMover` in production, `FakeMover` in tests) does checked, chunked reads, writes and streaming copies against `rods-mover` (every response checked, catalog size and checksum from the mover's receipt) and is the only code that signs capability tickets. Use `state.mover` for any new data path; never send one body over the mover's 64 MiB limit.
+- `auth.rs`, `pam_temp.rs`, `native_pw.rs`: `AuthProvider` trait (Argon2id), PAM temporary passwords, opt-in AES-256-GCM native secrets.
 - `genquery1.rs`, `query.rs`: GenQuery1 and GenQuery2 execution.
-- `acl.rs`, `resc.rs`, `repl.rs`, `tickets.rs`, `quota.rs`, `delay.rs`: catalog features.
-- `pep.rs`, `internal_api.rs`: PEP dispatcher and the internal RPC surface for the rule engine.
-- `mover/`: the mover client. The `Mover` trait (`HttpMover` in production, `FakeMover` in tests) does checked, chunked reads, writes and streaming copies against rods-mover (every response checked, catalog size and checksum from the mover's receipt) and is the only code that signs capability tickets. Use `state.mover` for any new data path; never send one body over the mover's 64 MiB limit.
+- `acl.rs`, `resc.rs`, `tickets.rs`, `quota.rs`, `delay.rs`: catalog policy/scheduling helpers.
+- `pep.rs`, `yoda/`: PEP dispatcher (23 `PepId` hooks) and Yoda-specific `AvuObserver` / lock cache.
 - `audit.rs`: audit sinks (JSONL file, webhook, optional AMQP).
+- `db_tests.rs`: PostgreSQL-backed integration test harness (`--features db-tests`).
+
+Known gaps outside what Yoda exercises are tracked in [docs/core-gaps.md](docs/core-gaps.md).
 
 ### Migrations
 
@@ -75,9 +90,14 @@ User-facing docs live in [README.md](README.md); this file is the map for contri
 
 ## Testing
 
-- `cargo test --workspace` and `cargo clippy --workspace --all-targets -- -D warnings` (CI on Linux x86_64/ARM64 and macOS).
-- CI `integration-postgres`: migrate, serve, env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS) `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules) and `scripts/test_p0_regressions.py` (internal RPC access and ACLs, truncate, TLS preamble caps, HTTP move, renames of names with `_`/`%`/non-ASCII).
-- CI `integration-pgbouncer`: `scripts/e2e-pgbouncer.sh`.
-- CI `integration-icommands`: stock iCommands 5.1.0 runs `scripts/icommands/test_icommands.sh` against a fresh stack from `scripts/icommands/start-stack.sh`.
-- Local suites against Yoda / DavRODS / stock iRODS: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`.
-- VirtualBox appliance (Rocky 9 + Yoda + DavRODS): `packaging/virtualbox/`.
+All jobs below run in `.github/workflows/ci.yml` on every push and PR to `main`:
+
+- **Lint**: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `python3 -m py_compile`, and `./scripts/check-layering.sh`.
+- **Rule engine**: `ruff check --select BLE,E722 crates/rods-rule-engine` and `python -m unittest discover -v -s crates/rods-rule-engine/tests -t crates/rods-rule-engine`.
+- **Build & Test**: `cargo test --workspace --locked` and release builds on Linux x86_64/ARM64 and macOS ARM64 (plus macOS x86_64 cross-compile).
+- **Integration (PostgreSQL 16)**: `cargo test -p rods-ctrl --features db-tests --locked` (database-backed `catalog/` and `ops/` tests across HTTP, wire, and internal RPC), env-secret rejection, `/proc/<pid>/environ` leak check, CLI lifecycle, `scripts/test_auth_native.py` (PAM and native auth with python-irodsclient over TLS), `scripts/test_large_transfers.py --with-rules` (copies over 64 MiB, multi-threaded put/get, long rules), and `scripts/test_p0_regressions.py` (internal RPC access and ACLs, truncate, TLS preamble caps, HTTP move, renames of names with `_`/`%`/non-ASCII).
+- **Integration (PgBouncer)**: `scripts/e2e-pgbouncer.sh` (transaction pooling mode).
+- **Integration (stock Yoda, blocking)**: `scripts/yoda-e2e/run.sh` with `YODA_API_SUITE=1` — provisions unmodified `yoda-ruleset` + `yoda-portal`, runs `test_yoda_workflows.py` and Yoda's full pytest-bdd API suite (403 passed, 0 failed).
+- **Integration (stock iCommands 5.1.0)**: `scripts/icommands/test_icommands.sh` and `scripts/icommands/test_native_password.sh` (`off` and `on`) against a fresh stack from `scripts/icommands/start-stack.sh`.
+- **Security Audit**: `cargo audit`.
+- **Local suites & packaging**: `scripts/start-rods-ng-yoda.sh`, `scripts/test_yoda_*.py`, `scripts/test_davrods.py`, `scripts/benchmark_*.py`, `scripts/e2e-m2.sh`, `scripts/test_storage_backends.py`, and the VirtualBox appliance in `packaging/virtualbox/`.

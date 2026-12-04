@@ -1,0 +1,54 @@
+name: yoda-ruleset
+arch: ${PKG_ARCH}
+platform: linux
+version: ${YODA_VERSION}
+release: ${YODA_PKG_RELEASE}
+maintainer: irods-ng project
+description: |
+  Yoda iRODS ruleset (UtrechtUniversity/yoda-ruleset ${YODA_RULESET_REF}) with its Python
+  dependencies vendored, the compiled iRODS rule language rule base and the Yoda core.re.
+  Install on every iRODS provider and resource server of a Yoda zone.
+license: GPL-3.0-or-later
+homepage: https://github.com/UtrechtUniversity/yoda-ruleset
+overrides:
+  deb:
+    depends:
+      - "yoda-admin (= ${YODA_VERSION}-${YODA_PKG_RELEASE})"
+      - "python3"
+      - "libmagic1"
+    recommends:
+      - "irods-rule-engine-plugin-python"
+  rpm:
+    depends:
+      - "yoda-admin = ${YODA_VERSION}-${YODA_PKG_RELEASE}"
+      - "python3"
+      - "file-libs"
+    recommends:
+      - "irods-rule-engine-plugin-python"
+contents:
+  - src: /build/stage/ruleset/usr/share/yoda/ruleset
+    dst: /usr/share/yoda/ruleset
+    type: tree
+  - src: /etc/yoda/generated/ruleset/rules_uu.cfg
+    dst: /usr/share/yoda/ruleset/rules_uu.cfg
+    type: symlink
+  - src: /build/stage/ruleset/usr/lib/yoda/ruleset
+    dst: /usr/lib/yoda/ruleset
+    type: tree
+  - src: /build/stage/ruleset/core.re.in
+    dst: /usr/share/yoda/ruleset-irods/core.re.in
+  - src: /build/stage/ruleset/genquery.py
+    dst: /usr/share/yoda/ruleset-irods/genquery.py
+  - src: /build/src/packaging/pkg/ruleset/core.py
+    dst: /usr/share/yoda/ruleset-irods/core.py
+  - src: /build/src/packaging/pkg/ruleset/yoda-ruleset-enable
+    dst: /usr/sbin/yoda-ruleset-enable
+    file_info: {mode: 0755}
+  - src: /build/src/packaging/pkg/ruleset/yoda-jobs.service
+    dst: /usr/lib/systemd/system/yoda-jobs.service
+  - dst: /etc/yoda/rules.d
+    type: dir
+    file_info: {mode: 0755}
+scripts:
+  postinstall: /build/src/packaging/pkg/ruleset/postinst.sh
+  preremove: /build/src/packaging/pkg/ruleset/preremove.sh

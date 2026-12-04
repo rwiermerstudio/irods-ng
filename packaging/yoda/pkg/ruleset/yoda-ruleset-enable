@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Hook the packaged Yoda ruleset into a configured iRODS server (idempotent).
+
+Run by the package postinst when /etc/irods/server_config.json exists, and by the
+provider image entrypoint after iRODS setup. What the Ansible role yoda_rulesets does
+with git, make and pip happens at package build time; this only links files and
+registers the rule bases.
+"""
+import json
+import os
+import shutil
+import sys
+
+IRL = "irods_rule_engine_plugin-irods_rule_language"
+PY = "irods_rule_engine_plugin-python"
+ETC_IRODS = "/etc/irods"
+LINKS = {
+    "rules_uu": "/usr/share/yoda/ruleset",
+    "yoda-ruleset": "/usr/share/yoda/ruleset",
+    "rules-uu.re": "/usr/share/yoda/ruleset/rules-uu.re",
+    "core.py": "/usr/share/yoda/ruleset-irods/core.py",
+    "core.re": "/etc/yoda/generated/ruleset/core.re",
+    "genquery.py": "/usr/share/yoda/ruleset-irods/genquery.py",
+}
+EXECCMD = "/var/lib/irods/msiExecCmd_bin"
+EXEC_SCRIPTS = ["admin/admin-remove-orphan-vault-if-empty.sh", "admin/admin-vaultactions.sh",
+                "admin/admin-vaultingest.sh", "admin/admin-vault-deaccession.sh",
+                "admin/admin-copy-to-research.sh", "admin/admin-vault-archive.sh",
+                "admin/admin-datarequestactions.sh", "admin/admin-datarequest-temp-write-permission.sh"]
+
+
+def link(name, target):
+    path = os.path.join(ETC_IRODS, name)
+    if os.path.islink(path):
+        if os.readlink(path) == target:
+            return
+        os.unlink(path)
+    elif os.path.exists(path):
+        backup = path + ".pre-yoda"
+        if not os.path.exists(backup):
+            shutil.move(path, backup)
+            print(f"moved {path} to {backup}")
+        else:
+            (shutil.rmtree if os.path.isdir(path) else os.unlink)(path)
+    os.symlink(target, path)
+
+
+def register(cfg_path):
+    with open(cfg_path) as fh:
+        cfg = json.load(fh)
+    engines = cfg["plugin_configuration"]["rule_engines"]
+    changed = False
+    irl = next((e for e in engines if e["plugin_name"] == IRL), None)
+    if irl is None:
+        sys.exit("no iRODS rule language engine in server_config.json")
+    rb = irl.setdefault("plugin_specific_configuration", {}).setdefault("re_rulebase_set", ["core"])
+    if "rules-uu" not in rb:
+        rb.insert(0, "rules-uu")
+        changed = True
+    if not any(e["plugin_name"] == PY for e in engines):
+        pos = engines.index(irl) + 1
+        engines.insert(pos, {"instance_name": PY + "-instance", "plugin_name": PY,
+                             "plugin_specific_configuration": {}})
+        changed = True
+    if changed:
+        tmp = cfg_path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(cfg, fh, indent=4)
+        shutil.copymode(cfg_path, tmp)
+        st = os.stat(cfg_path)
+        os.chown(tmp, st.st_uid, st.st_gid)
+        os.replace(tmp, cfg_path)
+        print("registered rules-uu and the Python rule engine in server_config.json")
+
+
+def main():
+    cfg = os.path.join(ETC_IRODS, "server_config.json")
+    if not os.path.exists(cfg):
+        print("iRODS is not set up yet (no server_config.json); run yoda-ruleset-enable after setup")
+        return 0
+    for name, target in LINKS.items():
+        link(name, target)
+    register(cfg)
+    os.makedirs(EXECCMD, exist_ok=True)
+    for s in EXEC_SCRIPTS:
+        src = os.path.join("/usr/share/yoda/ruleset/tools", s)
+        if os.path.exists(src):
+            dst = os.path.join(EXECCMD, os.path.basename(s))
+            shutil.copyfile(src, dst)
+            os.chmod(dst, 0o755)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

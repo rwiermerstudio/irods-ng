@@ -1,0 +1,49 @@
+name: yoda-portal
+arch: ${PKG_ARCH}
+platform: linux
+version: ${YODA_VERSION}
+release: ${YODA_PKG_RELEASE}
+maintainer: irods-ng project
+description: |
+  Yoda portal (UtrechtUniversity/yoda-portal ${YODA_PORTAL_REF}) with a prebuilt virtualenv.
+  Runs as yoda-portal.service on port 8080 behind a TLS reverse proxy.
+license: GPL-3.0-or-later
+homepage: https://github.com/UtrechtUniversity/yoda-portal
+overrides:
+  deb:
+    depends:
+      - "yoda-admin (= ${YODA_VERSION}-${YODA_PKG_RELEASE})"
+      - "python3.12"
+      - "libpython3.12t64"
+      - "apache2-bin"
+      - "libmagic1"
+  rpm:
+    depends:
+      - "yoda-admin = ${YODA_VERSION}-${YODA_PKG_RELEASE}"
+      - "python3.12"
+      - "python3.12-libs"
+      - "httpd-core"
+      - "file-libs"
+contents:
+  - src: /build/stage/portal/usr/share/yoda/portal
+    dst: /usr/share/yoda/portal
+    type: tree
+  - src: /etc/yoda/generated/portal/flask.cfg
+    dst: /usr/share/yoda/portal/flask.cfg
+    type: symlink
+  - src: /build/stage/portal/usr/lib/yoda/portal
+    dst: /usr/lib/yoda/portal
+    type: tree
+  - src: /build/src/packaging/pkg/portal/static-aliases.conf
+    dst: /usr/share/yoda/portal-httpd/static-aliases.conf
+  - src: /build/src/packaging/pkg/portal/yoda-portal.service
+    dst: /usr/lib/systemd/system/yoda-portal.service
+  # The portal still hard-codes /var/www/yoda for theme assets (util.py); until that is
+  # fixed upstream, keep the old path working.
+  - src: /usr/share/yoda/portal
+    dst: /var/www/yoda
+    type: symlink
+scripts:
+  preinstall: /build/src/packaging/pkg/portal/preinst.sh
+  postinstall: /build/src/packaging/pkg/portal/postinst.sh
+  preremove: /build/src/packaging/pkg/portal/preremove.sh

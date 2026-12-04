@@ -1,0 +1,4 @@
+.cache/
+dist/
+images/*/dist/
+quickstart/config/

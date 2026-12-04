@@ -1,0 +1,19 @@
+[Unit]
+Description=Yoda portal (Flask under mod_wsgi-express, behind the TLS proxy)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=yoda-portal
+Group=yoda-portal
+RuntimeDirectory=yoda-portal
+Environment=YODA_PORTAL_RUN_DIR=/run/yoda-portal
+ExecStart=/usr/bin/yoda-admin portal run
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/yoda/portal /run/yoda-portal
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

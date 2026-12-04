@@ -1,0 +1,83 @@
+# Yoda quickstart: one host, sensible defaults. Run ./yoda init first.
+# Core images: yoda-provider, yoda-portal (built from the deb packages).
+# Reference components: PostgreSQL, Caddy (TLS edge). Swap any of them for your own;
+# the contract each must meet is in the design doc, section 8.
+name: yoda
+
+services:
+  db:
+    image: postgres:16
+    command: postgres -c standard_conforming_strings=off
+    environment:
+      POSTGRES_DB: ICAT
+      POSTGRES_USER: irods
+      POSTGRES_PASSWORD_FILE: /run/secrets/icat_db_password
+    secrets: [icat_db_password]
+    volumes: [db:/var/lib/postgresql/data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U irods -d ICAT"]
+      interval: 5s
+      retries: 20
+
+  provider:
+    image: ${YODA_REGISTRY:-}yoda-provider:${YODA_VERSION:-2.1.4}
+    hostname: provider
+    depends_on:
+      db: {condition: service_healthy}
+    volumes:
+      - ./config/yoda.yml:/etc/yoda/yoda.yml:ro
+      - ./config/yoda.d:/etc/yoda/yoda.d:ro
+      - ./config/secrets:/etc/yoda/secrets:ro
+      - ./config/tls:/etc/yoda/tls:ro
+      - vault:/var/lib/irods/Vault
+    environment:
+      YODA_PROVIDER_HOST: provider
+    ports: ["1247:1247"]
+    restart: unless-stopped
+
+  jobs:
+    image: ${YODA_REGISTRY:-}yoda-provider:${YODA_VERSION:-2.1.4}
+    depends_on: [provider]
+    environment:
+      YODA_ROLE: jobs
+      YODA_PROVIDER_HOST: provider
+    volumes:
+      - ./config/yoda.yml:/etc/yoda/yoda.yml:ro
+      - ./config/yoda.d:/etc/yoda/yoda.d:ro
+      - ./config/secrets:/etc/yoda/secrets:ro
+      - ./config/tls:/etc/yoda/tls:ro
+    restart: unless-stopped
+
+  portal:
+    image: ${YODA_REGISTRY:-}yoda-portal:${YODA_VERSION:-2.1.4}
+    depends_on: [provider]
+    read_only: true
+    tmpfs: [/run/yoda-portal, /tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - ./config/yoda.yml:/etc/yoda/yoda.yml:ro
+      - ./config/yoda.d:/etc/yoda/yoda.d:ro
+      - ./config/tls/ca.crt:/etc/yoda/tls/ca.crt:ro
+      - portal:/var/lib/yoda/portal
+      - portal-generated:/etc/yoda/generated/portal
+    secrets: [flask_secret_key]
+    restart: unless-stopped
+
+  edge:
+    image: caddy:2
+    depends_on: [portal]
+    ports: ["${YODA_HTTPS_PORT:-443}:443"]
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+    environment:
+      YODA_PORTAL_FQDN: ${YODA_PORTAL_FQDN:-localhost}
+    restart: unless-stopped
+
+secrets:
+  icat_db_password: {file: ./config/secrets/icat_db_password}
+  flask_secret_key: {file: ./config/secrets/flask_secret_key}
+
+volumes: {db: {}, vault: {}, portal: {}, portal-generated: {}, caddy: {}}

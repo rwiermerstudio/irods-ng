@@ -1,0 +1,3 @@
+#!/bin/sh
+# yoda-admin uses the distribution's Python 3 and PyYAML only.
+PYTHONPATH=/usr/lib/yoda/admin${PYTHONPATH:+:$PYTHONPATH} exec /usr/bin/python3 -m yoda_admin "$@"

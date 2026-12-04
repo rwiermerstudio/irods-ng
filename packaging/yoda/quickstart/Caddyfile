@@ -1,0 +1,15 @@
+# Reference TLS edge for the quickstart. `tls internal` issues a local certificate;
+# for a public host, delete that line and Caddy obtains one from Let's Encrypt.
+{$YODA_PORTAL_FQDN} {
+	tls internal
+	header Strict-Transport-Security "max-age=31536000"
+	request_body {
+		max_size 0
+	}
+	reverse_proxy portal:8080 {
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+}

@@ -1,0 +1,34 @@
+# Yoda quickstart configuration. `docker compose exec provider yoda-admin config show`
+# prints every key with its default. Secrets are in config/secrets/, never here.
+version: 1
+environment: development
+
+zone:
+  name: tempZone
+  host: provider
+  default_resource: irodsResc
+  replication_resources: []
+  auth_scheme: native          # quickstart; production uses pam_password with your IdP
+  ca_certificate_file: /etc/yoda/tls/ca.crt
+
+urls:
+  portal: @DOMAIN@
+  davrods: data.@DOMAIN@
+  public: public.@DOMAIN@
+
+instance:
+  name: quickstart
+
+features:
+  revisions: true
+  notifications: false
+
+portal:
+  title: Yoda quickstart
+  trusted_proxies: ["172.16.0.0/12", "192.168.0.0/16", "10.0.0.0/8"]
+
+content:
+  default_schema: default-3
+  schemas:
+    default-3: {active: true}
+    core-2: {active: true}

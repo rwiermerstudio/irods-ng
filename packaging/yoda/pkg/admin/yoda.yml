@@ -1,0 +1,18 @@
+# Yoda configuration. See `yoda-admin config show` for every key with its default,
+# and /usr/share/doc/yoda-admin/yoda.yml.example for an annotated example.
+# Secrets do not belong here: put them in /etc/yoda/secrets/<name> (mode 0600).
+# After a change: `yoda-admin config validate && yoda-admin config render`, then restart
+# yoda-portal / irods (the package scripts do this on upgrade).
+version: 1
+environment: production
+
+zone:
+  name: tempZone
+  host: localhost
+  default_resource: irodsResc
+  replication_resources: []
+
+urls:
+  portal: portal.example.org
+  davrods: data.example.org
+  public: public.example.org

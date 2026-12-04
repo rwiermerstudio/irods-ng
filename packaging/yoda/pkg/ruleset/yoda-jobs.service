@@ -1,0 +1,17 @@
+[Unit]
+Description=Yoda scheduled jobs (publication, copy-to-vault, replication, revisions, notifications)
+After=irods.service
+Wants=irods.service
+
+[Service]
+User=irods
+Group=irods
+Environment=YODA_JOB_LOG_DIR=/var/log/yoda/jobs
+ExecStart=/usr/bin/yoda-admin jobs scheduler
+Restart=on-failure
+NoNewPrivileges=true
+ProtectSystem=full
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

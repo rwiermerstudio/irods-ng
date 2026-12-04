@@ -1,0 +1,36 @@
+name: yoda-admin
+arch: all
+platform: linux
+version: ${YODA_VERSION}
+release: ${YODA_PKG_RELEASE}
+maintainer: irods-ng project
+description: |
+  Yoda administration tool: renders the configuration of all Yoda core components from
+  /etc/yoda/yoda.yml, bootstraps and migrates the iRODS zone, runs the scheduled jobs
+  and checks an installation against the supported configurations.
+license: GPL-3.0-or-later
+homepage: https://github.com/UtrechtUniversity/yoda
+overrides:
+  deb:
+    depends:
+      - "python3 (>= 3.9)"
+      - "python3-yaml"
+  rpm:
+    depends:
+      - "python3 >= 3.9"
+      - "python3-pyyaml"
+contents:
+  - src: /build/stage/admin/usr/lib/yoda/admin
+    dst: /usr/lib/yoda/admin
+    type: tree
+  - src: /build/src/packaging/pkg/admin/yoda-admin
+    dst: /usr/bin/yoda-admin
+    file_info: {mode: 0755}
+  - src: /build/src/packaging/pkg/admin/yoda.yml
+    dst: /etc/yoda/yoda.yml
+    type: config|noreplace
+    file_info: {mode: 0644}
+  - src: /build/stage/admin/VERSION
+    dst: /usr/share/yoda/admin/VERSION
+scripts:
+  postinstall: /build/src/packaging/pkg/admin/postinst.sh

@@ -33,12 +33,17 @@ services:
       - vault:/var/lib/irods/Vault
     environment:
       YODA_PROVIDER_HOST: provider
+    # The iRODS rule language needs more than Docker's default 64 MB of shared memory,
+    # or rules fail with RE_UNABLE_TO_READ_SESSION_VAR (same setting as Yoda's dev compose).
+    shm_size: 100mb
     ports: ["1247:1247"]
     restart: unless-stopped
 
   jobs:
     image: ${YODA_REGISTRY:-}yoda-provider:${YODA_VERSION:-2.1.4}
-    depends_on: [provider]
+    depends_on:
+      provider: {condition: service_healthy}
+    shm_size: 100mb
     environment:
       YODA_ROLE: jobs
       YODA_PROVIDER_HOST: provider
@@ -53,7 +58,7 @@ services:
     image: ${YODA_REGISTRY:-}yoda-portal:${YODA_VERSION:-2.1.4}
     depends_on: [provider]
     read_only: true
-    tmpfs: [/run/yoda-portal, /tmp]
+    tmpfs: ["/tmp:exec,mode=1777"]   # mod_wsgi-express writes and runs its apachectl here
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     volumes:

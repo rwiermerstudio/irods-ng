@@ -12,6 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN --mount=type=secret,id=extra_ca,required=false \
     CA=/tmp/extra_ca.crt; APTCA=(); WGETCA=(); \
     if [ -s /run/secrets/extra_ca ]; then install -m 0644 /run/secrets/extra_ca "$CA"; APTCA=(-o "Acquire::https::CAInfo=$CA"); WGETCA=(--ca-certificate="$CA"); fi; \
+    useradd --system --home-dir /var/lib/irods --shell /bin/bash irods && \
     apt-get update -qq && \
     apt-get install -y -qq --no-install-recommends ca-certificates gnupg wget postgresql-client unixodbc odbc-postgresql \
         python3 libc++1 libjansson4 procps netcat-openbsd >/dev/null && \
@@ -39,5 +40,5 @@ COPY entrypoint.sh /usr/lib/yoda/provider/entrypoint.sh
 
 EXPOSE 1247 20000-20199
 VOLUME ["/var/lib/irods/Vault"]
-HEALTHCHECK --interval=30s --timeout=10s --start-period=180s CMD su irods -s /bin/sh -c "ils /" >/dev/null || exit 1
+HEALTHCHECK --interval=30s --timeout=10s --start-period=300s --start-interval=5s CMD test -f /run/yoda-provider.ready && su irods -s /bin/sh -c "ils /" >/dev/null || exit 1
 ENTRYPOINT ["/usr/lib/yoda/provider/entrypoint.sh"]

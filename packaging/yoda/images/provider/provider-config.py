@@ -15,7 +15,8 @@ sys.path.insert(0, "/usr/lib/yoda/admin")
 from yoda_admin import config as cfgmod  # noqa: E402
 from yoda_admin import secrets  # noqa: E402
 
-TLS = os.environ.get("YODA_TLS_DIR", "/etc/yoda/tls")
+TLS = os.environ.get("YODA_TLS_DIR", "/etc/yoda/tls")          # CA, readable by clients
+TLS_SERVER = "/etc/irods/tls"                                  # key copied here, owned by irods
 
 
 def need(name):
@@ -40,7 +41,11 @@ def main():
     }
     env = {
         "irods_client_server_negotiation": "request_server_negotiation",
-        "irods_client_server_policy": "CS_NEG_REFUSE",
+        # The Yoda ruleset sets acPreConnect to CS_NEG_REQUIRE: every client, the service
+        # account included, talks TLS to the provider.
+        "irods_client_server_policy": "CS_NEG_REQUIRE",
+        "irods_ssl_ca_certificate_file": f"{TLS}/ca.crt",
+        "irods_ssl_verify_server": "cert",
         "irods_connection_pool_refresh_time_in_seconds": 300,
         "irods_cwd": f"/{z['name']}/home/rods",
         "irods_default_hash_scheme": "SHA256",
@@ -131,9 +136,9 @@ def main():
         "server_port_range_start": 20000,
         "tls_client": {"ca_certificate_file": f"{TLS}/ca.crt", "ca_certificate_path": "/etc/ssl/certs",
                        "verify_server": "cert"},
-        "tls_server": {"certificate_chain_file": f"{TLS}/provider.crt",
-                       "certificate_key_file": f"{TLS}/provider.key",
-                       "dh_params_file": f"{TLS}/dhparams.pem"},
+        "tls_server": {"certificate_chain_file": f"{TLS_SERVER}/provider.crt",
+                       "certificate_key_file": f"{TLS_SERVER}/provider.key",
+                       "dh_params_file": f"{TLS_SERVER}/dhparams.pem"},
         "zone_auth_scheme": "native",
         "zone_key": need("irods_zone_key")[:32].ljust(32, "x"),
         "zone_name": z["name"],
